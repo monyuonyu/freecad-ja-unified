@@ -1,0 +1,359 @@
+From 8b5b1eb9cd532f6618f8b55a2e25fd7ce125151b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 26 Nov 2026 15:23:47 +0900
+Subject: [PATCH 438/438] Unified: tool panels in a fixed column at the right
+ edge; Done / Cancel at its bottom
+
+The task panel was laid over the right of the 3D view (an overlay): it hid the model, came up in
+a different place and size each time, and its Done / Cancel were far away in the band at the top
+(feedback 2026-11-26: "the panels are hard to use, renew them").
+- The panel is a column at the right edge, the full height, beside the view (the view gets
+  narrower, nothing is covered); shown while a panel is open. The right overlay no longer holds
+  "Tasks" (once, also for settings of earlier versions).
+- Done / Cancel are at the bottom of the column for every tool (Enter / Esc as before); the band
+  says what is being edited. A sketch keeps them in the band with its drawing tools.
+- The design check list is a column of its own that does not block the tools: it stays open while
+  a part is extruded or filleted, below the tool's panel. Its button and Close close it.
+- A short list in a panel (the fillet's edges) is as high as what is in it, up to eight lines.
+Tests: Unified GUI 29 modules and CLI 30 checks pass.
+---
+ src/Gui/TaskView/TaskView.cpp                 |  7 +-
+ src/Main/MainGui.cpp                          | 28 ++++++
+ src/Mod/Unified/DesignCheckGui.py             | 74 ++++++++++++++--
+ .../translations/UnifiedWording_ja.ts         |  4 +
+ .../Gui/Resources/translations/Unified_ja.ts  |  8 ++
+ src/Mod/Unified/UnifiedChrome.py              | 87 ++++++++++++++++++-
+ 6 files changed, 199 insertions(+), 9 deletions(-)
+
+diff --git a/src/Gui/TaskView/TaskView.cpp b/src/Gui/TaskView/TaskView.cpp
+index d1f12bc00..5fc8c52d6 100644
+--- a/src/Gui/TaskView/TaskView.cpp
++++ b/src/Gui/TaskView/TaskView.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include <FCConfig.h>
+ 
++#include <App/Application.h>
+ #include <App/Document.h>
+ #include <Gui/ActionFunction.h>
+ #include <Gui/Application.h>
+@@ -631,7 +632,11 @@ bool TaskView::showDialog(TaskDialog* dlg, App::Document* doc)
+     dlg->modifyStandardButtons(outInfo.ActiveCtrl->buttonBox);
+ 
+     outInfo.taskPanel = new TaskPanel(this);
+-    if (dlg->buttonPosition() == TaskDialog::North) {
++    // In the integrated environment the panel is a column at the right: its Done / Cancel go at
++    // the bottom of it, after the fields, the same for every tool
++    const bool north = dlg->buttonPosition() == TaskDialog::North
++        && !App::Application::Config().contains("SingleWorkbench");
++    if (north) {
+         // Add button box to the top of the main layout
+         outInfo.taskPanel->dialogLayout->insertWidget(0, outInfo.ActiveCtrl);
+         for (const auto& it : cont) {
+diff --git a/src/Main/MainGui.cpp b/src/Main/MainGui.cpp
+index 37fd30de5..73696e9cd 100644
+--- a/src/Main/MainGui.cpp
++++ b/src/Main/MainGui.cpp
+@@ -308,6 +308,34 @@ int main(int argc, char** argv)
+             if (hGrp->GetInt("OrbitStyle", -1) == -1) {
+                 hGrp->SetInt("OrbitStyle", 0);
+             }
++            // Tool panels in a column at the right beside the view, not laid over it (they hid the
++            // model and came up in a different place each time; feedback 2026-11-26): the task
++            // panel is no longer in the right overlay. Once, also for the settings of an earlier
++            // version that kept "Tasks," there.
++            ParameterGrp::handle uni = App::GetApplication().GetParameterGroupByPath(
++                "User parameter:BaseApp/Preferences/Mod/Unified"
++            );
++            if (!uni->GetBool("PanelColumn", false)) {
++                ParameterGrp::handle right = App::GetApplication().GetParameterGroupByPath(
++                    "User parameter:BaseApp/MainWindow/DockWindows/OverlayRight"
++                );
++                std::string widgets = right->GetASCII("Widgets", "Tasks,");
++                std::string kept;
++                std::size_t start = 0;
++                while (start <= widgets.size()) {
++                    std::size_t end = widgets.find(',', start);
++                    std::string name = widgets.substr(start, end == std::string::npos ? std::string::npos : end - start);
++                    if (!name.empty() && name != "Tasks") {
++                        kept += name + ",";
++                    }
++                    if (end == std::string::npos) {
++                        break;
++                    }
++                    start = end + 1;
++                }
++                right->SetASCII("Widgets", kept.c_str());
++                uni->SetBool("PanelColumn", true);
++            }
+         }
+ 
+         Gui::Application::initApplication();
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index b393c481a..7c959cc5e 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -102,9 +102,63 @@ def show_issue(doc, issue):
+ _open_panel = None  # 開いている一覧（右下のボタンで閉じるため）
+ 
+ 
++class CheckDock:
++    """検査の一覧は見るだけの欄: 右端の欄に出し、開いたままほかの道具を使える（作業パネルにすると、開いて
++    いる間は押し出しなども押せなかった。2026-11-26 の要望でパネルを右端の欄に作り直したのに合わせて）"""
++
++    def __init__(self):
++        self.dock = None
++        self.panel = None
++
++    def visible(self):
++        return self.dock is not None and self.dock.isVisible()
++
++    def show(self):
++        mw = Gui.getMainWindow()
++        if self.dock is None:
++            self.dock = QtWidgets.QDockWidget(translate("DesignCheck", "Design check"), mw)
++            self.dock.setObjectName("UnifiedDesignCheck")
++            self.dock.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
++            self.dock.setTitleBarWidget(QtWidgets.QWidget(self.dock))
++            self.dock.setMinimumWidth(380)
++            mw.addDockWidget(QtCore.Qt.RightDockWidgetArea, self.dock)
++        if self.panel is not None:
++            self.panel.closing()
++        self.panel = Panel(docked=True)
++        box = QtWidgets.QWidget()
++        lay = QtWidgets.QVBoxLayout(box)
++        lay.setContentsMargins(6, 6, 6, 6)
++        title = QtWidgets.QLabel(translate("DesignCheck", "Design check"))
++        title.setStyleSheet("font-weight: bold;")
++        lay.addWidget(title)
++        lay.addWidget(self.panel.form, 1)
++        row = QtWidgets.QHBoxLayout()
++        row.addStretch(1)
++        close = QtWidgets.QPushButton(translate("DesignCheck", "Close"))
++        close.setToolTip(translate("DesignCheck", "Close the list (the check goes on in the status bar)"))
++        close.clicked.connect(self.hide)
++        row.addWidget(close)
++        lay.addLayout(row)
++        self.dock.setWidget(box)
++        self.dock.show()
++        self.dock.raise_()
++
++    def hide(self):
++        if self.panel is not None:
++            self.panel.closing()
++            self.panel = None
++        if self.dock is not None:
++            self.dock.hide()
++
++
++check_dock = CheckDock()
++
++
+ def toggle_panel():
+     """右下の「検査」ボタン: 一覧が開いていれば閉じ、無ければ開く（2 回目に押しても閉じなかった）"""
+-    if _open_panel is not None and Gui.Control.activeDialog():
++    if check_dock.visible():
++        check_dock.hide()
++    elif _open_panel is not None and Gui.Control.activeDialog():
+         _open_panel.reject()
+     else:
+         Gui.runCommand("Unified_DesignCheck")
+@@ -113,9 +167,10 @@ def toggle_panel():
+ class Panel:
+     """検査の結果の一覧（作業パネル）"""
+ 
+-    def __init__(self):
++    def __init__(self, docked=False):
+         global _open_panel
+         _open_panel = self
++        self.docked = docked
+         self.doc = App.ActiveDocument
+         self.form = QtWidgets.QWidget()
+         self.form.setWindowTitle(translate("DesignCheck", "Design check"))
+@@ -391,14 +446,21 @@ class Panel:
+             # まとめて直している最中: 閉じずに止める（閉じると、直している途中の画面が消えて例外になる）
+             self._cancelled = True
+             return False
++        if self.docked:
++            check_dock.hide()
++            return True
++        self.closing()
++        Gui.Control.closeDialog()
++        return True
++
++    def closing(self):
++        """Stop what the list runs and take its marks off the model"""
+         global _open_panel
+         self._close_steps()
+         self._cancelled = True
+         marker.clear()
+         if _open_panel is self:
+             _open_panel = None
+-        Gui.Control.closeDialog()
+-        return True
+ 
+     def accept(self):
+         return self.reject()
+@@ -418,10 +480,10 @@ class DesignCheckCommand:
+         }
+ 
+     def IsActive(self):
+-        return App.ActiveDocument is not None and not Gui.Control.activeDialog()
++        return App.ActiveDocument is not None
+ 
+     def Activated(self):
+-        Gui.Control.showDialog(Panel())
++        check_dock.show()
+ 
+ 
+ class Indicator:
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 11554b733..82bb317c9 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -10275,6 +10275,10 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <source>{} runs of lines do not close (over {:.0f} × {:.0f} mm), so the outline cannot be extruded. Make it a sketch to close the gaps ("Make a sketch to fix"), or pick the lines of one closed outline.</source>
+         <translation>閉じていない線のつながりが {} 個あります（{:.0f} × {:.0f} mm の範囲）。このままでは押し出せません。「スケッチにして直す」ですき間を閉じるか、閉じた 1 つの輪郭の線を選んでください。</translation>
+     </message>
++    <message>
++        <source>Done / Cancel at the bottom of the panel on the right (Enter / Esc)</source>
++        <translation>確定・取り消しは右のパネルの下（Enter・Esc でも）</translation>
++    </message>
+ </context>
+ <context>
+     <name>CommandSearch</name>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 097ee5ae9..fae0033e1 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -820,6 +820,14 @@
+         <source>{0} and {1}: {2} screws hold by too short a thread (M{3:g}: {4:.1f} mm in the hole, {5:.1f} mm wanted)</source>
+         <translation>{0} と {1}: ねじ {2} 本のかかりが短い（M{3:g}: 穴に入っているのは {4:.1f} mm、{5:.1f} mm は欲しい）</translation>
+     </message>
++    <message>
++        <source>Close the list (the check goes on in the status bar)</source>
++        <translation>一覧を閉じる（検査は右下でそのまま続きます）</translation>
++    </message>
++    <message>
++        <source>Close</source>
++        <translation>閉じる</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_DesignCheck</name>
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index e4a1428ab..471b561ae 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -975,6 +975,78 @@ def hide_task_buttons():
+                 box.hide()
+ 
+ 
++PANEL_COLUMN_WIDTH = 380
++
++
++def place_panel_column(open_now):
++    """The tool panels (dock "Tasks") in a column at the right edge, beside the view and not over
++    it, the full height; shown while a panel is open (feedback 2026-11-26: the panels laid over
++    the view hid the model and came up in a different place each time)"""
++    mw = Gui.getMainWindow()
++    dock = mw.findChild(QtWidgets.QDockWidget, "Tasks")
++    if dock is None:
++        return
++    if not dock.property("unifiedColumn"):
++        dock.setProperty("unifiedColumn", True)
++        if dock.isFloating():
++            dock.setFloating(False)
++        mw.addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)
++        dock.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
++        dock.setMinimumWidth(PANEL_COLUMN_WIDTH)
++        dock.setTitleBarWidget(QtWidgets.QWidget(dock))  # no title bar: the panel has its own
++        try:
++            mw.resizeDocks([dock], [PANEL_COLUMN_WIDTH], QtCore.Qt.Horizontal)
++        except Exception:
++            pass
++    if open_now and not dock.isVisible():
++        dock.show()
++        dock.raise_()
++    elif not open_now and dock.isVisible() and not Gui.Control.activeDialog():
++        dock.hide()
++
++
++def dress_task_buttons():
++    """The panel's own OK / Cancel at its bottom: in the words and colours of the band's"""
++    box, ok, cancel = task_buttons()
++    if box is None or box.property("unifiedDressed"):
++        return
++    box.setProperty("unifiedDressed", True)
++    if ok is not None:
++        ok.setIcon(QtGui.QIcon())  # the ✓ in the text is enough (an icon too was doubled)
++        ok.setText(translate("Unified", "✓ Done"))
++        ok.setStyleSheet("QPushButton { background: #2f6fd0; color: white; padding: 6px 18px; border-radius: 5px;"
++                         " font-weight: bold; }")
++        ok.setDefault(True)
++    if cancel is not None:
++        cancel.setIcon(QtGui.QIcon())
++        cancel.setText(translate("Unified", "✕ Cancel"))
++        cancel.setToolTip(translate("Unified", "Back to how it was before this step"))
++        cancel.setStyleSheet("QPushButton { padding: 6px 14px; border-radius: 5px; }")
++    box.show()
++    fit_short_lists(box.window())
++
++
++def fit_short_lists(root):
++    """A list of picked edges or faces with a line or two took the height of ten (the fillet's):
++    as high as what is in it, up to eight lines"""
++    dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "Tasks")
++    if dock is None:
++        return
++    for lst in dock.findChildren(QtWidgets.QListWidget):
++        if lst.property("unifiedFitted") or not lst.isVisible():
++            continue
++        lst.setProperty("unifiedFitted", True)
++
++        def fit(_=None, lst=lst):
++            rows = max(2, min(8, lst.count()))
++            h = lst.sizeHintForRow(0) if lst.count() else 22
++            lst.setMaximumHeight(rows * max(h, 20) + 2 * lst.frameWidth() + 6)
++
++        fit()
++        lst.model().rowsInserted.connect(fit)
++        lst.model().rowsRemoved.connect(fit)
++
++
+ class StepBand(QtWidgets.QToolBar):
+     def __init__(self, mw):
+         super().__init__(mw)
+@@ -1015,9 +1087,13 @@ class StepBand(QtWidgets.QToolBar):
+         if key != self.key:
+             self.key = key
+             self.rebuild()
+-        if key:
+-            # The panel's own OK / Cancel (shown again by the panel when it changes): the band has them
++        place_panel_column(key is not None)
++        if key and key[0] == "sketch":
++            # The sketch's own Close (shown again by the panel when it changes): the band has
++            # Done / Cancel with the sketch tools
+             hide_task_buttons()
++        elif key:
++            dress_task_buttons()
+         if key and key[0] == "sketch":
+             # Sketcher shows its toolbars on its own: the band has its tools
+             for bar in Gui.getMainWindow().findChildren(QtWidgets.QToolBar):
+@@ -1082,6 +1158,13 @@ class StepBand(QtWidgets.QToolBar):
+                 translate("Unified", "Working on “{}”").format(text) if text else translate("Unified", "A tool is open")
+             )
+             self.addWidget(title)
++            hint = QtWidgets.QLabel(translate("Unified", "Done / Cancel at the bottom of the panel on the right "
++                                                         "(Enter / Esc)"), self)
++            hint.setObjectName("UnifiedStepHint")
++            hint.setStyleSheet("#UnifiedStepHint { color: #4a6a99; padding: 0 8px; }")
++            self.addWidget(hint)
++            self.show()
++            return
+         done = QtWidgets.QPushButton(translate("Unified", "✓ Done"), self)
+         done.setObjectName("UnifiedStepDone")
+         done.setDefault(True)
+-- 
+2.43.0
+
