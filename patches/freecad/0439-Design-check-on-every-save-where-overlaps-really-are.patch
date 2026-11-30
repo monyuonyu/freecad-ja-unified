@@ -1,0 +1,841 @@
+From 76e63d6ca6e2e61fb4ae3332d5ed7798c0f00b1e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 30 Nov 2026 19:42:37 +0900
+Subject: [PATCH 439/439] Design check on every save; where overlaps really
+ are; pairs in the file; render-list
+
+Requests from a script-built assembly drawing (2026-11-30): 16 overlaps were found only when the
+check was asked for, after the model had been saved, rendered and exported.
+- CheckOnSave: every save (GUI and scripts) checks the overlaps; the save is never stopped.
+  Scripts: one line for the count and one per pair on stderr. GUI: the status bar check runs and
+  the overlaps are said in the notification area. Preference Mod/Unified/DesignCheck/CheckOnSave.
+- Pairs overlapping on purpose kept in the document (DesignCheck.set_allowed_pairs, the text of a
+  --ignore-pairs file in doc.Meta), used by every check of it.
+- DesignCheck.interference_report(doc): a dict with the overlaps, the parts checked and those not
+  checked with why (a mesh, a point cloud, lines only); --design-check interference has them too.
+- The centre of an overlap was the middle of the two boxes' overlap: tens of mm off for a pin
+  0.8 mm into a plate. Part.findInterferences(centers=True) gives the centre of mass of each
+  overlap from the boolean that measured it (a second boolean per pair hung the GUI's check).
+- --section fills the cut faces in each part's colour by default.
+- --render-list views.json: several pictures from one opened file.
+- --view help says from which side each view looks.
+- ViewOnOpen: also given Gui documents by the Gui observer (an AttributeError in the log).
+Tests: TestDesignCheck, TestPartViews (render list, section colour; the headless colours test
+skipped with the GUI); Unified GUI 29 modules and CLI 30 checks pass.
+---
+ src/App/Application.cpp                       |   5 +-
+ src/Mod/Part/App/ViewTools.cpp                |   7 +-
+ src/Mod/Part/App/ViewTools.h                  |   2 +
+ src/Mod/Part/App/ViewToolsPy.cpp              |  21 ++-
+ src/Mod/Part/PartViews.py                     |  64 ++++++-
+ src/Mod/Part/parttests/TestPartViews.py       |  42 +++++
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ src/Mod/Unified/CheckOnSave.py                |  85 ++++++++++
+ src/Mod/Unified/DesignCheck.py                | 158 +++++++++++++++---
+ src/Mod/Unified/DesignCheckGui.py             |  27 +++
+ .../Gui/Resources/translations/Unified_ja.ts  |   8 +
+ src/Mod/Unified/Init.py                       |   9 +
+ src/Mod/Unified/TestDesignCheck.py            |  62 +++++++
+ src/Mod/Unified/ViewOnOpen.py                 |   7 +-
+ 14 files changed, 460 insertions(+), 39 deletions(-)
+ create mode 100644 src/Mod/Unified/CheckOnSave.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index a9de83c3f..1e9327228 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2482,7 +2482,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("output,o", boost::program_options::value<std::string>(), "Export the active document to this file after processing the input files (format from the extension, e.g. --output part.stl)")
+     ("hidden", "GUI only: do not show the main window and exit after processing the input files; for running scripts that need the GUI (e.g. saving images)")
+     ("render", boost::program_options::value<std::string>(), "Write a PNG picture of the visible objects after processing the input files; needs no display or OpenGL (e.g. --render out.png)")
+-    ("view", boost::program_options::value<std::vector<std::string>>()->composing(), "View for --render/--export-svg/--export-polygons: iso (default), front, back, right, left, top, bottom, iso-{front,back}-{left,right} (also rear, and -bottom- from below, in any order), iso-low, dimetric, trimetric, dx,dy,dz (direction from the eye into the model); several names separated by commas, or --view given more than once, write one picture each")
++    ("render-list", boost::program_options::value<std::string>(), "Write several PNG pictures from one opened file: a JSON list of {\"name\": \"out.png\", \"view\", \"section\", \"region\", \"focus\", \"size\", \"style\", \"up\", \"section_color\"} (what an entry leaves out comes from the other options; the file is opened once)")
++    ("view", boost::program_options::value<std::vector<std::string>>()->composing(), "View for --render/--export-svg/--export-polygons: iso (default), front, back, right, left, top, bottom (right: seen from the +X side, looking towards -X; left: from -X; front: from -Y; back: from +Y; top: from +Z), iso-{front,back}-{left,right} (also rear, and -bottom- from below, in any order), iso-low, dimetric, trimetric, dx,dy,dz (direction from the eye into the model); several names separated by commas, or --view given more than once, write one picture each")
+     ("size", boost::program_options::value<std::string>(), "Picture size for --render, WxH or W (default 1200x900)")
+     ("render-style", boost::program_options::value<std::string>(), "Style for --render: shaded (default), shaded-only, hidden-lines, lines")
+     ("up", boost::program_options::value<std::string>(), "Direction that is up in the picture for --render/--export-*, x,y,z (default 0,0,1)")
+@@ -2744,6 +2745,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     // headless views and checks, run by the Python module PartViews after the input files
+     static const std::pair<const char*, const char*> viewOptions[] = {
+         {"render", "RenderFile"},
++        {"render-list", "RenderList"},
+         {"size", "RenderSize"},
+         {"render-style", "RenderStyle"},
+         {"up", "RenderUp"},
+@@ -3606,6 +3608,7 @@ void Application::processCmdLineFiles()
+ 
+     static const char* viewKeys[] = {
+         "RenderFile",
++        "RenderList",
+         "InterferenceReport",
+         "ExportSvg",
+         "ExportPolygons",
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index c1bc769b4..a8b0a71e5 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -2243,6 +2243,7 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     auto t1 = clock::now();
+ 
+     std::vector<double> volume(candidates.size(), 0.0);
++    std::vector<gp_Pnt> centre(candidates.size());
+     int nthreads = threads > 0 ? threads : (int)std::max(1U, std::thread::hardware_concurrency());
+     nthreads = std::min<int>(nthreads, std::max<int>(1, (int)candidates.size()));
+     std::atomic<size_t> next {0};
+@@ -2281,6 +2282,9 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+                 GProp_GProps props;
+                 BRepGProp::VolumeProperties(op.Shape(), props);
+                 volume[k] = std::fabs(props.Mass());
++                if (volume[k] > 0) {
++                    centre[k] = props.CentreOfMass();
++                }
+             }
+             catch (const Standard_Failure& e) {
+                 std::lock_guard<std::mutex> lock(errorMutex);
+@@ -2308,7 +2312,8 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     std::vector<InterferencePair> result;
+     for (size_t k = 0; k < candidates.size(); ++k) {
+         if (volume[k] > minVolume) {
+-            result.push_back({candidates[k].first, candidates[k].second, volume[k]});
++            const gp_Pnt& c = centre[k];
++            result.push_back({candidates[k].first, candidates[k].second, volume[k], c.X(), c.Y(), c.Z()});
+         }
+         else if (volume[k] < 0) {
+             // the boolean failed: report it so it is not silently taken as clear
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index 2f609daf8..6e26c818a 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -176,6 +176,8 @@ struct InterferencePair
+     int a = 0;
+     int b = 0;
+     double volume = 0;
++    // the centre of mass of the common part (where they overlap), from the same boolean
++    double cx = 0, cy = 0, cz = 0;
+ };
+ 
+ struct InterferenceStats
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index 3437e4a4e..3b47cd4d0 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -564,13 +564,14 @@ PyObject* cancelInterferencesPy(PyObject* /*self*/, PyObject* /*args*/)
+ 
+ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+ {
+-    static const char* kwlist[] = {"shapes", "tolerance", "minVolume", "threads", "stats", "moving", nullptr};
++    static const char* kwlist[] = {"shapes", "tolerance", "minVolume", "threads", "stats", "moving", "centers", nullptr};
+     PyObject* objs {};
+     double tolerance = 0.0, minVolume = 1e-6;
+     int threads = 0;
+     PyObject* withStats = Py_False;
+     PyObject* movingObj = Py_None;
+-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ddiO!O", const_cast<char**>(kwlist), &objs, &tolerance, &minVolume, &threads, &PyBool_Type, &withStats, &movingObj)) {
++    PyObject* withCenters = Py_False;
++    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ddiO!OO!", const_cast<char**>(kwlist), &objs, &tolerance, &minVolume, &threads, &PyBool_Type, &withStats, &movingObj, &PyBool_Type, &withCenters)) {
+         return nullptr;
+     }
+     try {
+@@ -617,8 +618,17 @@ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds
+             Py_END_ALLOW_THREADS
+         }
+         Py::List list;
++        const bool centers = Base::asBoolean(withCenters);
+         for (const auto& p : pairs) {
+-            list.append(Py::TupleN(Py::Long(p.a), Py::Long(p.b), Py::Float(p.volume)));
++            if (centers) {
++                Py::Object c = p.volume > 0
++                    ? Py::Object(Py::TupleN(Py::Float(p.cx), Py::Float(p.cy), Py::Float(p.cz)))
++                    : Py::None();
++                list.append(Py::TupleN(Py::Long(p.a), Py::Long(p.b), Py::Float(p.volume), c));
++            }
++            else {
++                list.append(Py::TupleN(Py::Long(p.a), Py::Long(p.b), Py::Float(p.volume)));
++            }
+         }
+         if (!Base::asBoolean(withStats)) {
+             return Py::new_reference_to(list);
+@@ -791,10 +801,11 @@ PyMethodDef methods[] = {
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(findInterferencesPy)),
+      METH_VARARGS | METH_KEYWORDS,
+      "findInterferences(shapes, tolerance=0, minVolume=1e-6, threads=0, stats=False,\n"
+-     "                  moving=None)\n"
++     "                  moving=None, centers=False)\n"
+      "Pairs (i, j, volume) of shapes that overlap by more than minVolume.  Bounding boxes\n"
+      "pick the candidate pairs; only those get a boolean common (in parallel threads).\n"
+-     "A volume of -1 means the boolean failed for that pair.  With stats=True returns\n"
++     "A volume of -1 means the boolean failed for that pair.  centers=True: (i, j, volume,\n"
++     "(x, y, z)) with the centre of mass of the overlap (None if it failed).  With stats=True returns\n"
+      "(pairs, {'candidates', 'secondsBoxes', 'secondsBooleans', 'shapes'}).  moving: indices\n"
+      "of the shapes that move; pairs of two still shapes are then not tested (check a\n"
+      "mechanism pose by pose against the still parts once)."},
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index b2586b36b..8caf938ac 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -78,7 +78,12 @@ def _view_kw(kw):
+     unknown = set(kw) - set(VIEW_KEYWORDS)
+     if unknown:
+         raise TypeError("unexpected keyword(s): %s" % ", ".join(sorted(unknown)))
+-    return {k: v for k, v in kw.items() if v is not None}
++    out = {k: v for k, v in kw.items() if v is not None}
++    # A section's cut faces in a darker shade of each part's own colour by default: one red
++    # hatching for every part did not tell the parts apart (request 2026-11-30)
++    if out.get("section") is not None and "sectionColor" not in out:
++        out["sectionColor"] = "part"
++    return out
+ 
+ _SKIP_TYPES = (
+     "App::Origin",
+@@ -1310,6 +1315,58 @@ def cli_colors(doc, spec):
+     return out
+ 
+ 
++RENDER_LIST_KEYS = {"name", "view", "section", "region", "focus", "size", "style", "up", "section_color"}
++
++
++def render_many(doc, spec, **base):
++    """Several pictures from one opened file (--render-list): a JSON file or list of
++    {"name": "out.png", "view", "section", "region", "focus", "size", "style", "up", "section_color"};
++    what an entry leaves out comes from the other options. Returns the files written"""
++    import os
++
++    if isinstance(spec, str):
++        with open(spec, encoding="utf-8-sig") as f:
++            entries = json.load(f)
++        here = os.path.dirname(os.path.abspath(spec))
++    else:
++        entries, here = spec, os.getcwd()
++    if isinstance(entries, dict):
++        entries = entries.get("renders") or entries.get("pictures") or [entries]
++    written = []
++    for n, e in enumerate(entries, 1):
++        unknown = set(e) - RENDER_LIST_KEYS
++        if unknown:
++            raise ValueError("--render-list entry %d: unknown keys %s (known: %s)"
++                             % (n, sorted(unknown), sorted(RENDER_LIST_KEYS)))  # fmt: skip
++        if not e.get("name"):
++            raise ValueError("--render-list entry %d: no \"name\" (the PNG file to write)" % n)
++        kw = dict(base)
++        view = _view_arg(e["view"]) if e.get("view") else kw.pop("view", "iso")
++        kw.pop("view", None)
++        if e.get("size"):
++            kw["size"] = str(e["size"])
++        if e.get("style"):
++            kw["style"] = e["style"]
++        if e.get("section"):
++            kw["section"] = parse_section(str(e["section"]))
++            kw.pop("sectionColor", None)
++        if e.get("section_color"):
++            c = str(e["section_color"])
++            kw["sectionColor"] = "part" if c == "part" else tuple(_numbers(c, 3, "section_color"))
++        if e.get("region"):
++            r = e["region"]
++            kw["region"] = tuple(r) if isinstance(r, (list, tuple)) else tuple(_numbers(r, 6, "region"))
++        if e.get("focus"):
++            f = e["focus"]
++            kw["focus"] = _find_objects(doc, f if isinstance(f, str) else ",".join(f))
++        if e.get("up"):
++            u = e["up"]
++            kw["up"] = App.Vector(*(u if isinstance(u, (list, tuple)) else _numbers(u, 3, "up")))
++        path = e["name"] if os.path.isabs(e["name"]) else os.path.join(here, e["name"])
++        written += render(doc, path, view=view, **kw)
++    return written
++
++
+ def cli_main():
+     """Run the command line options of this module (see the module docstring)."""
+     doc = App.ActiveDocument
+@@ -1323,6 +1380,11 @@ def cli_main():
+     view_kw = cli_view_options(doc)
+     colors = cli_colors(doc, _config("RenderColors"))
+     png = _config("RenderFile")
++    render_list = _config("RenderList")
++    if render_list:
++        for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
++                               colors=colors, **view_kw):  # fmt: skip
++            print("Wrote %s" % out)
+     if png:
+         views = [_view_arg(v) for v in _split_views(view)]
+         for out in render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
+diff --git a/src/Mod/Part/parttests/TestPartViews.py b/src/Mod/Part/parttests/TestPartViews.py
+index 7350e778c..693c88cf9 100644
+--- a/src/Mod/Part/parttests/TestPartViews.py
++++ b/src/Mod/Part/parttests/TestPartViews.py
+@@ -5,6 +5,7 @@
+ import json
+ import math
+ import os
++import shutil
+ import struct
+ import tempfile
+ import unittest
+@@ -464,6 +465,8 @@ class TestPartViews(unittest.TestCase):
+         return path
+ 
+     def testStoredColorsHeadless(self):
++        if App.GuiUp:
++            self.skipTest("headless only: with the GUI the colours come from the view providers")
+         import PartViews
+ 
+         doc = App.openDocument(self._file_with_colors())
+@@ -831,3 +834,42 @@ class TestPartViewOptions(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class TestRenderList(unittest.TestCase):
++    """Several pictures from one opened file (--render-list); a section in each part's colour by
++    default (request 2026-11-30)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("renderlist")
++        b = self.doc.addObject("Part::Box", "Box")
++        b.Length = b.Width = b.Height = 10
++        self.doc.recompute()
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def test_render_list(self):
++        import json
++
++        import PartViews
++
++        spec = os.path.join(self.tmp, "views.json")
++        with open(spec, "w", encoding="utf-8") as f:
++            json.dump([{"name": "a.png", "view": "top", "size": "200x150"},
++                       {"name": "b.png", "view": "front", "section": "y=5", "size": "200x150"}], f)
++        written = PartViews.render_many(self.doc, spec)
++        self.assertEqual([os.path.basename(w) for w in written], ["a.png", "b.png"])
++        self.assertTrue(all(os.path.getsize(w) > 0 for w in written))
++        with self.assertRaises(ValueError):
++            PartViews.render_many(self.doc, [{"name": "c.png", "sectoin": "y=5"}])
++
++    def test_a_section_is_in_the_parts_colours_by_default(self):
++        import PartViews
++
++        self.assertEqual(PartViews._view_kw({"section": (App.Vector(), App.Vector(0, 0, 1))})["sectionColor"], "part")
++        self.assertEqual(PartViews._view_kw({"section": (App.Vector(), App.Vector(0, 0, 1)),
++                                             "sectionColor": (1, 0, 0)})["sectionColor"], (1, 0, 0))
++        self.assertNotIn("sectionColor", PartViews._view_kw({}))
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 539bdbcf8..6134d1614 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -39,7 +39,7 @@ set(Unified_Scripts
+ )
+ 
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py AIChatGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
++    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py CheckOnSave.py AIChatGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
+         CommandAliases.py CommandSearchGui.py CommandCatalogGen.py
+         UnifiedChrome.py OtherTools.svg UnifiedSettings.py Search.svg)
+ endif(BUILD_GUI)
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+new file mode 100644
+index 000000000..a99d5c4b7
+--- /dev/null
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The overlaps of the parts checked every time a FreeCAD document is saved (GUI and scripts).
++
++A model built by a script was saved, rendered and exported without the interference check: 16
++overlaps were found only when asked (request 2026-11-30, "保存したら必ずデザインチェックが走るように").
++The save itself is never stopped: the result is only said.
++  - With the GUI: the design check of the status bar runs; overlaps found are said in the
++    notification area and the report view.
++  - Without (FreeCADCmd, freecadcmd scripts): checked at once; on standard error one line for the
++    count and one per pair:  design-check: 2 overlaps in model.FCStd / design-check:   A x B 12.5 mm3 at (x, y, z)
++Pairs overlapping on purpose: DesignCheck.set_allowed_pairs(doc, ...) (kept in the file) or the
++parts' own lists (DesignCheck.allow_overlap). Off: preference
++BaseApp/Preferences/Mod/Unified/DesignCheck/CheckOnSave = false.
++"""
++
++import sys
++
++import FreeCAD as App
++
++PARAM = "User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck"
++
++
++def enabled():
++    return App.ParamGet(PARAM).GetBool("CheckOnSave", True)
++
++
++def report_lines(doc, filename, rep):
++    """The lines said on standard error after a save"""
++    import os
++
++    name = os.path.basename(filename or doc.FileName or doc.Name)
++    lines = ["design-check: %d overlap%s in %s" % (rep["count"], "" if rep["count"] == 1 else "s", name)]
++    for f in rep["interferences"]:
++        if f["volume"] is None:
++            lines.append("design-check:   %s x %s could not be measured" % (f["a"], f["b"]))
++            continue
++        c = f.get("center")
++        at = " at (%.1f, %.1f, %.1f)" % tuple(c) if c is not None else ""
++        lines.append("design-check:   %s x %s %.1f mm3%s" % (f["a"], f["b"], f["volume"], at))
++    for s in rep["skipped"]:
++        lines.append("design-check:   not checked: %s (%s)" % (s["label"], s["why"]))
++    return lines
++
++
++def check_now(doc, filename=None, stream=None):
++    """Check the saved document at once and say it (the way of a script). Returns the report"""
++    import DesignCheck
++
++    doc.recompute()
++    rep = DesignCheck.interference_report(doc)
++    out = stream or sys.stderr
++    for line in report_lines(doc, filename, rep):
++        out.write(line + "\n")
++    out.flush()
++    return rep
++
++
++class _Observer:
++    busy = False
++
++    def slotFinishSaveDocument(self, doc, filename):
++        if self.busy or not enabled():
++            return
++        self.busy = True
++        try:
++            if App.GuiUp:
++                import DesignCheckGui
++
++                DesignCheckGui.indicator.check_after_save(doc)
++            else:
++                check_now(doc, filename)
++        except Exception as e:  # the save is never undone by the check
++            App.Console.PrintWarning("design-check after saving: %s\n" % e)
++        finally:
++            self.busy = False
++
++
++_observer = None
++
++
++def install():
++    global _observer
++    if _observer is None:
++        _observer = _Observer()
++        App.addDocumentObserver(_observer)
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 0a61e06fd..8df36dcdb 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -585,7 +585,7 @@ def _common_volume(a, b):
+         try:
+             c = a.common(b)
+             v = c.Volume
+-            return v, (c.BoundBox.Center if v > 0 else None)
++            return v, (_solids_center(c) if v > 0 else None)
+         except Exception:
+             pass
+     total, box, failed = 0.0, None, False
+@@ -602,13 +602,10 @@ def _common_volume(a, b):
+                 continue
+             if v > 0:
+                 total += v
+-                if box is None:
+-                    box = App.BoundBox(c.BoundBox)
+-                else:
+-                    box.add(c.BoundBox)
++                box = (box or App.Vector()) + _solids_center(c) * v  # the centre of mass, weighted
+     if failed and total <= 0:
+         return None, None
+-    return total, (box.Center if box is not None else None)
++    return total, (box * (1.0 / total) if box is not None and total > 0 else None)
+ 
+ 
+ def _pair_compute(a, b, need_touch, opt):
+@@ -742,10 +739,14 @@ def _measure_overlaps(items, wanted, opt):
+         for x in shape.Solids or [shape]:
+             solids.append(x)
+             owner.append(n)
+-    found = Part.findInterferences(solids, minVolume=opt["interference_mm3"])
++    try:
++        # with the centre of mass of each overlap, from the boolean that measured it
++        found = Part.findInterferences(solids, minVolume=opt["interference_mm3"], centers=True)
++    except TypeError:  # an older Part without centers=
++        found = [(i, j, v, None) for i, j, v in Part.findInterferences(solids, minVolume=opt["interference_mm3"])]
+     out = {pair: [0.0, None, False] for pair in wanted}
+     fits, faces = opt.setdefault("thread_fits", {}), {}
+-    for i, j, volume in found:
++    for i, j, volume, at in found:
+         a, b = owner[i], owner[j]
+         pair = (a, b) if (a, b) in out else (b, a)
+         if a == b or pair not in out:
+@@ -764,10 +765,23 @@ def _measure_overlaps(items, wanted, opt):
+                     (fit["d"], fit["engaged"], need, solids[i].BoundBox.intersected(solids[j].BoundBox).Center))
+             continue
+         out[pair][0] += volume
+-        box = solids[i].BoundBox.intersected(solids[j].BoundBox)
+-        out[pair][1] = box.Center if box.isValid() else solids[i].BoundBox.Center
++        # Where they overlap: the centre of mass of the common part, weighted by the volume over
++        # the solids of the pair. The middle of the two boxes' overlap was tens of mm off for a
++        # thin pin 0.8 mm into a plate (the box of the overlap is the whole pin; reported 2026-11-30)
++        if at is not None:
++            here = App.Vector(*at)
++        else:
++            box = solids[i].BoundBox.intersected(solids[j].BoundBox)
++            here = box.Center if box.isValid() else solids[i].BoundBox.Center
++        prev = out[pair][1]
++        if prev is None:
++            out[pair][1] = (here * volume, volume)
++        else:
++            out[pair][1] = (prev[0] + here * volume, prev[1] + volume)
+     result = {}
+     for pair, (volume, center, failed) in out.items():
++        if center is not None:
++            center = center[0] * (1.0 / center[1]) if center[1] > 0 else None
+         if failed and volume <= opt["interference_mm3"]:
+             result[pair] = None  # measured again, slowly, below
+         else:
+@@ -775,6 +789,18 @@ def _measure_overlaps(items, wanted, opt):
+     return result
+ 
+ 
++def _solids_center(shape):
++    """The centre of mass of a shape of several solids (a compound has no CenterOfMass of its own)"""
++    solids = shape.Solids
++    total = sum(x.Volume for x in solids)
++    if total <= 0:
++        return shape.BoundBox.Center
++    acc = App.Vector()
++    for x in solids:
++        acc += x.CenterOfMass * x.Volume
++    return acc * (1.0 / total)
++
++
+ def check_interference(doc, issues, opt, shapes):
+     """部品どうしの干渉。opt["floating"] が真なら、どこにも接していない部品も調べる（重いので手動の検査だけ）"""
+     for _ in iter_interference(doc, issues, opt, shapes):
+@@ -1196,24 +1222,61 @@ def set_one_item(container, on=True):
+ PAIRS_PROP = "DesignCheckOverlapOK"
+ 
+ 
+-def load_pairs(path):
+-    """The pairs allowed to overlap, from a text file: one pair a line, "A, B" (or a tab between
+-    them); labels or names, * and ? match any characters; # begins a comment.
++def parse_pairs(text, source="pairs"):
++    """Pairs allowed to overlap, as written in a --ignore-pairs file: one pair a line, "A, B" (or a
++    tab between them); labels or names, * and ? match any characters; # begins a comment.
+     Returns [(pattern a, pattern b)]"""
+     pairs = []
+-    with open(path, encoding="utf-8-sig") as f:
+-        for n, line in enumerate(f, 1):
+-            line = line.split("#", 1)[0].strip()
+-            if not line:
+-                continue
+-            cut = line.split("\t") if "\t" in line else line.split(",")
+-            cut = [c.strip() for c in cut if c.strip()]
+-            if len(cut) != 2:
+-                raise ValueError("%s line %d: two parts are needed, \"A, B\": %r" % (path, n, line))
+-            pairs.append(tuple(cut))
++    for n, line in enumerate(text.splitlines(), 1):
++        line = line.split("#", 1)[0].strip()
++        if not line:
++            continue
++        cut = line.split("\t") if "\t" in line else line.split(",")
++        cut = [c.strip() for c in cut if c.strip()]
++        if len(cut) != 2:
++            raise ValueError("%s line %d: two parts are needed, \"A, B\": %r" % (source, n, line))
++        pairs.append(tuple(cut))
+     return pairs
+ 
+ 
++def load_pairs(path):
++    """The pairs allowed to overlap, from a text file (see parse_pairs)"""
++    with open(path, encoding="utf-8-sig") as f:
++        return parse_pairs(f.read(), path)
++
++
++PAIRS_META = "DesignCheckAllowedPairs"
++
++
++def allowed_pairs(doc):
++    """The pairs allowed to overlap kept in the document (set_allowed_pairs): [(a, b)]"""
++    try:
++        text = (doc.Meta or {}).get(PAIRS_META, "")
++    except Exception:
++        return []
++    try:
++        return parse_pairs(text, "the document's allowed pairs")
++    except ValueError:
++        return []
++
++
++def set_allowed_pairs(doc, pairs):
++    """Keep in the document the pairs allowed to overlap on purpose, used by every check of it (on
++    save, --design-check, the status bar): [(a, b)] or the text of a --ignore-pairs file. Labels or
++    names, * and ? match; groups and parts they are in match too"""
++    if isinstance(pairs, str):
++        parse_pairs(pairs, "pairs")  # said at once if it is not right
++        text = pairs
++    else:
++        text = "\n".join("%s, %s" % (a, b) for a, b in pairs)
++    meta = dict(doc.Meta or {})
++    if text.strip():
++        meta[PAIRS_META] = text
++    else:
++        meta.pop(PAIRS_META, None)
++    doc.Meta = meta
++
++
+ def allow_overlap(a, b, on=True):
+     """Say that the parts a and b overlap on purpose (kept in the file): the pair is not checked"""
+     for x, y in ((a, b), (b, a)):
+@@ -1231,7 +1294,7 @@ def _pair_rule(doc, patterns=None):
+     the groups and parts they are in"""
+     import fnmatch
+ 
+-    patterns = list(patterns or [])
++    patterns = list(patterns or []) + allowed_pairs(doc)  # and those kept in the document
+     memo = {}
+ 
+     def names(n):
+@@ -1441,6 +1504,45 @@ def interferences(doc=None, **options):
+     return out
+ 
+ 
++def skipped_parts(doc):
++    """What looks like a part but is not checked for overlaps, and why: [{"name", "label", "why"}]
++    (a mesh in the JSON neither as checked nor as left out could not be told from "no overlap")"""
++    found = parts(doc)
++    out = []
++    for o in doc.Objects:
++        if o.Name in found or not _visible(o):
++            continue
++        why = None
++        if o.isDerivedFrom("Mesh::Feature"):
++            why = "a mesh; make it a solid to check it"
++        elif o.isDerivedFrom("Points::Feature"):
++            why = "a point cloud"
++        elif o.isDerivedFrom("Part::Feature") and not _in_body(o) and not o.TypeId.startswith(
++                ("PartDesign::", "Sketcher::", "App::", "TechDraw::", "Measure::")) \
++                and not o.isDerivedFrom("Part::Part2DObject") and not o.isDerivedFrom("Part::Datum"):
++            s = _global_shape(o)
++            if s is None or s.isNull():
++                why = "no shape"
++            elif not s.Faces:
++                why = "lines only, no faces"
++        if why:
++            out.append({"name": o.Name, "label": o.Label, "why": why})
++    return out
++
++
++def interference_report(doc=None, ignore_pairs=None):
++    """The overlaps of the parts as a dict, for the end of a script that builds a model:
++    {"count": overlaps, "interferences": [{"a", "b", "names", "volume", "center"}],
++    "checked": [labels], "skipped": [{"name", "label", "why"}], "allowed_pairs": [[a, b]]}.
++    ignore_pairs [(a, b)] as --ignore-pairs; the pairs kept in the document count too"""
++    doc = doc or App.ActiveDocument
++    found = interferences(doc, **({"ignore_pairs": list(ignore_pairs)} if ignore_pairs else {}))
++    return {"count": sum(1 for f in found if f["volume"] is not None), "interferences": found,
++            "checked": sorted(doc.getObject(n).Label for n in parts(doc)),
++            "skipped": skipped_parts(doc),
++            "allowed_pairs": [list(p) for p in allowed_pairs(doc)] + [list(p) for p in (ignore_pairs or [])]}
++
++
+ def ignored_rules(obj):
+     """obj で無視すると決めた規則（ファイルに記録される）"""
+     return list(getattr(obj, IGNORE_PROP, []) or [])
+@@ -1563,9 +1665,11 @@ def cli_main():
+         print(json.dumps({"sweep": result}, ensure_ascii=False, indent=1))
+         errors = bool(result["hits"])
+     elif what == "interference":
+-        found = interferences(doc, **options)
+-        print(json.dumps({"interferences": found}, ensure_ascii=False, indent=1, default=lambda v: list(v)))
+-        errors = any(f["volume"] is not None for f in found)
++        rep = interference_report(doc, options.get("ignore_pairs"))
++        print(json.dumps({"interferences": rep["interferences"], "checked": rep["checked"],
++                          "skipped": rep["skipped"], "allowed_pairs": rep["allowed_pairs"]},
++                         ensure_ascii=False, indent=1, default=lambda v: list(v)))  # fmt: skip
++        errors = rep["count"] > 0
+     else:
+         issues = Issues()
+         shown, last = None, 0.0
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 7c959cc5e..fa60984ce 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -610,6 +610,7 @@ class Indicator:
+             self.steps = None
+             self.cancel_button.hide()
+             self.update_from(DesignCheck.summary(r))
++            self._said_after_save(self.step_doc, r)
+             return
+         if r.total:
+             # 部品の組を調べている間: 何組目かと、いま何を調べているか
+@@ -631,6 +632,32 @@ class Indicator:
+         self.button.setToolTip(translate("DesignCheck", "The design check could not finish: {0}").format(error))
+         self.button.show()
+ 
++    def check_after_save(self, doc):
++        """A document was saved: check it now (CheckOnSave) and say the overlaps when done"""
++        if not hasattr(self, "after_save"):
++            self.after_save = set()
++        self.after_save.add(doc.Name)
++        if App.ActiveDocument is doc:
++            self.timer.start(0)
++
++    def _said_after_save(self, doc, issues):
++        waiting = getattr(self, "after_save", set())
++        if doc is None or doc.Name not in waiting:
++            return
++        waiting.discard(doc.Name)
++        overlaps = [i for i in issues if i.rule in ("interference", "interference_unchecked")]
++        if not overlaps:
++            return
++        names = []
++        for i in overlaps[:8]:
++            objs = [doc.getObject(n) for n in i.objects]
++            names.append(" × ".join(o.Label for o in objs if o is not None))
++        more = "" if len(overlaps) <= 8 else translate("DesignCheck", " and {0} more").format(len(overlaps) - 8)
++        # the notification area and the report view; the save itself is not undone
++        App.Console.PrintWarning(
++            translate("DesignCheck", "Saved. {0} pairs of parts overlap: {1}{2} (the list: the check button "
++                                     "at the bottom right)").format(len(overlaps), ", ".join(names), more) + "\n")
++
+     def update_from(self, sm):
+         if self.button is None:
+             return
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index fae0033e1..afd07b8e7 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -828,6 +828,14 @@
+         <source>Close</source>
+         <translation>閉じる</translation>
+     </message>
++    <message>
++        <source>Saved. {0} pairs of parts overlap: {1}{2} (the list: the check button at the bottom right)</source>
++        <translation>保存しました。部品の重なりが {0} 組あります: {1}{2}（一覧は右下の「検査」）</translation>
++    </message>
++    <message>
++        <source> and {0} more</source>
++        <translation> ほか {0} 組</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_DesignCheck</name>
+diff --git a/src/Mod/Unified/Init.py b/src/Mod/Unified/Init.py
+index bac36d6de..9b622a8fe 100644
+--- a/src/Mod/Unified/Init.py
++++ b/src/Mod/Unified/Init.py
+@@ -69,3 +69,12 @@ def _install_expression_relink():
+ 
+ 
+ _install_expression_relink()
++
++# The overlaps of the parts checked every time a document is saved (GUI and scripts; preference
++# Mod/Unified/DesignCheck/CheckOnSave)
++try:
++    import CheckOnSave
++
++    CheckOnSave.install()
++except Exception as e:  # noqa: BLE001
++    FreeCAD.Console.PrintLog("CheckOnSave: %s\n" % e)
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index bdefcb67b..b8c133ab2 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -151,6 +151,68 @@ class DesignCheckOverlapTest(unittest.TestCase):
+         self.assertEqual([i.severity for i in issues if i.rule == "interference_unchecked"], [DesignCheck.WARNING])
+ 
+ 
++class DesignCheckOnSaveTest(unittest.TestCase):
++    # Checked on every save; where an overlap is; pairs kept in the document; meshes said
++    # (request 2026-11-30: 16 overlaps of a script-built model found only when asked)
++    def setUp(self):
++        DesignCheck._PAIR_CACHE.clear()
++        self.doc = App.newDocument("onsave")
++        self.plate = self.doc.addObject("Part::Feature", "Plate")
++        self.plate.Shape = Part.makeBox(100, 100, 5)
++        self.pin = self.doc.addObject("Part::Feature", "Pin")
++        self.pin.Shape = Part.makeCylinder(1, 50, App.Vector(50, 50, 4.2))  # 0.8 mm into the plate
++        self.lid = self.doc.addObject("Part::Feature", "Lid")
++        self.lid.Shape = Part.makeBox(20, 20, 5, App.Vector(90, 0, 0))
++        self.doc.recompute()
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def test_the_centre_is_where_they_overlap(self):
++        pin = [f for f in DesignCheck.interferences(self.doc) if set(f["names"]) == {"Plate", "Pin"}][0]
++        # the middle of the 0.8 mm of the pin in the plate, not of the whole pin's box (tens of mm off)
++        self.assertTrue(App.Vector(pin["center"]).isEqual(App.Vector(50, 50, 4.6), 1e-6), pin["center"])
++
++    def test_pairs_kept_in_the_document(self):
++        DesignCheck.set_allowed_pairs(self.doc, "Lid, Plate  # on purpose\n")
++        rep = DesignCheck.interference_report(self.doc)
++        self.assertEqual([sorted(f["names"]) for f in rep["interferences"]], [["Pin", "Plate"]])
++        self.assertEqual(rep["allowed_pairs"], [["Lid", "Plate"]])
++        path = os.path.join(self.tmp, "kept.FCStd")
++        self.doc.saveAs(path)
++        App.closeDocument(self.doc.Name)
++        self.doc = App.openDocument(path)
++        self.assertEqual(DesignCheck.allowed_pairs(self.doc), [("Lid", "Plate")])  # kept in the file
++        with self.assertRaises(ValueError):
++            DesignCheck.set_allowed_pairs(self.doc, "only one")
++
++    def test_a_mesh_is_said_not_checked(self):
++        import Mesh
++
++        m = self.doc.addObject("Mesh::Feature", "Stl")
++        m.Mesh = Mesh.createBox(10, 10, 10)
++        self.doc.recompute()
++        rep = DesignCheck.interference_report(self.doc)
++        self.assertIn("Plate", rep["checked"])
++        self.assertEqual([s["name"] for s in rep["skipped"]], ["Stl"])
++
++    def test_checked_on_save(self):
++        import io
++
++        import CheckOnSave
++
++        out = io.StringIO()
++        rep = CheckOnSave.check_now(self.doc, "model.FCStd", out)
++        self.assertEqual(rep["count"], 2)
++        lines = out.getvalue().splitlines()
++        self.assertEqual(lines[0], "design-check: 2 overlaps in model.FCStd")
++        self.assertTrue(any("Pin" in l and "at (50.0, 50.0, 4.6)" in l for l in lines), lines)
++        # the save is a hook of the document: saving says it on stderr (here: no GUI)
++        self.assertTrue(CheckOnSave.enabled())
++
++
+ class DesignCheckPairsTest(unittest.TestCase):
+     # a line through its eyebolt, a worker and a banner: overlaps on purpose, said every time
+     # (asked from a gate's project on 0.8.2)
+diff --git a/src/Mod/Unified/ViewOnOpen.py b/src/Mod/Unified/ViewOnOpen.py
+index ddb6d51be..0f5243e7b 100644
+--- a/src/Mod/Unified/ViewOnOpen.py
++++ b/src/Mod/Unified/ViewOnOpen.py
+@@ -143,11 +143,12 @@ class _Observer:
+     """Only once per document, right after it was opened: a camera the user zoomed in to look at
+     a detail is not taken away later"""
+ 
+-    def slotCreatedDocument(self, doc):  # App: a document made or opened (before its contents)
+-        _pending.add(doc.Name)
++    # Registered with App and Gui: the Gui calls come with a Gui.Document (its App one in .Document)
++    def slotCreatedDocument(self, doc):  # a document made or opened (before its contents)
++        _pending.add(getattr(doc, "Document", doc).Name)
+ 
+     def slotDeletedDocument(self, doc):
+-        _pending.discard(doc.Name)
++        _pending.discard(getattr(doc, "Document", doc).Name)
+ 
+     def slotActivateDocument(self, doc):  # Gui: its view shown (after the contents and the view)
+         from PySide import QtCore
+-- 
+2.43.0
+
