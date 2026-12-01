@@ -353,7 +353,7 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 <!-- upstream-prs:start -->
 ### LibreDWG
 
-取り込み済み 10・本家が実装し直して取り込み 5・審査中 0・見送り 2（17 本）
+取り込み済み 10・本家が実装し直して取り込み 5・審査中 1・見送り 2（18 本）
 
 | PR | 内容 | 状態 |
 |---|---|---|
@@ -374,6 +374,7 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 | [#1610](https://github.com/LibreDWG/libredwg/pull/1610) | R2007 以降で書くと図形の材質が消える | ✅ 取り込み済み（2026-12-01） |
 | [#1611](https://github.com/LibreDWG/libredwg/pull/1611) | R2000 にしたグラデーションのハッチの色 | ✅ 取り込み済み（2026-12-01） |
 | [#1612](https://github.com/LibreDWG/libredwg/pull/1612) | R2004 のファイル依存一覧（FileDepList）が読めない | ✅ 取り込み済み（2026-12-01） |
+| [#1617](https://github.com/LibreDWG/libredwg/pull/1617) | AUTHORS（貢献者の一覧）に名前を追加（保守担当から頼まれて） | ⏳ 審査中 |
 <!-- upstream-prs:end -->
 
 ## 0.9.10 の変更
