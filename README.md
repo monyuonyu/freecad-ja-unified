@@ -343,6 +343,39 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 あわせて、組立のソルバー（OndselSolver）で、Linux・macOS では組立の書き出し（ASMT）の関節の種類名が壊れる不具合を直した
 （型の名前を Windows の形を前提に切り出していた。本家の試験 #32922 が Linux で落ちて分かった）。
 
+## 本家に返した修正
+
+改良版で見つけて直した不具合は、本家にも送っている。LibreDWG では、ODA File Converter と ACadSharp
+（独立した 2 つの実装）で書き出した図面を確かめ、本家でも起きることを示せたものだけを、1 件ずつ小さな PR にしている。
+「本家が実装し直して取り込み」は、著作権の手続き（FSF への譲渡、2026-11 に返送）が済む前だったため、
+保守担当がこちらの説明をもとに自分で書き直して取り込んだもの。表は `tools/upstream_prs.py` で GitHub から作り直す。
+
+<!-- upstream-prs:start -->
+### LibreDWG
+
+取り込み済み 10・本家が実装し直して取り込み 5・審査中 0・見送り 2（17 本）
+
+| PR | 内容 | 状態 |
+|---|---|---|
+| [#1440](https://github.com/LibreDWG/libredwg/pull/1440) | アジアの文字コード（CP932 など）で UTF-8 から変換すると文字が化ける | ✅ 取り込み済み（2026-10-22） |
+| [#1441](https://github.com/LibreDWG/libredwg/pull/1441) | JSON に NaN・無限大を出さない | — 見送り（不正な値を見つけるため、わざと出している） |
+| [#1442](https://github.com/LibreDWG/libredwg/pull/1442) | R13〜R2018 の読み込みの修正（クラス・色・MTEXT・ACIS・AuxHeader・画層・拡張データ） | ☑️ 本家が実装し直して取り込み（同じ修正が master に入った） |
+| [#1443](https://github.com/LibreDWG/libredwg/pull/1443) | R2010 以降の ATTRIB、R2018 の複数行の属性 | ☑️ 本家が実装し直して取り込み（同じ修正が master に入った） |
+| [#1444](https://github.com/LibreDWG/libredwg/pull/1444) | 新しい版（と R13/R14）から R2000 を AutoCAD と同じに書く | ☑️ 本家が実装し直して取り込み（master の 3050e5471） |
+| [#1445](https://github.com/LibreDWG/libredwg/pull/1445) | DXF の読み書き（dwg2dxf・dxf2dwg）の修正 | ☑️ 本家が実装し直して取り込み（master の 65de1100b..03f0a648d） |
+| [#1446](https://github.com/LibreDWG/libredwg/pull/1446) | 表（TABLE・TABLECONTENT・TABLESTYLE）の読み書き、R2000 への変換、DXF | ☑️ 本家が実装し直して取り込み（master の 0b2f82132..edf7f53de） |
+| [#1447](https://github.com/LibreDWG/libredwg/pull/1447) | 読めない図形をプロキシとして残す | — 見送り（プロキシは別の意味を持つ（本家は UNKNOWN・PLACEHOLDER で残す）） |
+| [#1604](https://github.com/LibreDWG/libredwg/pull/1604) | R2004 で書き直すと 8KB の壊れたファイルになる（セクション数） | ✅ 取り込み済み（2026-12-01） |
+| [#1605](https://github.com/LibreDWG/libredwg/pull/1605) | AEC の図面を R2000 にすると 51MB になり ODA が開けない（空間索引） | ✅ 取り込み済み（2026-12-01） |
+| [#1606](https://github.com/LibreDWG/libredwg/pull/1606) | R14 の DXF を R2000 にすると BYLAYER などの綴りが残る（FreeCAD の DWG 書き出し） | ✅ 取り込み済み（2026-12-01） |
+| [#1607](https://github.com/LibreDWG/libredwg/pull/1607) | 表の上書き値を ODA の仕様書どおりに読む（文字の高さが 1.5e+300 になっていた） | ✅ 取り込み済み（2026-12-01） |
+| [#1608](https://github.com/LibreDWG/libredwg/pull/1608) | DXF の寸法スタイルの色（ODA が色番号 15810 と警告） | ✅ 取り込み済み（2026-12-01） |
+| [#1609](https://github.com/LibreDWG/libredwg/pull/1609) | R2018 で書くと、文字の無い線種にも文字列の領域が付き ODA が読めない | ✅ 取り込み済み（2026-12-01） |
+| [#1610](https://github.com/LibreDWG/libredwg/pull/1610) | R2007 以降で書くと図形の材質が消える | ✅ 取り込み済み（2026-12-01） |
+| [#1611](https://github.com/LibreDWG/libredwg/pull/1611) | R2000 にしたグラデーションのハッチの色 | ✅ 取り込み済み（2026-12-01） |
+| [#1612](https://github.com/LibreDWG/libredwg/pull/1612) | R2004 のファイル依存一覧（FileDepList）が読めない | ✅ 取り込み済み（2026-12-01） |
+<!-- upstream-prs:end -->
+
 ## 0.9.10 の変更
 
 - **パネルを右端の固定の欄に**: 道具のパネルが 3D 画面の上に浮いて出ていたのをやめ、画面の右端に高さいっぱいの欄として出す（3D 画面は隠れない）。「✕ やめる」「✓ 終わる」は欄の下に（Enter・Esc でも）。設計の検査の一覧は開いたままほかの道具を使える欄になり、編集を始めるとその下に並ぶ。短い一覧（丸めの辺など）は中身の高さに
