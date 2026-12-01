@@ -7,14 +7,19 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 TARGET=${2:-linux}
-VERSION=0.14.8601
-SHA256=f1140a219d6edb291e55fad740be6c5e49c046fee558860575aeef110caa4ef9
+VERSION=0.15.9403
+SHA256=c97ad08712174838593d53afece78ff6a2c5abc8e7ea6883190ddf22000db4d9
 URL=https://github.com/LibreDWG/libredwg/releases/download/$VERSION/libredwg-$VERSION.tar.xz
+# The upstream tarball kept in this repository: upstream deletes its older releases (0.14.8601
+# was gone on 2026-11-30 and the release build failed with a 404); the URL only as a fallback
+KEPT="$HERE/third_party/libredwg-$VERSION.tar.xz"
 
 WORK=$(mktemp -d)
 cd "$WORK"
 if [ -n "${LIBREDWG_TARBALL:-}" ]; then
   cp "$LIBREDWG_TARBALL" libredwg.tar.xz
+elif [ -f "$KEPT" ]; then
+  cp "$KEPT" libredwg.tar.xz
 else
   curl -fsSL -o libredwg.tar.xz "$URL"
 fi
