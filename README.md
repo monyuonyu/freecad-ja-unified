@@ -375,6 +375,14 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 | [#1611](https://github.com/LibreDWG/libredwg/pull/1611) | R2000 にしたグラデーションのハッチの色 | ✅ 取り込み済み（2026-12-01） |
 | [#1612](https://github.com/LibreDWG/libredwg/pull/1612) | R2004 のファイル依存一覧（FileDepList）が読めない | ✅ 取り込み済み（2026-12-01） |
 | [#1617](https://github.com/LibreDWG/libredwg/pull/1617) | AUTHORS（貢献者の一覧）に名前を追加（保守担当から頼まれて） | ⏳ 審査中 |
+
+### FreeCAD
+
+取り込み済み 0・本家が実装し直して取り込み 0・審査中 1・見送り 0（1 本）
+
+| PR | 内容 | 状態 |
+|---|---|---|
+| [#34746](https://github.com/FreeCAD/FreeCAD/pull/34746) | TechDraw: ビューやページを消すと、ハッチや寸法が残る・ページの削除で落ちる（#33799） | ⏳ 審査中 |
 <!-- upstream-prs:end -->
 
 ## 0.9.10 の変更
