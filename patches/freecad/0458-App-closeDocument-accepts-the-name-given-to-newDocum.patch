@@ -1,0 +1,111 @@
+From 85d3e4404fb59306996d849be00808ebce985045 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 7 Dec 2026 02:55:17 +0900
+Subject: [PATCH 458/460] App: closeDocument() accepts the name given to
+ newDocument() (FreeCAD#15966)
+
+FreeCAD.newDocument("some-thing") makes the internal name "some_thing"
+(a '-' is not allowed) and keeps "some-thing" as the label, so
+FreeCAD.closeDocument("some-thing") raised NameError: it looked up the
+internal name only.
+
+When no document has the given internal name, ApplicationPy's
+closeDocument now closes the document whose label is that name, if
+exactly one document has it. The internal name still wins, and an
+unknown or ambiguous name still raises NameError. The C++
+Application::closeDocument() is unchanged.
+
+Test: TestApp Document.DocumentCloseByLabelCases
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/ApplicationPy.cpp | 15 ++++++++++++++-
+ src/Mod/Test/Document.py  | 39 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/src/App/ApplicationPy.cpp b/src/App/ApplicationPy.cpp
+index 33caf6c82..ef28ad2ea 100644
+--- a/src/App/ApplicationPy.cpp
++++ b/src/App/ApplicationPy.cpp
+@@ -225,6 +225,19 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
+     char* pstr = nullptr;
+     if (PyArg_ParseTuple(args, "s", &pstr)) {
+         Document* doc = GetApplication().getDocument(pstr);
++        if (!doc) {
++            // newDocument("some-thing") makes the internal name "some_thing" and keeps the
++            // given name as the label: accept the label when exactly one document has it
++            for (Document* candidate : GetApplication().getDocuments()) {
++                if (candidate->Label.getStrValue() == pstr) {
++                    if (doc) {
++                        doc = nullptr;  // ambiguous
++                        break;
++                    }
++                    doc = candidate;
++                }
++            }
++        }
+         if (!doc) {
+             PyErr_Format(PyExc_NameError, "Unknown document '%s'", pstr);
+             return nullptr;
+@@ -234,7 +247,7 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
+             return nullptr;
+         }
+ 
+-        if (!GetApplication().closeDocument(pstr)) {
++        if (!GetApplication().closeDocument(doc->getName())) {
+             PyErr_Format(PyExc_RuntimeError, "Closing the document '%s' failed", pstr);
+             return nullptr;
+         }
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index 678575bd6..c8f8323c1 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -709,6 +709,45 @@ class DocumentBasicCases(unittest.TestCase):
+         FreeCAD.closeDocument("CreateTest")
+ 
+ 
++class DocumentCloseByLabelCases(unittest.TestCase):
++    """closeDocument() with the name given to newDocument() (issue 15966)"""
++
++    def tearDown(self):
++        for name in list(FreeCAD.listDocuments()):
++            if name.startswith("close_by_label"):
++                FreeCAD.closeDocument(name)
++
++    def testCloseSanitizedName(self):
++        # '-' is not allowed in an internal name: the document is close_by_label_a,
++        # labelled close-by-label-a
++        doc = FreeCAD.newDocument("close-by-label-a")
++        self.assertEqual(doc.Name, "close_by_label_a")
++        FreeCAD.closeDocument("close-by-label-a")
++        self.assertNotIn("close_by_label_a", FreeCAD.listDocuments())
++
++    def testInternalNameFirst(self):
++        # the internal name wins over a label
++        first = FreeCAD.newDocument("close_by_label_b")
++        other = FreeCAD.newDocument("close_by_label_c")
++        other.Label = "close_by_label_b"
++        FreeCAD.closeDocument("close_by_label_b")
++        self.assertNotIn("close_by_label_b", FreeCAD.listDocuments())
++        self.assertIn("close_by_label_c", FreeCAD.listDocuments())
++
++    def testAmbiguousLabel(self):
++        first = FreeCAD.newDocument("close_by_label_d")
++        second = FreeCAD.newDocument("close_by_label_e")
++        first.Label = second.Label = "close-by-label-same"
++        with self.assertRaises(NameError):
++            FreeCAD.closeDocument("close-by-label-same")
++        self.assertIn("close_by_label_d", FreeCAD.listDocuments())
++        self.assertIn("close_by_label_e", FreeCAD.listDocuments())
++
++    def testUnknownName(self):
++        with self.assertRaises(NameError):
++            FreeCAD.closeDocument("close-by-label-nothing")
++
++
+ class DocumentDuplicateLabelCases(unittest.TestCase):
+     """Tests for the DuplicateLabels document preference (issue #25519)."""
+ 
+-- 
+2.43.0
+

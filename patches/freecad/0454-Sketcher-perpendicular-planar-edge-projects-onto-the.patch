@@ -1,0 +1,170 @@
+From 0b3d774c0d5f9a05dd45f2214e51665a23bbef7b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 7 Dec 2026 02:45:59 +0900
+Subject: [PATCH 454/460] Sketcher: perpendicular planar edge projects onto the
+ right line (FreeCAD#29677)
+
+A planar spline in a plane perpendicular to the sketch was projected to a
+horizontal line at the mean y of its ends (y=44.2 in the report) instead
+of the line joining them. processEdge() turns the edge so that its plane
+normal is along the sketch Y axis, takes the bounding box (flat in Y) and
+turns the extreme points back. Two things were wrong:
+- d0b98703c (issue 25720) averaged the Y of the two points after turning
+  them back, which flattens every line that is not horizontal; the
+  average belongs in the aligned frame, before turning back.
+- the angle was the unsigned angle between the normal and the Y axis,
+  which turns the normal the wrong way for half of the orientations
+  (e.g. 30 or 45 degrees), so the box was not flat. It is now the signed
+  angle of the normal in the sketch frame.
+
+Test: TestSketcherApp TestPerpendicularPlanarProjection (planes at
+twelve angles, on an unplaced and a placed sketch).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Sketcher/App/SketchObjectExternal.cpp | 24 +++++---
+ src/Mod/Sketcher/CMakeLists.txt               |  1 +
+ .../TestPerpendicularPlanarProjection.py      | 58 +++++++++++++++++++
+ src/Mod/Sketcher/TestSketcherApp.py           |  1 +
+ 4 files changed, 76 insertions(+), 8 deletions(-)
+ create mode 100644 src/Mod/Sketcher/SketcherTests/TestPerpendicularPlanarProjection.py
+
+diff --git a/src/Mod/Sketcher/App/SketchObjectExternal.cpp b/src/Mod/Sketcher/App/SketchObjectExternal.cpp
+index 7c10f79c9..fd80cc8c4 100644
+--- a/src/Mod/Sketcher/App/SketchObjectExternal.cpp
++++ b/src/Mod/Sketcher/App/SketchObjectExternal.cpp
+@@ -2018,7 +2018,13 @@ void processEdge(const TopoDS_Edge& edge,
+             // Align the z axis of the edge plane to the y axis of the projection
+             // plane,  so that the extreme bound will be a line in the x axis direction
+             // of the projection plane.
+-            double angle = plane.Axis().Direction().Angle(sketchPlane.YAxis().Direction());
++            // The angle is signed and measured in the sketch frame: the unsigned angle to
++            // the Y axis turned the normal the wrong way for half of the orientations, and
++            // the bounding box was then not flat (issue 29677)
++            gp_Dir normal = plane.Axis().Direction();
++            Base::Vector3d localNormal =
++                invPlm.getRotation().multVec(Base::Vector3d(normal.X(), normal.Y(), normal.Z()));
++            double angle = pi / 2 - atan2(localNormal.y, localNormal.x);
+ 
+             gp_Trsf trsf;
+             if (fabs(angle) > Precision::Angular()) {
+@@ -2036,19 +2042,21 @@ void processEdge(const TopoDS_Edge& edge,
+                 throw Base::CADKernelError("Invalid bounding box");
+             }
+ 
+-            gp_Pnt p1(bbox.MinX, bbox.MinY, 0);
+-            gp_Pnt p2(bbox.MaxX, bbox.MaxY, 0);
++            // The bounding box has no expansion in Y direction of the aligned frame.
++            // Due to possible rounding errors force the same y value for both points
++            // (issue 25720). This must be done before rotating back: in the sketch
++            // frame the line is not horizontal in general (issue 29677)
++            double midY = (bbox.MinY + bbox.MaxY) / 2.0;
++            gp_Pnt p1(bbox.MinX, midY, 0);
++            gp_Pnt p2(bbox.MaxX, midY, 0);
+             if (fabs(angle) > Precision::Angular()) {
+                 trsf.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(0, 0, 1)), -angle);
+                 p1.Transform(trsf);
+                 p2.Transform(trsf);
+             }
+ 
+-            // The bounding box has no expansion in Y direction.
+-            // Due to possible rounding errors force the same y
+-            // value for both points. This fixes issue 25720
+-            Base::Vector3d P1(p1.X(), (p1.Y() + p2.Y()) / 2.0, 0);
+-            Base::Vector3d P2(p2.X(), (p1.Y() + p2.Y()) / 2.0, 0);
++            Base::Vector3d P1(p1.X(), p1.Y(), 0);
++            Base::Vector3d P2(p2.X(), p2.Y(), 0);
+ 
+             // check for degenerated case when the line is collapsed to a point
+             if (p1.SquareDistance(p2) < Precision::SquareConfusion()) {
+diff --git a/src/Mod/Sketcher/CMakeLists.txt b/src/Mod/Sketcher/CMakeLists.txt
+index 593a17611..e407ab111 100644
+--- a/src/Mod/Sketcher/CMakeLists.txt
++++ b/src/Mod/Sketcher/CMakeLists.txt
+@@ -24,6 +24,7 @@ set(Sketcher_TestScripts
+     SketcherTests/TestSketchCarbonCopyReverseMapping.FCStd
+     SketcherTests/TestPerpendicularArcProjection.py
+     SketcherTests/TestPerpendicularArcProjection.FCStd
++    SketcherTests/TestPerpendicularPlanarProjection.py
+     SketcherTests/TestSketchInternalFaces.py
+     SketcherTests/TestSketcherEllipse.py
+ )
+diff --git a/src/Mod/Sketcher/SketcherTests/TestPerpendicularPlanarProjection.py b/src/Mod/Sketcher/SketcherTests/TestPerpendicularPlanarProjection.py
+new file mode 100644
+index 000000000..c6fd369f3
+--- /dev/null
++++ b/src/Mod/Sketcher/SketcherTests/TestPerpendicularPlanarProjection.py
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Projection of a planar curve whose plane is perpendicular to the sketch (issue 29677)."""
++
++import math
++import unittest
++
++import FreeCAD as App
++import Part
++import Sketcher
++
++
++class TestPerpendicularPlanarProjection(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("PerpendicularPlanar29677")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def project(self, degrees, placement=App.Placement()):
++        """A spline in the vertical plane through the Z axis at 'degrees' from X, going
++        monotonically from A to B along that direction, projected onto an XY sketch: the
++        result must be the segment A-B (not a horizontal line at the mean y)."""
++        d = App.Vector(math.cos(math.radians(degrees)), math.sin(math.radians(degrees)), 0)
++        origin = App.Vector(5, -3, 0)
++        poles = [origin + d * s + App.Vector(0, 0, z)
++                 for s, z in ((0, 0), (10, 8), (25, -6), (40, 3), (55, 0))]
++        curve = Part.BSplineCurve()
++        curve.buildFromPoles(poles)
++        source = self.doc.addObject("Part::Feature", "Source")
++        source.Shape = curve.toShape()
++        source.Placement = placement
++        sketch = self.doc.addObject("Sketcher::SketchObject", "Sketch")
++        sketch.Placement = placement
++        sketch.addExternal(source.Name, "Edge1")
++        self.doc.recompute()
++        self.assertEqual(len(sketch.ExternalGeo), 3)
++        line = sketch.ExternalGeo[2]
++        self.assertIsInstance(line, Part.LineSegment)
++        a, b = poles[0], poles[-1]
++        a.z = b.z = 0
++        p, q = line.StartPoint, line.EndPoint
++        error = min(max((p - a).Length, (q - b).Length), max((p - b).Length, (q - a).Length))
++        self.assertLess(error, 1e-6, "%g degrees: %s %s, expected %s %s" % (degrees, p, q, a, b))
++
++    def testAngles(self):
++        for degrees in (0, 30, 45, 60, 90, 120, 150, 180, 210, -30, -60, -120):
++            with self.subTest(degrees=degrees):
++                self.project(degrees)
++                for o in self.doc.Objects:
++                    self.doc.removeObject(o.Name)
++
++    def testAnglesPlacedSketch(self):
++        placement = App.Placement(App.Vector(7, -11, 13), App.Rotation(App.Vector(1, 2, 3), 40))
++        for degrees in (0, 30, 45, 120, 210, -60):
++            with self.subTest(degrees=degrees):
++                self.project(degrees, placement)
++                for o in self.doc.Objects:
++                    self.doc.removeObject(o.Name)
+diff --git a/src/Mod/Sketcher/TestSketcherApp.py b/src/Mod/Sketcher/TestSketcherApp.py
+index 7bdc66100..9c77b8813 100644
+--- a/src/Mod/Sketcher/TestSketcherApp.py
++++ b/src/Mod/Sketcher/TestSketcherApp.py
+@@ -30,6 +30,7 @@ from SketcherTests.TestSketchExpression import TestSketchExpression
+ from SketcherTests.TestSketchValidateCoincidents import TestSketchValidateCoincidents
+ from SketcherTests.TestSketchCarbonCopyReverseMapping import TestSketchCarbonCopyReverseMapping
+ from SketcherTests.TestPerpendicularArcProjection import TestPerpendicularArcProjection
++from SketcherTests.TestPerpendicularPlanarProjection import TestPerpendicularPlanarProjection
+ from SketcherTests.TestSketchInternalFaces import TestSketchInternalFaces
+ from SketcherTests.TestSketcherEllipse import TestSketcherEllipse
+ 
+-- 
+2.43.0
+

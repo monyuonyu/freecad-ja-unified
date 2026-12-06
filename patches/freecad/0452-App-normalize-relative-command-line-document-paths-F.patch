@@ -1,0 +1,157 @@
+From 2d26bf9166d2447e001a5d7009d10b42ddbe49b0 Mon Sep 17 00:00:00 2001
+From: Ayaan Ahmad <ahmadayaan00@gmail.com>
+Date: Mon, 7 Dec 2026 02:40:51 +0900
+Subject: [PATCH 452/460] App: normalize relative command-line document paths
+ (FreeCAD#28683)
+
+`FreeCADCmd box.FCStd` opened the document with the relative FileName
+"box.FCStd". An App::Link from a document saved in another folder then
+resolved and stored that path relative to its own folder
+(file="box.FCStd"), so the saved link pointed nowhere (and a debug build
+asserted in App::Link creation).
+
+Application::processFiles() now makes a relative command-line path
+absolute before opening it. "No such file" still names the path as typed.
+
+Test: App_tests_run ApplicationTest.processFilesNormalizesRelativeDocumentPathsForLinks
+
+Cherry-picked from FreeCAD PR #28951 (unmerged)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp       | 10 ++++-
+ tests/src/App/Application.cpp | 78 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 86 insertions(+), 2 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 8854d23b7..915403641 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -3356,6 +3356,11 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+     bool sawScript = false;
+     for (const auto & it : files) {
+         Base::FileInfo file(it);
++        if (!QFileInfo(QString::fromUtf8(file.filePath().c_str())).isAbsolute()) {
++            // Keep command-line-opened documents registered to their real filesystem path.
++            const QString absolutePath = QFileInfo(QString::fromUtf8(it.c_str())).absoluteFilePath();
++            file = Base::FileInfo(absolutePath.toUtf8().constData());
++        }
+         // Can we safely remove the isSymlink check and directly query the canonical
+         // path for every string? The reason for avoiding it currently is that
+         // getCannonicalPath will log an error if the file doesn't exist
+@@ -3373,10 +3378,11 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+             if (sawScript) {
+                 // 'FreeCADCmd script.py value': arguments for the script go after '--'
+                 Base::Console().error("No such file: {} (to pass it to the script use: "
+-                                      "script.py -- {})\n", file.filePath(), it);
++                                      "script.py -- {})\n", it, it);
+             }
+             else {
+-                Base::Console().error("No such file: {}\n", file.filePath());
++                // the path as typed, not the absolute one made above
++                Base::Console().error("No such file: {}\n", it);
+             }
+             continue;
+         }
+diff --git a/tests/src/App/Application.cpp b/tests/src/App/Application.cpp
+index 8ef65ecb7..f5723274b 100644
+--- a/tests/src/App/Application.cpp
++++ b/tests/src/App/Application.cpp
+@@ -2,6 +2,12 @@
+ 
+ #include <gtest/gtest.h>
+ #define FC_OS_MACOSX 1
++#include <filesystem>
++
++#include "App/Application.h"
++#include "App/Document.h"
++#include "App/Link.h"
++#include "Base/FileInfo.h"
+ #include "App/ProgramOptionsUtilities.h"
+ 
+ #include <src/App/InitApplication.h>
+@@ -19,6 +25,16 @@ protected:
+     {
+         tests::initApplication();
+     }
++
++    void SetUp() override
++    {
++        App::GetApplication().closeAllDocuments();
++    }
++
++    void TearDown() override
++    {
++        App::GetApplication().closeAllDocuments();
++    }
+ };
+ 
+ TEST_F(ApplicationTest, fCustomSyntaxLookup)
+@@ -57,3 +73,65 @@ TEST_F(ApplicationTest, fCustomSyntaxEmptyIn)
+     Spr exp {"", ""};
+     EXPECT_EQ(res, exp);
+ };
++
++TEST_F(ApplicationTest, processFilesNormalizesRelativeDocumentPathsForLinks)
++{
++    namespace fs = std::filesystem;
++
++    struct CurrentPathGuard
++    {
++        explicit CurrentPathGuard(fs::path path)
++            : original(std::move(path))
++        {}
++
++        ~CurrentPathGuard()
++        {
++            fs::current_path(original);
++        }
++
++        fs::path original;
++    };
++
++    const fs::path originalPath = fs::current_path();
++    CurrentPathGuard pathGuard(originalPath);
++
++    const fs::path root = Base::FileInfo::getTempFileName("fc28683");
++    fs::remove(root);
++    fs::create_directories(root / "cwd");
++    fs::create_directories(root / "owner");
++
++    const fs::path sourceFile = root / "cwd" / "box.FCStd";
++    const fs::path ownerFile = root / "owner" / "owner.FCStd";
++
++    auto sourceName = App::GetApplication().getUniqueDocumentName("box_source");
++    auto* sourceDoc = App::GetApplication().newDocument(sourceName.c_str(), "box");
++    ASSERT_NE(sourceDoc, nullptr);
++    ASSERT_NE(sourceDoc->addObject("App::DocumentObjectGroup", "Target"), nullptr);
++    ASSERT_TRUE(sourceDoc->saveAs(sourceFile.string().c_str()));
++    App::GetApplication().closeDocument(sourceDoc->getName());
++
++    fs::current_path(root / "cwd");
++    auto processed = App::Application::processFiles({std::string("box.FCStd")});
++    ASSERT_EQ(processed.size(), 1);
++    EXPECT_EQ(processed.front(), "box.FCStd");
++
++    auto* reopenedDoc = App::GetApplication().getDocument("box");
++    ASSERT_NE(reopenedDoc, nullptr);
++    EXPECT_EQ(fs::path(reopenedDoc->getFileName()), sourceFile);
++
++    auto* target = reopenedDoc->getObject("Target");
++    ASSERT_NE(target, nullptr);
++
++    auto ownerName = App::GetApplication().getUniqueDocumentName("owner_doc");
++    auto* ownerDoc = App::GetApplication().newDocument(ownerName.c_str(), "owner");
++    ASSERT_NE(ownerDoc, nullptr);
++    ASSERT_TRUE(ownerDoc->saveAs(ownerFile.string().c_str()));
++
++    auto* link = freecad_cast<App::Link*>(ownerDoc->addObject("App::Link", "Link"));
++    ASSERT_NE(link, nullptr);
++    EXPECT_NO_THROW(link->setLink(-1, target));
++    EXPECT_EQ(link->getLinkedObject(), target);
++
++    fs::current_path(originalPath);
++    fs::remove_all(root);
++}
+-- 
+2.43.0
+

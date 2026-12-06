@@ -1,0 +1,103 @@
+From 65fa082c8ae0b5d1408ee1a999928a6bba31b73b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 7 Dec 2026 02:50:15 +0900
+Subject: [PATCH 456/460] Part: MultiFuse keeps the unrefined result when
+ refine opens it (FreeCAD#29401)
+
+The union of a tube and a helical thread with Refine on gave an invalid
+shape (26 -> 21 faces, the volume down from 10159 to 3037), while the
+same fusion without refine, or refined with removeSplitter, was valid.
+MultiFuse::execute() refines with BRepBuilderAPI_RefineModel directly
+and takes its result unconditionally; TopoShape::makeElementRefine(),
+used by the other boolean features, fixes the solid orientation and
+falls back to the unrefined shape when the refine changes whether it is
+closed.
+
+Apply the same guards in MultiFuse (keeping its own refine maker, whose
+history it needs): fixSolidOrientation() on the refined shape, and keep
+the unrefined result and history when it is no longer closed.
+
+Test: TestPartApp PartBOPTestContainer.testMultiFuseRefineTubeAndHelixThread
+(fails on the previous build: refined shape invalid, 11 faces).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/FeaturePartFuse.cpp | 17 ++++++++++----
+ src/Mod/Part/TestPartApp.py          | 33 ++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Part/App/FeaturePartFuse.cpp b/src/Mod/Part/App/FeaturePartFuse.cpp
+index 93f0a87e6..81dd571ef 100644
+--- a/src/Mod/Part/App/FeaturePartFuse.cpp
++++ b/src/Mod/Part/App/FeaturePartFuse.cpp
+@@ -173,10 +173,19 @@ App::DocumentObjectExecReturn* MultiFuse::execute()
+                     TopoDS_Shape oldShape = res.getShape();
+                     BRepBuilderAPI_RefineModel mkRefine(oldShape);
+                     // We just built an element map above for the fuse, don't erase it for a refine.
+-                    res.setShape(mkRefine.Shape(), false);
+-                    ShapeHistory hist = buildHistory(mkRefine, TopAbs_FACE, res.getShape(), oldShape);
+-                    for (auto& jt : history) {
+-                        jt = joinHistory(jt, hist);
++                    TopoShape refined(res);
++                    refined.setShape(mkRefine.Shape(), false);
++                    // The same guards as TopoShape::makeElementRefine(): the refine may reverse
++                    // the solid, and when it opens a closed shape the result is broken, so keep
++                    // the unrefined one (issue 29401: a tube fused with a helical thread)
++                    refined.fixSolidOrientation();
++                    if (refined.isClosed() == res.isClosed()) {
++                        ShapeHistory hist =
++                            buildHistory(mkRefine, TopAbs_FACE, refined.getShape(), oldShape);
++                        for (auto& jt : history) {
++                            jt = joinHistory(jt, hist);
++                        }
++                        res = refined;
+                     }
+                 }
+                 catch (Standard_Failure&) {
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index e3110cce8..a58ae9153 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -1005,6 +1005,39 @@ class PartBOPTestContainer(unittest.TestCase):
+         fuse = bp.make_multi_common([cyl.Name, box.Name])
+         self.assertEqual(part, fuse.getParent())
+ 
++    def testMultiFuseRefineTubeAndHelixThread(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/29401
++        # The refine of MultiFuse opened the fused tube and thread into an invalid shape
++        # (16 -> 11 faces, a third of the volume). It must keep the unrefined result then.
++        def polygon(points):
++            return Part.makePolygon([FreeCAD.Vector(*p) for p in points + points[:1]])
++
++        rect = [(10, 0, 0), (14.2397, 0, 0), (14.2397, 0, 30), (10, 0, 30)]
++        tube = Part.Face(polygon(rect)).revolve(FreeCAD.Vector(), FreeCAD.Vector(0, 0, 1), 360)
++        profile = polygon([(14.1, 0, 10.1), (14.4, 0, 10.1), (14.7, 0, 10.3),
++                           (14.7, 0, 10.4), (14.4, 0, 10.6), (14.1, 0, 10.6)])
++        helix = Part.makeHelix(2, 10, 14.1)
++        helix.translate(FreeCAD.Vector(0, 0, 10))
++        pipe = Part.BRepOffsetAPI.MakePipeShell(helix)
++        pipe.setFrenetMode(True)
++        pipe.add(profile)
++        pipe.build()
++        pipe.makeSolid()
++        tubeObj = self.Doc.addObject("Part::Feature", "Tube")
++        tubeObj.Shape = tube
++        threadObj = self.Doc.addObject("Part::Feature", "Thread")
++        threadObj.Shape = pipe.shape()
++        refined = self.Doc.addObject("Part::MultiFuse", "Refined")
++        refined.Shapes = [tubeObj, threadObj]
++        refined.Refine = True
++        plain = self.Doc.addObject("Part::MultiFuse", "Plain")
++        plain.Shapes = [tubeObj, threadObj]
++        plain.Refine = False
++        self.Doc.recompute()
++        self.assertTrue(plain.Shape.isValid())
++        self.assertTrue(refined.Shape.isValid())
++        self.assertAlmostEqual(refined.Shape.Volume, plain.Shape.Volume, places=3)
++
+     def testSliceApartNestedCompound(self):
+         # https://github.com/FreeCAD/FreeCAD/issues/30143
+         # A chain of Part booleans without refine gives Compound{Compound{Solid}}.
+-- 
+2.43.0
+
