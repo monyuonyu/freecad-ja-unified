@@ -60,6 +60,15 @@ if [ -n "$ASM" ]; then
 fi
 check "-c の例外は 1"                     1 - -                 -- "$CMD" -c "raise ValueError('x')"
 
+# 試用レポート（2026-12-05）の指摘: 英語の設定でも JSON の「mm³」が「?」にならない・拡張子違いを止める・無いファイルは原因だけ
+printf 'import FreeCAD as App\nd=App.newDocument("o")\nd.addObject("Part::Box","A")\nb=d.addObject("Part::Box","B")\nb.Placement.Base=App.Vector(5,5,5)\nd.recompute()\nd.saveAs("ov.FCStd")\n' > ov.py
+timeout 60 "$CMD" ov.py >/dev/null 2>&1
+out=$(LC_ALL=C LANG=C timeout 60 "$CMD" ov.FCStd --design-check 2>/dev/null)
+grep -qF "125.0 mm³" <<<"$out" && ok "英語の設定でも JSON の mm³ が化けない" || ng "英語の設定でも JSON の mm³ が化けない" "$(grep -m1 125.0 <<<"$out")"
+check "--export-svg に .dxf の名前は止める"  1 "writes SVG, not x.dxf" "Traceback" -- "$CMD" ov.FCStd --export-svg x.dxf
+[ -e x.dxf ] && ng "拡張子違いでは何も書かない" "x.dxf がある" || ok "拡張子違いでは何も書かない"
+check "無いファイルは原因だけ言って止まる"   1 "No such file: nothere.FCStd" "Traceback" -- "$CMD" nothere.FCStd --design-check
+
 if [ -n "$GUI" ]; then
   echo "== freecad (GUI, --hidden): $GUI"
   cat > render.py <<'PY'

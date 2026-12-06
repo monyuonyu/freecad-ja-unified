@@ -30,7 +30,10 @@ command line and from scripts. Kept as patches on top of FreeCAD; not submitted 
 - 0.7.5: 6 つすべて（部品・組立・図面）
 - **0.7.8: エンジン全体**（動弁系・カムのチェーン・式で動く弁・断面の動画・開き直し）
 
-見つかった壁は各版で直した。まだ残っているもの: まれな異常終了（ASan のビルドでも再現できていない）、など。
+見つかった壁は各版で直した。まだ残っているもの:
+
+- まれな異常終了（ASan のビルドでも再現できていない）
+- 土台の OpenCASCADE（8.0.1）の不具合（再現の手順は `tools/bughunt/repro`）: B スプラインの面を押し出した立体の体積が大きく狂う（`gprop_bspline_prism.py`。設計の検査の干渉の体積にも響きうる）、トーラスを NURBS に変えられない（`nurbs_convert_torus.py`）など
 
 ![画面だけで作った部品: ピストン・コンロッド・クランク・フィン付きシリンダー](docs/images/engine_gui_parts.png)
 
