@@ -1,0 +1,2247 @@
+From 11d1a8cdf90204d1fc9d793718a46250fefcce0c Mon Sep 17 00:00:00 2001
+From: Shota Mizuno <monyuonyu@gmail.com>
+Date: Thu, 3 Dec 2026 12:25:57 +0900
+Subject: [PATCH 445/450] DWG export: a site map as a plan, nothing left out
+ without a word
+
+The DWG export wrote Part shapes and Draft texts only: point clouds, meshes
+and image planes were dropped silently (a test map came out as 4 lines),
+every entity was on a layer named after its object, without colour.
+DwgPlan (used by importDWG.export, so also by File > Export and
+FreeCADCmd model.FCStd -o out.dwg) now writes what FreeCAD shows from the
+top:
+
+- Point clouds: the outline of each height band (default 0.3-2.5 m and
+  2.5-4.5 m above the floor, the floor being the 1st percentile of z):
+  the cells of a 50 mm grid holding a point, the edges between full and
+  empty cells merged where they go on straight, chained into closed
+  polylines (or lines); islands and holes under 0.01 m2 are noise. One
+  layer per band. Or the points as POINT entities, both, or none.
+- Meshes: the outline of each mesh from the top on the same grid.
+- Image planes: an IMAGE with its IMAGEDEF, the picture copied beside the
+  DWG under an ASCII name (relative path); a frame if it cannot be.
+- Layers: the group's label (nested: joined with "-"), a Draft layer
+  first, else "0"; the colour of a layer is the most common colour of
+  its objects (nearest ACI), other entities get their own. Colours from
+  the view, or without the GUI from the file (KeepGuiData).
+- Hidden objects are not written; everything not written is reported
+  with names and counts (a warning, importDWG.last_report).
+- $INSUNITS 4 (mm), $EXTMIN/$EXTMAX.
+
+Part and Draft objects still go through Import.writeDXFObject; its DXF is
+completed afterwards (layers renamed, entities added with new handles).
+Points and meshes are read with numpy (getBuffer/getBuffers), in chunks.
+Options: importDWG.export(..., points=, bands=, floor=, cell=, min_area=,
+outline=, meshes=, images=, hidden=) and the preferences
+Mod/Unified/DwgPlan. In the GUI, when there are point clouds or meshes, a
+small dialog asks for the mode, the bands, the floor, the cell and the
+smallest island, and remembers them (DwgPlanGui). DwgPlanSample builds a
+made-up site to try it on.
+
+Measured on the sample (20 million points, 2,003 meshes of 11.6 million
+facets, a picture): the export takes 21 s from opening the file, at most
+2.0 GB in memory. Read back by LibreDWG, ACadSharp and the ODA File
+Converter: the same entities on the same layers. The temporary DXF is
+deleted after the conversion.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/importDWG.py       |   62 +-
+ src/Mod/Unified/CMakeLists.txt   |    5 +-
+ src/Mod/Unified/DwgPlan.py       | 1253 ++++++++++++++++++++++++++++++
+ src/Mod/Unified/DwgPlanGui.py    |  112 +++
+ src/Mod/Unified/DwgPlanSample.py |  319 ++++++++
+ src/Mod/Unified/TestDwgPlan.py   |  353 +++++++++
+ 6 files changed, 2099 insertions(+), 5 deletions(-)
+ create mode 100644 src/Mod/Unified/DwgPlan.py
+ create mode 100644 src/Mod/Unified/DwgPlanGui.py
+ create mode 100644 src/Mod/Unified/DwgPlanSample.py
+ create mode 100644 src/Mod/Unified/TestDwgPlan.py
+
+diff --git a/src/Mod/Draft/importDWG.py b/src/Mod/Draft/importDWG.py
+index fa11babb4..2dacd980b 100644
+--- a/src/Mod/Draft/importDWG.py
++++ b/src/Mod/Draft/importDWG.py
+@@ -106,11 +106,17 @@ def insert(filename, docname):
+     return
+ 
+ 
+-def export(objectslist, filename, version=None, keep_dxf=None):
++last_report = None  # what the last export wrote and did not write (DwgPlan.write_dxf)
++
++
++def export(objectslist, filename, version=None, keep_dxf=None, ask=None, **plan):
+     """Export the DWG file with a given list of objects.
+ 
+-    The objects are exported with importDXF.export().
+-    Then the result is converted to DWG.
++    The objects are written as a plan (DwgPlan, freecad-ja-unified): Part and Draft objects through
++    the DXF writer as before; point clouds as the outlines of height bands (or points), meshes as
++    their outlines from the top, image planes as pictures; a layer for each group, the colours of
++    the objects. Hidden objects are not written. What is not written is reported (a warning, and
++    importDWG.last_report). Then the DXF is converted to DWG.
+ 
+     version: the DWG version LibreDWG writes ("r2000" by default, preference
+     Mod/Draft/DWGExportVersion: opened by every AutoCAD since 2000; "r2004" to
+@@ -118,6 +124,14 @@ def export(objectslist, filename, version=None, keep_dxf=None):
+     the DXF beside the DWG (preference
+     Mod/Draft/DWGExportKeepDXF). A failed conversion raises RuntimeError.
+ 
++    plan: the options of the plan (DwgPlan.DEFAULTS; preferences Mod/Unified/DwgPlan):
++    points="bands" / "points" / "both" / "none", bands=[(300, 2500), (2500, 4500)] (mm above the
++    floor), floor=None (z in mm; None: the floor_percentile, 1, of the z of each cloud), cell=50
++    (mm), min_area=10000 (mm2; smaller islands of a band are left out), outline="polyline" /
++    "lines", meshes="outline" / "none", images="image" / "frame" / "none", hidden=False.
++    ask: with the GUI, ask for the options of point clouds first (None: when there are point
++    clouds and no options are given).
++
+     Parameters
+     ----------
+     exportList : list
+@@ -135,10 +149,38 @@ def export(objectslist, filename, version=None, keep_dxf=None):
+     import re
+     import tempfile
+ 
++    global last_report
++    last_report = None
+     outdir = tempfile.mkdtemp()
+     _basename = os.path.splitext(os.path.basename(filename))[0]
+     dxf = outdir + os.sep + _basename + ".dxf"
+-    importDXF.export(objectslist, dxf)
++    try:
++        import DwgPlan
++    except ImportError:
++        DwgPlan = None
++    if DwgPlan is not None and FreeCAD.ParamGet(DwgPlan.PARAM).GetBool("Enabled", True):
++        if ask is None:
++            ask = FreeCAD.GuiUp and not plan
++        if ask and FreeCAD.GuiUp:
++            try:
++                import DwgPlanGui
++            except ImportError:
++                DwgPlanGui = None
++            if DwgPlanGui is not None:
++                chosen = DwgPlanGui.ask(objectslist)
++                if chosen is None:
++                    FCC.PrintMessage("DWG export cancelled\n")
++                    return None
++                plan = chosen
++        report = DwgPlan.write_dxf(objectslist, dxf, filename, **plan)
++        last_report = report
++        lines = DwgPlan.summary(report)
++        if report["not_written"]:
++            FCC.PrintWarning("\n".join(lines) + "\n")
++        else:
++            FCC.PrintMessage("\n".join(lines) + "\n")
++    else:
++        importDXF.export(objectslist, dxf)
+     version = version or FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft").GetString(
+         "DWGExportVersion", "r2000"
+     )
+@@ -153,7 +195,19 @@ def export(objectslist, filename, version=None, keep_dxf=None):
+         import shutil
+ 
+         shutil.copy(dxf, os.path.splitext(filename)[0] + ".dxf")
++    import time
++
++    t0 = time.time()
+     convertToDwg(dxf, filename, version)
++    if last_report is not None and DwgPlan is not None:
++        last_report["dwg_seconds"] = round(time.time() - t0, 2)
++        last_report["dxf_bytes"] = os.path.getsize(dxf)
++        last_report["dwg_bytes"] = os.path.getsize(filename) if os.path.exists(filename) else 0
++        FCC.PrintMessage("DWG plan: %s, %.1f MB (the DXF %.1f MB), converted in %.1f s\n" % (
++            filename, last_report["dwg_bytes"] / 1e6, last_report["dxf_bytes"] / 1e6, last_report["dwg_seconds"]))
++    import shutil
++
++    shutil.rmtree(outdir, ignore_errors=True)  # the DXF of a scan is hundreds of MB
+     return filename
+ 
+ 
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 8f752e482..c7e03e01a 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -35,6 +35,9 @@ set(Unified_Scripts
+     UnifiedFiles.py
+     KeepGuiData.py
+     TestKeepGuiData.py
++    DwgPlan.py
++    DwgPlanSample.py
++    TestDwgPlan.py
+     TestUnifiedFiles.py
+     TestDrawingAuto.py
+     FirstSteps.py
+@@ -43,7 +46,7 @@ set(Unified_Scripts
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py CheckOnSave.py AIChatGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
+         CommandAliases.py CommandSearchGui.py CommandCatalogGen.py
+-        UnifiedChrome.py OtherTools.svg UnifiedSettings.py Search.svg)
++        UnifiedChrome.py OtherTools.svg UnifiedSettings.py Search.svg DwgPlanGui.py)
+ endif(BUILD_GUI)
+ 
+ # Snap together / move point to point: the geometry (SnapMath, tested headless by
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+new file mode 100644
+index 000000000..7e02f4b45
+--- /dev/null
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -0,0 +1,1253 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A site map as a plan drawing in DXF / DWG: what FreeCAD shows from the top.
++
++The DXF writer of FreeCAD writes Part shapes and Draft texts only; point clouds, meshes and image
++planes were left out without a word (a measured map of 2,167 meshes and a scan came out as 4
++lines). Here, for the DWG export (importDWG.export, also `FreeCADCmd model.FCStd -o out.dwg`):
++
++- Part / Draft objects go through the DXF writer as before (Import.writeDXFObject, R14); their
++  entities are then moved to the layer of their group and get the object's colour.
++- Point clouds (Points::Feature): by default the outlines seen from the top of each height band
++  (relative to the floor, the 1st percentile of z unless given), each band on its own layer: the
++  cells of a grid (50 mm) holding a point, the edges between full and empty cells merged where
++  they go on straight, as closed polylines (or lines). Small islands (noise) are left out. Or the
++  points as POINT entities, both, or nothing.
++- Meshes (Mesh::Feature): the outline of each mesh seen from the top, on the same grid, on the
++  layer of its group.
++- Image planes (Image::ImagePlane): an IMAGE (the picture copied beside the DWG, a relative path),
++  or a frame if that is not possible.
++- Layers: the label of the group an object is in (nested groups: the labels joined with "-",
++  "設備-機械"); a Draft layer wins over a group; outside any group: "0". The colour of a layer is
++  the most common colour of its objects; entities of that colour are BYLAYER. Colours come from
++  the view (with the GUI) or from the view data of the file (KeepGuiData, without it), as the
++  nearest of the 255 AutoCAD colours.
++- Hidden objects are not written. Everything not written is reported (names and counts): in the
++  report this returns, and as a warning.
++
++Units: mm ($INSUNITS 4). Settings: User parameter:BaseApp/Preferences/Mod/Unified/DwgPlan
++(PointClouds, Bands "300-2500, 2500-4500", Floor, FloorPercentile, Cell, MinArea, MinPoints,
++Outline, Meshes, Images, Hidden; Enabled=False: the DWG export as before, without any of this).
++
++Why the DXF of FreeCAD's writer is completed afterwards, not one DXF written here: Part shapes and
++texts keep the writer they always had (lines, arcs, splines, texts as before); the layers named
++after each object are renamed to the groups' and the entities added, with handles after the
++writer's. The DXF is R14 (handles, LWPOLYLINE, IMAGE), converted by dxf2dwg as before.
++"""
++
++import math
++import os
++import re
++import time
++
++import FreeCAD as App
++
++PARAM = "User parameter:BaseApp/Preferences/Mod/Unified/DwgPlan"
++
++DEFAULTS = {
++    "points": "bands",  # "bands", "points", "both", "none"
++    "bands": ((300.0, 2500.0), (2500.0, 4500.0)),  # mm above the floor
++    "floor": None,  # z of the floor in mm; None: the floor_percentile of z of each point cloud
++    "floor_percentile": 1.0,
++    "cell": 50.0,  # mm
++    "min_area": 10000.0,  # mm2: smaller islands of a point cloud band are left out (0.01 m2)
++    "min_points": 1,  # points a cell needs to count as full
++    "outline": "polyline",  # "polyline" (closed LWPOLYLINE) or "lines" (LINE)
++    "meshes": "outline",  # "outline" or "none"
++    "images": "image",  # "image" (IMAGE + the file beside the DWG), "frame", "none"
++    "hidden": False,  # also write hidden objects
++}
++
++_INVALID_LAYER_CHARS = re.compile(r'[<>/\\":;?*|=,`\x00-\x1f]')
++
++last_report = None
++
++
++# --------------------------------------------------------------------------------------------
++# settings
++
++
++def _parse_bands(text):
++    """ "300-2500, 2500-4500" -> ((300.0, 2500.0), (2500.0, 4500.0))"""
++    bands = []
++    for part in re.split(r"[,;\s]+", text.strip()):
++        if not part:
++            continue
++        m = re.match(r"^(-?[\d.]+)-(-?[\d.]+)$", part)
++        if not m:
++            raise ValueError("a band is 'from-to' in mm above the floor: %r" % part)
++        lo, hi = float(m.group(1)), float(m.group(2))
++        if hi <= lo:
++            raise ValueError("a band goes up: %r" % part)
++        bands.append((lo, hi))
++    return tuple(bands)
++
++
++def bands_text(bands):
++    return ", ".join("%g-%g" % (lo, hi) for lo, hi in bands)
++
++
++def settings(**override):
++    """The options: DEFAULTS, then the preferences, then the arguments given"""
++    grp = App.ParamGet(PARAM)
++    opts = dict(DEFAULTS)
++    s = grp.GetString("PointClouds", "")
++    if s:
++        opts["points"] = s
++    s = grp.GetString("Bands", "")
++    if s:
++        try:
++            opts["bands"] = _parse_bands(s)
++        except ValueError as e:
++            App.Console.PrintWarning("DWG plan: preference Bands: %s\n" % e)
++    s = grp.GetString("Floor", "")
++    if s.strip():
++        try:
++            opts["floor"] = float(s)
++        except ValueError:
++            App.Console.PrintWarning("DWG plan: preference Floor is not a number: %r\n" % s)
++    for key, name in (("floor_percentile", "FloorPercentile"), ("cell", "Cell"), ("min_area", "MinArea")):
++        v = grp.GetFloat(name, -1.0)
++        if v >= 0:
++            opts[key] = v
++    v = grp.GetInt("MinPoints", 0)
++    if v > 0:
++        opts["min_points"] = v
++    for key, name in (("outline", "Outline"), ("meshes", "Meshes"), ("images", "Images")):
++        s = grp.GetString(name, "")
++        if s:
++            opts[key] = s
++    opts["hidden"] = grp.GetBool("Hidden", False)
++    for k, v in override.items():
++        if v is None and k != "floor":
++            continue
++        if k not in DEFAULTS:
++            raise TypeError("unknown option of the DWG plan export: %s" % k)
++        opts[k] = v
++    if isinstance(opts["bands"], str):
++        opts["bands"] = _parse_bands(opts["bands"])
++    opts["bands"] = tuple((float(lo), float(hi)) for lo, hi in opts["bands"])
++    for k, allowed in (("points", ("bands", "points", "both", "none")), ("outline", ("polyline", "lines")),
++                       ("meshes", ("outline", "none")), ("images", ("image", "frame", "none"))):  # fmt: skip
++        if opts[k] not in allowed:
++            raise ValueError("%s must be one of %s, not %r" % (k, ", ".join(allowed), opts[k]))
++    if not opts["cell"] > 0:
++        raise ValueError("cell must be more than 0 mm")
++    return opts
++
++
++def save_settings(opts):
++    """Remember the options (the GUI dialog)"""
++    grp = App.ParamGet(PARAM)
++    grp.SetString("PointClouds", opts["points"])
++    grp.SetString("Bands", bands_text(opts["bands"]))
++    grp.SetString("Floor", "" if opts.get("floor") is None else "%g" % opts["floor"])
++    grp.SetFloat("Cell", float(opts["cell"]))
++    grp.SetFloat("MinArea", float(opts["min_area"]))
++
++
++# --------------------------------------------------------------------------------------------
++# colours
++
++# The AutoCAD colour index: 1-9 fixed, 10-249 24 hues x (5 values x full / half saturation),
++# 250-255 greys
++def _aci_table():
++    t = [None] * 256
++    fixed = {1: (255, 0, 0), 2: (255, 255, 0), 3: (0, 255, 0), 4: (0, 255, 255), 5: (0, 0, 255),
++             6: (255, 0, 255), 7: (255, 255, 255), 8: (128, 128, 128), 9: (192, 192, 192)}  # fmt: skip
++    for k, v in fixed.items():
++        t[k] = v
++    values = (255, 204, 153, 127, 76)
++    for i in range(10, 250):
++        hue = (i - 10) // 10 * 15.0
++        k = (i - 10) % 10
++        v = values[k // 2]
++        s = 1.0 if k % 2 == 0 else 0.5
++        h = hue / 60.0
++        c = v * s
++        x = c * (1 - abs(h % 2 - 1))
++        r, g, b = [(c, x, 0), (x, c, 0), (0, c, x), (0, x, c), (x, 0, c), (c, 0, x)][int(h) % 6]
++        m = v - c
++        t[i] = (int(r + m), int(g + m), int(b + m))
++    for i, g in zip(range(250, 256), (51, 80, 105, 130, 190, 255)):
++        t[i] = (g, g, g)
++    return t
++
++
++ACI_RGB = _aci_table()
++
++
++def aci(rgb):
++    """The nearest AutoCAD colour index of (r, g, b) 0..1 (black and white are 7, which AutoCAD
++    shows black on white and white on black); None stays None"""
++    if rgb is None:
++        return None
++    r, g, b = (max(0.0, min(1.0, float(c))) * 255.0 for c in rgb[:3])
++    if max(r, g, b) < 40 or min(r, g, b) > 235:
++        return 7
++    best, dist = 7, 1e18
++    for i in range(1, 256):
++        if i == 7:
++            continue
++        cr, cg, cb = ACI_RGB[i]
++        # weighted like the eye (red-mean)
++        rm = (r + cr) / 2.0
++        d = (2 + rm / 256) * (r - cr) ** 2 + 4 * (g - cg) ** 2 + (2 + (255 - rm) / 256) * (b - cb) ** 2
++        if d < dist:
++            best, dist = i, d
++    return best
++
++
++class _Colors:
++    """The display colour of objects: the view with the GUI, the kept view data without it"""
++
++    def __init__(self, doc):
++        self.kept = {}
++        if not App.GuiUp and doc is not None:
++            try:
++                import KeepGuiData
++
++                self.kept = KeepGuiData.view_colors(doc)
++            except Exception as e:  # noqa: BLE001
++                App.Console.PrintLog("DWG plan: no kept view data: %s\n" % e)
++
++    def rgb(self, obj, line=False):
++        vo = getattr(obj, "ViewObject", None) if App.GuiUp else None
++        if vo is not None:
++            try:
++                if line:
++                    if hasattr(vo, "LineColor"):
++                        return tuple(vo.LineColor[:3])
++                if hasattr(vo, "ShapeAppearance") and len(vo.ShapeAppearance):
++                    return tuple(vo.ShapeAppearance[0].DiffuseColor[:3])
++                for p in ("ShapeColor", "LineColor", "PointColor", "TextColor"):
++                    if hasattr(vo, p):
++                        return tuple(getattr(vo, p)[:3])
++            except Exception:  # noqa: BLE001
++                return None
++            return None
++        info = self.kept.get(obj.Name, {})
++        order = ("LineColor", "ShapeColor", "PointColor", "TextColor") if line else (
++            "ShapeColor", "LineColor", "PointColor", "TextColor")  # fmt: skip
++        for p in order:
++            if p in info:
++                return info[p]
++        return None
++
++    def aci(self, obj, line=False):
++        return aci(self.rgb(obj, line))
++
++
++# --------------------------------------------------------------------------------------------
++# outlines of a grid
++
++
++def _runs(E):
++    """Runs of True along axis 1 of a 2D bool array: (row, start, end) with end exclusive"""
++    import numpy as np
++
++    if E.size == 0:
++        z = np.zeros(0, np.int64)
++        return z, z, z
++    p = np.zeros((E.shape[0], E.shape[1] + 2), np.int8)
++    p[:, 1:-1] = E
++    d = np.diff(p, axis=1)
++    rs, cs = np.nonzero(d == 1)
++    _, ce = np.nonzero(d == -1)
++    return rs, cs, ce
++
++
++def grid_segments(mask, oriented=True, rows_per_chunk=2048):
++    """The boundary of the True cells of a grid (mask[iy, ix]) as straight segments in cell corner
++    coordinates: an int64 array (n, 4) of x0, y0, x1, y1. Edges between a full and an empty cell
++    that go on straight are one segment. oriented: the full cells are on the left of each
++    segment (a full run and an empty run meeting at a corner are separate); otherwise collinear
++    edges are merged whatever side is full."""
++    import numpy as np
++
++    mask = np.asarray(mask, bool)
++    ny, nx = mask.shape
++    out = []
++    # horizontal edges on the grid line y = j, between the rows j-1 (below) and j (above)
++    for j0 in range(0, ny + 1, rows_per_chunk):
++        j1 = min(ny + 1, j0 + rows_per_chunk)
++        below = mask[j0 - 1:j1 - 1] if j0 > 0 else np.vstack([np.zeros((1, nx), bool), mask[0:j1 - 1]])
++        above = mask[j0:j1] if j1 <= ny else np.vstack([mask[j0:ny], np.zeros((j1 - ny, nx), bool)])
++        if oriented:
++            r, a, b = _runs(above & ~below)  # full above: going +x
++            out.append(np.stack([a, r + j0, b, r + j0], 1))
++            r, a, b = _runs(below & ~above)  # full below: going -x
++            out.append(np.stack([b, r + j0, a, r + j0], 1))
++        else:
++            r, a, b = _runs(above != below)
++            out.append(np.stack([a, r + j0, b, r + j0], 1))
++    # vertical edges on x = i, between the columns i-1 (left) and i (right): the same on the
++    # transposed grid, in chunks of columns
++    for i0 in range(0, nx + 1, rows_per_chunk):
++        i1 = min(nx + 1, i0 + rows_per_chunk)
++        if i0 > 0:
++            left = mask[:, i0 - 1:i1 - 1]
++        else:
++            left = np.hstack([np.zeros((ny, 1), bool), mask[:, 0:i1 - 1]])
++        right = mask[:, i0:i1] if i1 <= nx else np.hstack([mask[:, i0:nx], np.zeros((ny, i1 - nx), bool)])
++        left, right = np.ascontiguousarray(left.T), np.ascontiguousarray(right.T)
++        if oriented:
++            r, a, b = _runs(left & ~right)  # full on the left: going +y
++            out.append(np.stack([r + i0, a, r + i0, b], 1))
++            r, a, b = _runs(right & ~left)  # full on the right: going -y
++            out.append(np.stack([r + i0, b, r + i0, a], 1))
++        else:
++            r, a, b = _runs(left != right)
++            out.append(np.stack([r + i0, a, r + i0, b], 1))
++    if not out:
++        return np.zeros((0, 4), np.int64)
++    return np.concatenate(out).astype(np.int64)
++
++
++def chain_segments(seg):
++    """Closed loops of oriented boundary segments (grid_segments(oriented=True)): a list of int64
++    arrays (k, 2) of corner points, the first not repeated at the end. Cells meeting diagonally
++    are inside one loop (it turns right where they touch)."""
++    import numpy as np
++
++    n = len(seg)
++    if n == 0:
++        return []
++    K = np.int64(1) << 31
++    start = seg[:, 0] * K + seg[:, 1]
++    end = seg[:, 2] * K + seg[:, 3]
++    order = np.argsort(start, kind="stable")
++    sk = start[order]
++    first = np.searchsorted(sk, end, "left")
++    count = np.searchsorted(sk, end, "right") - first
++    nxt = order[np.minimum(first, n - 1)]
++    # a corner where full cells touch diagonally: two segments start there; take the one turning
++    # right, so cells touching at a corner are one outline (a wall at an angle, a stair of cells,
++    # is one polyline, not one square for each cell)
++    multi = np.nonzero(count > 1)[0]
++    if len(multi):
++        d = np.sign(seg[:, 2:4] - seg[:, 0:2])
++        for i in multi:
++            want = (d[i, 1], -d[i, 0])  # right of the direction
++            cands = order[first[i]:first[i] + count[i]]
++            pick = cands[0]
++            for c in cands:
++                if d[c, 0] == want[0] and d[c, 1] == want[1]:
++                    pick = c
++                    break
++            nxt[i] = pick
++    if np.any(count == 0):
++        raise ValueError("the segments are not closed loops")
++    used = np.zeros(n, bool)
++    loops = []
++    nxt_l = nxt.tolist()
++    for s in range(n):
++        if used[s]:
++            continue
++        idx = []
++        i = s
++        while not used[i]:
++            used[i] = True
++            idx.append(i)
++            i = nxt_l[i]
++        loops.append(seg[idx, 0:2])
++    return loops
++
++
++def remove_small(mask, min_cells):
++    """The grid without the groups of full cells (touching also at corners) smaller than
++    min_cells, and with the holes (empty cells inside, touching at sides) smaller than that
++    filled: noise of a scan either way. (mask, islands removed, holes filled)"""
++    import numpy as np
++
++    if min_cells <= 1 or not mask.any():
++        return mask, 0, 0
++    try:
++        from scipy import ndimage
++    except ImportError:
++        App.Console.PrintWarning("DWG plan: scipy is not there; small islands are kept\n")
++        return mask, 0, 0
++    lab, n = ndimage.label(mask, structure=np.ones((3, 3), bool))
++    removed = 0
++    if n:
++        sizes = np.bincount(lab.ravel())
++        small = sizes < min_cells
++        small[0] = False
++        removed = int(small[1:].sum())
++        if removed:
++            mask = mask & ~small[lab]
++    del lab
++    lab, n = ndimage.label(~mask)
++    filled = 0
++    if n:
++        sizes = np.bincount(lab.ravel())
++        small = sizes < min_cells
++        small[0] = False
++        # the empty space around everything is not a hole
++        for edge in (lab[0, :], lab[-1, :], lab[:, 0], lab[:, -1]):
++            small[np.unique(edge)] = False
++        filled = int(small[1:].sum())
++        if filled:
++            mask = mask | small[lab]
++    return mask, removed, filled
++
++
++class Grid:
++    """A grid of cells of `cell` mm, its corners on multiples of the cell (so the grids of all
++    objects and bands line up)"""
++
++    def __init__(self, xmin, ymin, xmax, ymax, cell):
++        import numpy as np
++
++        self.cell = float(cell)
++        self.i0 = int(math.floor(xmin / cell))
++        self.j0 = int(math.floor(ymin / cell))
++        self.nx = max(1, int(math.floor(xmax / cell)) - self.i0 + 1)
++        self.ny = max(1, int(math.floor(ymax / cell)) - self.j0 + 1)
++        if self.nx * self.ny > 2_000_000_000:
++            raise MemoryError("a grid of %d x %d cells of %g mm is too big; use a bigger cell" % (
++                self.nx, self.ny, cell))  # fmt: skip
++        self.mask = np.zeros((self.ny, self.nx), bool)
++        self.toward = None
++
++    def mark(self, x, y):
++        import numpy as np
++
++        if self.toward is not None:
++            # a point on a grid line belongs to the cell on the side of the object's middle: the
++            # outline of a box from 100 to 1100 ends at 1100, not 1150
++            cx, cy = self.toward
++            eps = self.cell * 1e-6
++            x = x - np.sign(x - cx) * eps
++            y = y - np.sign(y - cy) * eps
++        ix = np.floor(x / self.cell).astype(np.int64) - self.i0
++        iy = np.floor(y / self.cell).astype(np.int64) - self.j0
++        ok = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
++        self.mask[iy[ok], ix[ok]] = True
++
++    def outline(self, mode="polyline", min_area=0.0):
++        """Segments ("lines": array (n, 4) in mm) or loops ("polyline": list of arrays (k, 2) in mm)
++        of the boundary; (result, islands removed)"""
++        import numpy as np
++
++        mask, removed, filled = remove_small(self.mask, int(math.ceil(min_area / (self.cell * self.cell))))
++        self.filled = filled
++        offs = np.array([self.i0, self.j0], np.int64)
++        if mode == "lines":
++            seg = grid_segments(mask, oriented=False)
++            return (seg + np.concatenate([offs, offs])) * self.cell, removed
++        loops = chain_segments(grid_segments(mask, oriented=True))
++        return [(lp + offs) * self.cell for lp in loops], removed
++
++
++# --------------------------------------------------------------------------------------------
++# reading points and meshes
++
++
++def _matrix_np(mat):
++    import numpy as np
++
++    return np.array([[mat.A11, mat.A12, mat.A13, mat.A14], [mat.A21, mat.A22, mat.A23, mat.A24],
++                     [mat.A31, mat.A32, mat.A33, mat.A34]], float)  # fmt: skip
++
++
++def _object_matrix(obj, kernel):
++    """Kernel coordinates -> global: the kernel's matrix (the object's placement) and the placement
++    of the containers it is in"""
++    m = kernel.Matrix
++    try:
++        gp = obj.getGlobalPlacement()
++        if not gp.isSame(obj.Placement, 1e-12):
++            m = gp.multiply(obj.Placement.inverse()).toMatrix().multiply(m)
++    except Exception:  # noqa: BLE001
++        pass
++    return _matrix_np(m)
++
++
++def _points_xyz(obj):
++    """float32 (n, 3) raw points and the 3x4 matrix to the global coordinates"""
++    import numpy as np
++
++    kernel = obj.Points
++    raw = np.frombuffer(kernel.getBuffer(), np.float32).reshape(-1, 3)
++    return raw, _object_matrix(obj, kernel)
++
++
++def _apply(m, pts):
++    import numpy as np
++
++    p = pts.astype(np.float64)
++    return p @ m[:, :3].T + m[:, 3]
++
++
++CHUNK = 4_000_000
++
++
++def point_bands(obj, opts, report):
++    """{(lo, hi): Grid} of a point cloud, and the floor used"""
++    import numpy as np
++
++    raw, m = _points_xyz(obj)
++    n = len(raw)
++    if n == 0:
++        return {}, None
++    # z and the extent, chunk by chunk (the points are float32; a site of 20 million is 240 MB)
++    zs = np.empty(n, np.float32)
++    lo = np.array([np.inf, np.inf])
++    hi = -lo
++    for a in range(0, n, CHUNK):
++        p = _apply(m, raw[a:a + CHUNK])
++        zs[a:a + len(p)] = p[:, 2]
++        lo = np.minimum(lo, p[:, :2].min(0))
++        hi = np.maximum(hi, p[:, :2].max(0))
++    floor = opts["floor"]
++    if floor is None:
++        floor = float(np.percentile(zs, opts["floor_percentile"]))
++    del zs
++    cell = opts["cell"]
++    minpts = int(opts.get("min_points", 1) or 1)
++    grids = {}
++    counts = {}
++    for band in opts["bands"]:
++        grids[band] = Grid(lo[0], lo[1], hi[0], hi[1], cell)
++        if minpts > 1:
++            g = grids[band]
++            counts[band] = np.zeros(g.nx * g.ny, np.uint16)
++    for a in range(0, n, CHUNK):
++        p = _apply(m, raw[a:a + CHUNK])
++        h = p[:, 2] - floor
++        for band, g in grids.items():
++            sel = (h >= band[0]) & (h < band[1])
++            if minpts > 1:
++                ix = np.floor(p[sel, 0] / cell).astype(np.int64) - g.i0
++                iy = np.floor(p[sel, 1] / cell).astype(np.int64) - g.j0
++                c = np.bincount(iy * g.nx + ix, minlength=g.nx * g.ny)
++                counts[band] = np.minimum(counts[band] + np.minimum(c, 65535).astype(np.uint16), 65535)
++            else:
++                g.mark(p[sel, 0], p[sel, 1])
++    for band, c in counts.items():
++        g = grids[band]
++        g.mask = (c >= minpts).reshape(g.ny, g.nx)
++    return grids, floor
++
++
++def mesh_grid(obj, cell):
++    """The cells a mesh covers seen from the top (Grid), or None for an empty mesh. The facets are
++    sampled at half a cell (small facets: their corners); big facets: the cells whose centre is
++    inside and their edges"""
++    import numpy as np
++
++    kernel = obj.Mesh
++    pb, fb = kernel.getBuffers()
++    pts = np.frombuffer(pb, np.float32).reshape(-1, 3)
++    fac = np.frombuffer(fb, np.uint32).reshape(-1, 3)
++    if len(fac) == 0:
++        return None
++    m = _object_matrix(obj, kernel)
++    xy = _apply(m, pts)[:, :2]
++    del pts
++    g = Grid(xy[:, 0].min(), xy[:, 1].min(), xy[:, 0].max(), xy[:, 1].max(), cell)
++    g.toward = ((xy[:, 0].min() + xy[:, 0].max()) / 2, (xy[:, 1].min() + xy[:, 1].max()) / 2)
++    step = cell * 0.5
++    NMAX = 32
++    for a in range(0, len(fac), CHUNK // 4):
++        f = fac[a:a + CHUNK // 4]
++        v0, v1, v2 = xy[f[:, 0]], xy[f[:, 1]], xy[f[:, 2]]
++        e = np.maximum.reduce([np.hypot(*(v1 - v0).T), np.hypot(*(v2 - v1).T), np.hypot(*(v0 - v2).T)])
++        nsub = np.maximum(1, np.ceil(e / step)).astype(np.int64)
++        small = nsub <= NMAX
++        for k in np.unique(nsub[small]):
++            sel = np.nonzero(nsub == k)[0]
++            ab = np.array([(i, j) for i in range(k + 1) for j in range(k + 1 - i)], float) / k
++            per = max(1, 2_000_000 // len(ab))
++            for b in range(0, len(sel), per):
++                s = sel[b:b + per]
++                p0, d1, d2 = v0[s], v1[s] - v0[s], v2[s] - v0[s]
++                sx = p0[:, None, 0] + ab[None, :, 0] * d1[:, None, 0] + ab[None, :, 1] * d2[:, None, 0]
++                sy = p0[:, None, 1] + ab[None, :, 0] * d1[:, None, 1] + ab[None, :, 1] * d2[:, None, 1]
++                g.mark(sx.ravel(), sy.ravel())
++        for t in np.nonzero(~small)[0]:
++            _mark_big_triangle(g, v0[t], v1[t], v2[t], step)
++    return g
++
++
++def _mark_big_triangle(g, a, b, c, step):
++    import numpy as np
++
++    # the edges, sampled (a facet standing upright is only its edges from the top)
++    for p, q in ((a, b), (b, c), (c, a)):
++        k = max(1, int(math.ceil(math.hypot(*(q - p)) / step)))
++        t = np.linspace(0.0, 1.0, k + 1)
++        g.mark(p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
++    # the cells whose centre is inside
++    den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
++    if abs(den) < 1e-12:
++        return
++    cell = g.cell
++    i0 = max(0, int(math.floor(min(a[0], b[0], c[0]) / cell)) - g.i0)
++    i1 = min(g.nx - 1, int(math.floor(max(a[0], b[0], c[0]) / cell)) - g.i0)
++    j0 = max(0, int(math.floor(min(a[1], b[1], c[1]) / cell)) - g.j0)
++    j1 = min(g.ny - 1, int(math.floor(max(a[1], b[1], c[1]) / cell)) - g.j0)
++    for jj in range(j0, j1 + 1, 1024):  # rows in blocks: a facet as big as the site stays small
++        je = min(j1 + 1, jj + 1024)
++        X, Y = np.meshgrid((np.arange(i0, i1 + 1) + g.i0 + 0.5) * cell, (np.arange(jj, je) + g.j0 + 0.5) * cell)
++        l1 = ((b[1] - c[1]) * (X - c[0]) + (c[0] - b[0]) * (Y - c[1])) / den
++        l2 = ((c[1] - a[1]) * (X - c[0]) + (a[0] - c[0]) * (Y - c[1])) / den
++        inside = (l1 >= 0) & (l2 >= 0) & (l1 + l2 <= 1)
++        g.mask[jj:je, i0:i1 + 1] |= inside
++
++
++# --------------------------------------------------------------------------------------------
++# DXF
++
++
++def layer_name(text):
++    s = _INVALID_LAYER_CHARS.sub("_", str(text)).strip()
++    return s[:255] or "0"
++
++
++def group_path(obj):
++    """The layer of an object: its Draft layer, or the labels of the groups it is in ("A-B"), or
++    "0" """
++    for parent in obj.InList:
++        if getattr(parent, "Proxy", None) is not None and type(parent.Proxy).__name__ == "Layer":
++            if obj in getattr(parent, "Group", []):
++                return layer_name(parent.Label)
++    names = []
++    g = obj
++    seen = set()
++    while True:
++        try:
++            g = g.getParentGroup()
++        except Exception:  # noqa: BLE001
++            g = None
++        if g is None or g.Name in seen:
++            break
++        seen.add(g.Name)
++        names.append(g.Label)
++    if not names:
++        return "0"
++    return layer_name("-".join(reversed(names)))
++
++
++class DxfOut:
++    """Entities and layers to add to a DXF written by Import.writeDXFObject"""
++
++    def __init__(self):
++        self.layers = {}  # name -> {aci: count}
++        self.chunks = []  # (layer, aci or None, text template pieces) written later
++        self.counts = {}  # layer -> number of entities
++        self.images = []  # dicts for IMAGE entities
++        self.ext = [math.inf, math.inf, -math.inf, -math.inf]
++
++    def use_layer(self, layer, color, n=1):
++        d = self.layers.setdefault(layer, {})
++        if color is not None:
++            d[color] = d.get(color, 0) + n
++        self.counts[layer] = self.counts.get(layer, 0)
++
++    def _extent(self, xs, ys):
++        if len(xs):
++            self.ext[0] = min(self.ext[0], float(min(xs)))
++            self.ext[1] = min(self.ext[1], float(min(ys)))
++            self.ext[2] = max(self.ext[2], float(max(xs)))
++            self.ext[3] = max(self.ext[3], float(max(ys)))
++
++    def add_lines(self, layer, color, seg):
++        if len(seg) == 0:
++            return 0
++        self.use_layer(layer, color)
++        self.chunks.append(("LINE", layer, color, seg))
++        self.counts[layer] += len(seg)
++        self._extent([seg[:, 0].min(), seg[:, 2].min()], [seg[:, 1].min(), seg[:, 3].min()])
++        self._extent([seg[:, 0].max(), seg[:, 2].max()], [seg[:, 1].max(), seg[:, 3].max()])
++        return len(seg)
++
++    def add_loops(self, layer, color, loops):
++        if not loops:
++            return 0
++        self.use_layer(layer, color)
++        self.chunks.append(("LWPOLYLINE", layer, color, loops))
++        self.counts[layer] += len(loops)
++        for lp in loops[:: max(1, len(loops) // 1000)] + [max(loops, key=len)]:
++            self._extent(lp[:, 0], lp[:, 1])
++        import numpy as np
++
++        allp = np.concatenate([lp.min(0)[None] for lp in loops] + [lp.max(0)[None] for lp in loops])
++        self._extent(allp[:, 0], allp[:, 1])
++        return len(loops)
++
++    def add_points(self, layer, color, xyz, colors=None):
++        if len(xyz) == 0:
++            return 0
++        self.use_layer(layer, color)
++        self.chunks.append(("POINT", layer, color, (xyz, colors)))
++        self.counts[layer] += len(xyz)
++        self._extent([xyz[:, 0].min(), xyz[:, 0].max()], [xyz[:, 1].min(), xyz[:, 1].max()])
++        return len(xyz)
++
++    def add_image(self, layer, color, info):
++        self.use_layer(layer, color)
++        self.images.append((layer, color, info))
++        self.counts[layer] += 1
++        xs = [p[0] for p in info["corners"]]
++        ys = [p[1] for p in info["corners"]]
++        self._extent(xs, ys)
++
++
++def _fmt(v):
++    s = "%.4f" % v
++    s = s.rstrip("0").rstrip(".")
++    return "0" if s in ("-0", "") else s
++
++
++def _records(pairs, a, b):
++    """The records (lists of pairs, each starting with a code 0) of pairs[a:b]"""
++    recs = []
++    for k in range(a, b):
++        if pairs[k][0] == "0" or not recs:
++            recs.append([])
++        recs[-1].append(pairs[k])
++    return recs
++
++
++def _get(rec, code):
++    for c, v in rec:
++        if c == code:
++            return v.strip()
++    return None
++
++
++IMAGE_CLASSES = (
++    ("IMAGE", "AcDbRasterImage", "127", "1"),
++    ("IMAGEDEF", "AcDbRasterImageDef", "0", "0"),
++    ("IMAGEDEF_REACTOR", "AcDbRasterImageDefReactor", "1", "0"),
++    ("RASTERVARIABLES", "AcDbRasterVariables", "0", "0"),
++)
++
++
++def merge_dxf(path, out, remap):
++    """Put `out` into the DXF at `path` (written by Import.writeDXFObject, R14): the entities of
++    each object (on a layer named after the object) move to the object's layer (remap: object
++    name -> (layer, colour)), the layers of `out` are added, its entities go into the model space;
++    $INSUNITS 4, $EXTMIN / $EXTMAX, $HANDSEED. Returns ({layer: {"entities": n, "color": aci}}, {object name: entities written for it})"""
++    import builtins
++
++    with builtins.open(path, encoding="utf-8") as f:
++        lines = f.read().split("\n")
++    if lines and lines[-1] == "":
++        lines.pop()
++    it = iter(lines)
++    pairs = [(c.strip(), v) for c, v in zip(it, it)]
++    del lines, it
++
++    maxh = 0
++    for c, v in pairs:
++        if c in ("5", "105"):
++            try:
++                maxh = max(maxh, int(v.strip(), 16))
++            except ValueError:
++                pass
++    nexth = [maxh + 1]
++
++    def newh():
++        nexth[0] += 1
++        return "%X" % (nexth[0] - 1)
++
++    # layer colours: the most common colour of the objects on each layer
++    votes = {}
++    for layer, col in remap.values():
++        d = votes.setdefault(layer, {})
++        if col is not None:
++            d[col] = d.get(col, 0) + 1
++    for layer, d0 in out.layers.items():
++        d = votes.setdefault(layer, {})
++        for col, k in d0.items():
++            d[col] = d.get(col, 0) + k
++    lcol = {name: (max(d.items(), key=lambda kv: (kv[1], -kv[0]))[0] if d else 7) for name, d in votes.items()}
++    lcol["0"] = lcol.get("0", 7)
++
++    # the sections
++    sections = []  # (name, start, end) end = index of ENDSEC
++    k = 0
++    while k < len(pairs):
++        if pairs[k] == ("0", "SECTION"):
++            name = pairs[k + 1][1].strip()
++            e = k
++            while pairs[e] != ("0", "ENDSEC"):
++                e += 1
++            sections.append((name, k, e))
++            k = e
++        k += 1
++
++    model_space = "1F"
++    for rec in _records(pairs, 0, len(pairs)):
++        if rec[0] == ("0", "BLOCK_RECORD") and (_get(rec, "2") or "").upper() == "*MODEL_SPACE":
++            model_space = _get(rec, "5")
++    root_dict = None
++    for name, a, b in sections:
++        if name == "OBJECTS":
++            for rec in _records(pairs, a + 2, b):
++                if rec[0] == ("0", "DICTIONARY"):
++                    root_dict = _get(rec, "5")
++                    break
++
++    counts = {}
++    by_obj = {}
++    tmp = path + ".tmp"
++    f = builtins.open(tmp, "w", encoding="utf-8", newline="\n")
++    put = f.write
++
++    def put_pairs(prs):
++        put("".join(("%3s\n%s\n" % (c, v)) for c, v in prs))
++
++    def entity_head(kind, layer, col):
++        put("  0\n%s\n  5\n%s\n330\n%s\n100\nAcDbEntity\n  8\n%s\n" % (kind, newh(), model_space, layer))
++        if col is not None and col != lcol.get(layer, 7):
++            put(" 62\n%d\n" % col)
++        counts[layer] = counts.get(layer, 0) + 1
++
++    image_objs = []
++    pos = 0
++    for name, a, b in sections:
++        put_pairs(pairs[pos:a + 2])
++        body = pairs[a + 2:b]
++        if name == "HEADER":
++            recs = []
++            for c, v in body:
++                if c == "9":
++                    recs.append([(c, v)])
++                elif recs:
++                    recs[-1].append((c, v))
++            have = set()
++            for rec in recs:
++                var = rec[0][1].strip()
++                have.add(var)
++                if var == "$INSUNITS":
++                    rec = [rec[0], ("70", "4")]
++                elif var == "$HANDSEED":
++                    rec = [rec[0], ("5", "@HANDSEED@")]
++                elif var in ("$EXTMIN", "$EXTMAX") and out.ext[0] < math.inf:
++                    continue
++                put_pairs(rec)
++            if "$INSUNITS" not in have:
++                put_pairs([("9", "$INSUNITS"), ("70", "4")])
++            if out.ext[0] < math.inf:
++                put_pairs([("9", "$EXTMIN"), ("10", _fmt(out.ext[0])), ("20", _fmt(out.ext[1])), ("30", "0"),
++                           ("9", "$EXTMAX"), ("10", _fmt(out.ext[2])), ("20", _fmt(out.ext[3])), ("30", "0")])
++            if "$HANDSEED" not in have:
++                put_pairs([("9", "$HANDSEED"), ("5", "@HANDSEED@")])
++        elif name == "CLASSES":
++            put_pairs(body)
++            if out.images:
++                names = {_get(r, "1") for r in _records(body, 0, len(body))}
++                for cname, cpp, flags, isent in IMAGE_CLASSES:
++                    if cname not in names:
++                        put_pairs([("0", "CLASS"), ("1", cname), ("2", cpp), ("3", "ISM"), ("90", flags),
++                                   ("280", "0"), ("281", isent)])
++        elif name == "TABLES":
++            recs = _records(body, 0, len(body))
++            k = 0
++            while k < len(recs):
++                rec = recs[k]
++                if rec[0] == ("0", "TABLE") and _get(rec, "2") == "LAYER":
++                    table_handle = _get(rec, "5") or "0"
++                    k += 1
++                    keep = []
++                    while recs[k][0] != ("0", "ENDTAB"):
++                        lname = _get(recs[k], "2")
++                        if lname not in remap and lname != "none" and lname not in votes:
++                            keep.append(recs[k])
++                        k += 1
++                    kept_names = {_get(r, "2") for r in keep}
++                    new = [nm for nm in votes if nm not in kept_names]
++                    total = len(keep) + len(new)
++                    put_pairs([(c, str(total)) if c == "70" else (c, v) for c, v in rec])
++                    for r in keep:
++                        if _get(r, "2") == "0" and "0" in votes:
++                            r = [(c, str(lcol["0"])) if c == "62" else (c, v) for c, v in r]
++                        put_pairs(r)
++                    for nm in new:
++                        put_pairs([("0", "LAYER"), ("5", newh()), ("330", table_handle),
++                                   ("100", "AcDbSymbolTableRecord"), ("100", "AcDbLayerTableRecord"),
++                                   ("2", nm), ("70", "0"), ("62", str(lcol.get(nm, 7))), ("6", "CONTINUOUS")])
++                    put_pairs(recs[k])  # ENDTAB
++                else:
++                    put_pairs(rec)
++                k += 1
++        elif name in ("ENTITIES", "BLOCKS"):
++            for rec in _records(body, 0, len(body)):
++                lname = None
++                for c, v in rec:
++                    if c == "8":
++                        lname = v
++                        break
++                if lname in remap and rec[0][1] not in ("BLOCK", "ENDBLK"):
++                    by_obj[lname] = by_obj.get(lname, 0) + 1
++                    layer, col = remap[lname]
++                    has62 = any(c == "62" for c, _ in rec)
++                    new = []
++                    done = False
++                    for c, v in rec:
++                        if c == "8" and not done:
++                            new.append(("8", layer))
++                            if not has62 and col is not None and col != lcol.get(layer, 7):
++                                new.append(("62", str(col)))
++                            done = True
++                        else:
++                            new.append((c, v))
++                    rec = new
++                    lname = layer
++                if name == "ENTITIES" and lname is not None:
++                    counts[lname] = counts.get(lname, 0) + 1
++                put_pairs(rec)
++            if name == "ENTITIES":
++                _write_entities(out, put, entity_head)
++                for layer, col, info in out.images:
++                    image_objs.append(_write_image(put, newh, model_space, layer, col, lcol, info))
++                    counts[layer] = counts.get(layer, 0) + 1
++        elif name == "OBJECTS":
++            recs = _records(body, 0, len(body))
++            dicth = varh = None
++            if image_objs:
++                dicth, varh = newh(), newh()
++            for rec in recs:
++                if image_objs and rec[0] == ("0", "DICTIONARY") and _get(rec, "5") == root_dict:
++                    rec = rec + [("3", "ACAD_IMAGE_DICT"), ("350", dicth), ("3", "ACAD_IMAGE_VARS"), ("350", varh)]
++                put_pairs(rec)
++            if image_objs:
++                _write_image_objects(put_pairs, image_objs, root_dict or "0", dicth, varh)
++        else:
++            put_pairs(body)
++        pos = b
++    put_pairs(pairs[pos:])
++    f.close()
++    del pairs
++    # the handle seed, now that every handle is given
++    with builtins.open(tmp, encoding="utf-8") as f:
++        text = f.read()
++    text = text.replace("@HANDSEED@", "%X" % nexth[0], 1)
++    with builtins.open(path, "w", encoding="utf-8", newline="\n") as f:
++        f.write(text)
++    os.remove(tmp)
++    layers = {nm: {"entities": counts.get(nm, 0), "color": lcol.get(nm, 7)} for nm in
++              sorted(set(counts) | set(votes))}  # fmt: skip
++    return layers, by_obj
++
++
++def _write_entities(out, put, entity_head):
++    for kind, layer, col, data in out.chunks:
++        if kind == "LINE":
++            for x0, y0, x1, y1 in data.tolist():
++                entity_head("LINE", layer, col)
++                put("100\nAcDbLine\n 10\n%s\n 20\n%s\n 30\n0\n 11\n%s\n 21\n%s\n 31\n0\n" % (
++                    _fmt(x0), _fmt(y0), _fmt(x1), _fmt(y1)))  # fmt: skip
++        elif kind == "LWPOLYLINE":
++            for lp in data:
++                entity_head("LWPOLYLINE", layer, col)
++                put("100\nAcDbPolyline\n 90\n%d\n 70\n1\n" % len(lp))
++                put("".join(" 10\n%s\n 20\n%s\n" % (_fmt(x), _fmt(y)) for x, y in lp.tolist()))
++        elif kind == "POINT":
++            xyz, colors = data
++            for k, (x, y, z) in enumerate(xyz.tolist()):
++                entity_head("POINT", layer, col if colors is None else int(colors[k]))
++                put("100\nAcDbPoint\n 10\n%s\n 20\n%s\n 30\n%s\n" % (_fmt(x), _fmt(y), _fmt(z)))
++    out.chunks = []
++
++
++def _write_image(put, newh, owner, layer, col, lcol, info):
++    """An IMAGE entity; returns what the objects section needs"""
++    h, defh, reah = newh(), newh(), newh()
++    w, hgt = info["pixels"]
++    (ox, oy), u, v = info["origin"], info["u"], info["v"]
++    put("  0\nIMAGE\n  5\n%s\n330\n%s\n100\nAcDbEntity\n  8\n%s\n" % (h, owner, layer))
++    if col is not None and col != lcol.get(layer, 7):
++        put(" 62\n%d\n" % col)
++    put("100\nAcDbRasterImage\n 90\n0\n 10\n%s\n 20\n%s\n 30\n0\n 11\n%r\n 21\n%r\n 31\n0\n 12\n%r\n 22\n%r\n"
++        " 32\n0\n 13\n%d\n 23\n%d\n340\n%s\n 70\n7\n280\n0\n281\n50\n282\n50\n283\n0\n360\n%s\n 71\n1\n 91\n2\n"
++        " 14\n-0.5\n 24\n-0.5\n 14\n%s\n 24\n%s\n" % (
++            _fmt(ox), _fmt(oy), u[0], u[1], v[0], v[1], w, hgt, defh, reah, _fmt(w - 0.5), _fmt(hgt - 0.5)))
++    return {"image": h, "def": defh, "reactor": reah, "file": info["file"], "pixels": (w, hgt), "name": info["name"]}
++
++
++def _write_image_objects(put_pairs, images, root, dicth, varh):
++    """The image dictionary, RASTERVARIABLES, and an IMAGEDEF and IMAGEDEF_REACTOR for each image"""
++    prs = [("0", "DICTIONARY"), ("5", dicth), ("330", root), ("100", "AcDbDictionary"), ("281", "1")]
++    for im in images:
++        prs += [("3", im["name"]), ("350", im["def"])]
++    prs += [("0", "RASTERVARIABLES"), ("5", varh), ("330", root), ("100", "AcDbRasterVariables"), ("90", "0"),
++            ("70", "1"), ("71", "1"), ("72", "1")]  # fmt: skip
++    for im in images:
++        prs += [("0", "IMAGEDEF"), ("5", im["def"]), ("102", "{ACAD_REACTORS"), ("330", dicth),
++                ("330", im["reactor"]), ("102", "}"), ("330", dicth), ("100", "AcDbRasterImageDef"), ("90", "0"),
++                ("1", im["file"]), ("10", str(im["pixels"][0])), ("20", str(im["pixels"][1])), ("11", "1"),
++                ("21", "1"), ("280", "1"), ("281", "0")]  # fmt: skip
++        prs += [("0", "IMAGEDEF_REACTOR"), ("5", im["reactor"]), ("330", im["image"]),
++                ("100", "AcDbRasterImageDefReactor"), ("90", "2"), ("330", im["image"])]  # fmt: skip
++    put_pairs(prs)
++
++
++# --------------------------------------------------------------------------------------------
++# the export
++
++
++_CONTAINER_TYPES = ("App::Origin", "App::Line", "App::Plane", "App::Point", "App::LocalCoordinateSystem",
++                    "App::MaterialObjectPython", "App::VarSet", "App::TextDocument")  # fmt: skip
++
++
++def _is_container(obj):
++    if obj.TypeId in _CONTAINER_TYPES or obj.isDerivedFrom("App::OriginFeature"):
++        return True
++    if obj.hasExtension("App::GroupExtension") and not obj.isDerivedFrom("Part::Feature"):
++        return True  # groups, App::Part, Draft layers: their contents are written
++    if type(getattr(obj, "Proxy", None)).__name__ in ("Layer", "LayerContainer"):
++        return True
++    return False
++
++
++def _expand(objects):
++    """The objects and the contents of the groups among them, each once, in order"""
++    out = []
++    seen = set()
++
++    def add(o):
++        if o is None or o.Name in seen:
++            return
++        seen.add(o.Name)
++        out.append(o)
++        if o.hasExtension("App::GroupExtension") or type(getattr(o, "Proxy", None)).__name__ == "Layer":
++            for c in getattr(o, "Group", []) or []:
++                add(c)
++
++    for o in objects:
++        add(o)
++    return out
++
++
++def _visible(obj, colors):
++    if App.GuiUp and getattr(obj, "ViewObject", None) is not None:
++        try:
++            return bool(obj.ViewObject.isVisible())
++        except Exception:  # noqa: BLE001
++            pass
++    info = colors.kept.get(obj.Name)
++    if info and "Visibility" in info:
++        return info["Visibility"]
++    return bool(getattr(obj, "Visibility", True))
++
++
++def _image_info(obj, dwg_path, report):
++    """What an IMAGE needs for an ImagePlane, the picture copied beside the DWG; or None and the
++    reason"""
++    import shutil
++
++    src = getattr(obj, "ImageFile", "") or ""
++    if not src or not os.path.isfile(src):
++        return None, "the picture file is missing"
++    ext = os.path.splitext(src)[1].lower()
++    if ext not in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif"):
++        return None, "AutoCAD does not show %s pictures" % ext
++    try:
++        from PIL import Image
++
++        with Image.open(src) as im:
++            w, h = im.size
++    except Exception as e:  # noqa: BLE001
++        return None, "the picture could not be read: %s" % e
++    base = os.path.splitext(os.path.basename(dwg_path))[0]
++    # an ASCII name: the path is in the codepage of an R2000 DWG, and other programs read it
++    name = "%s_%s%s" % (re.sub(r"[^0-9A-Za-z_.-]+", "_", base) or "plan", obj.Name, ext)
++    dst = os.path.join(os.path.dirname(os.path.abspath(dwg_path)), name)
++    if os.path.abspath(src) != os.path.abspath(dst):
++        shutil.copyfile(src, dst)
++    pl = obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else obj.Placement
++    xs, ys = float(obj.XSize), float(obj.YSize)
++    V = App.Vector
++    corners = [pl.multVec(V(-xs / 2, -ys / 2, 0)), pl.multVec(V(xs / 2, -ys / 2, 0)),
++               pl.multVec(V(xs / 2, ys / 2, 0)), pl.multVec(V(-xs / 2, ys / 2, 0))]  # fmt: skip
++    u = (corners[1] - corners[0]).multiply(1.0 / w)
++    v = (corners[3] - corners[0]).multiply(1.0 / h)
++    if abs(u.z) > 1e-6 * u.Length or abs(v.z) > 1e-6 * v.Length:
++        report.setdefault("notes", []).append("%s is not lying flat; its picture is drawn as seen from the top" % obj.Label)
++    return {"origin": (corners[0].x, corners[0].y), "u": (u.x, u.y), "v": (v.x, v.y), "pixels": (w, h),
++            "file": name, "name": re.sub(r"[^0-9A-Za-z_]", "_", obj.Name), "corners": [(c.x, c.y) for c in corners],
++            "copied_to": dst}, None  # fmt: skip
++
++
++def _frame(obj):
++    pl = obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else obj.Placement
++    xs, ys = float(obj.XSize), float(obj.YSize)
++    import numpy as np
++
++    pts = [pl.multVec(App.Vector(x, y, 0)) for x, y in ((-xs / 2, -ys / 2), (xs / 2, -ys / 2), (xs / 2, ys / 2),
++                                                       (-xs / 2, ys / 2))]  # fmt: skip
++    return [np.array([(p.x, p.y) for p in pts])]
++
++
++def write_dxf(objects, dxf_path, dwg_path=None, **options):
++    """Write the objects into a DXF (R14) as a plan; returns the report (a dict):
++    written (objects by kind), layers ({layer: {"entities", "color"}}), not_written ([(name, label,
++    type, reason)]), hidden (number), points ({cloud: floor, bands...}), options, seconds.
++    dwg_path: where the DWG goes (pictures are copied beside it)."""
++    import Import
++
++    t0 = time.time()
++    opts = settings(**options)
++    objs = _expand(objects)
++    doc = objs[0].Document if objs else App.ActiveDocument
++    colors = _Colors(doc)
++    report = {"written": {}, "not_written": [], "hidden": 0, "hidden_names": [], "points": {}, "notes": [],
++              "options": {k: (bands_text(v) if k == "bands" else v) for k, v in opts.items()}}  # fmt: skip
++
++    def written(kind):
++        report["written"][kind] = report["written"].get(kind, 0) + 1
++
++    def dropped(o, reason):
++        report["not_written"].append((o.Name, o.Label, o.TypeId, reason))
++
++    out = DxfOut()
++    rest = []  # through the DXF writer of FreeCAD
++    remap = {}
++    for o in objs:
++        if _is_container(o):
++            continue
++        if not opts["hidden"] and not _visible(o, colors):
++            report["hidden"] += 1
++            if len(report["hidden_names"]) < 20:
++                report["hidden_names"].append(o.Label)
++            continue
++        layer = group_path(o)
++        try:
++            if o.isDerivedFrom("Points::Feature"):
++                _do_points(o, layer, opts, colors, out, report, written, dropped)
++            elif o.isDerivedFrom("Mesh::Feature"):
++                if opts["meshes"] == "none":
++                    dropped(o, "meshes: none")
++                    continue
++                g = mesh_grid(o, opts["cell"])
++                if g is None:
++                    dropped(o, "the mesh is empty")
++                    continue
++                loops_or_lines, _ = g.outline(opts["outline"])
++                col = colors.aci(o)
++                k = (out.add_lines if opts["outline"] == "lines" else out.add_loops)(layer, col, loops_or_lines)
++                if k:
++                    written("mesh outlines")
++                else:
++                    dropped(o, "no outline")
++            elif o.isDerivedFrom("Image::ImagePlane"):
++                if opts["images"] == "none":
++                    dropped(o, "images: none")
++                    continue
++                info, why = (None, "images: frame") if opts["images"] == "frame" else (
++                    _image_info(o, dwg_path or dxf_path, report))  # fmt: skip
++                if info:
++                    out.add_image(layer, None, info)
++                    written("images")
++                    report.setdefault("image_files", []).append(info["copied_to"])
++                else:
++                    out.add_loops(layer, colors.aci(o, line=True), _frame(o))
++                    written("image frames")
++                    if why != "images: frame":
++                        report["notes"].append("%s: only its frame is written (%s)" % (o.Label, why))
++            elif o.isDerivedFrom("Part::Feature") or o.isDerivedFrom("App::Link") or hasattr(o, "Text"):
++                rest.append(o)
++                shape = getattr(o, "Shape", None)
++                faces = bool(shape is not None and not shape.isNull() and shape.Faces)
++                remap[o.Name] = (layer, colors.aci(o, line=not faces))
++            else:
++                dropped(o, "no geometry the DXF writer knows (%s)" % o.TypeId)
++        except MemoryError as e:
++            dropped(o, "out of memory: %s" % e)
++        except Exception as e:  # noqa: BLE001
++            dropped(o, "failed: %s" % e)
++            App.Console.PrintLog("DWG plan: %s: %s\n" % (o.Name, e))
++
++    Import.writeDXFObject(rest, dxf_path, 14, False)
++    layers, by_obj = merge_dxf(dxf_path, out, remap)
++    report["layers"] = layers
++    for o in rest:
++        if by_obj.get(o.Name, 0) == 0:
++            dropped(o, "the DXF writer wrote nothing for it")
++        else:
++            written(_kind(o))
++    report["seconds"] = round(time.time() - t0, 2)
++    return report
++
++
++def _kind(o):
++    if o.isDerivedFrom("App::Link"):
++        return "links"
++    if hasattr(o, "Text") and not o.isDerivedFrom("Part::Feature"):
++        return "texts"
++    return "shapes"
++
++
++def _do_points(o, layer, opts, colors, out, report, written, dropped):
++    import numpy as np
++
++    mode = opts["points"]
++    if mode == "none":
++        dropped(o, "point clouds: none")
++        return
++    col = colors.aci(o)
++    base = layer_name(o.Label)
++    info = {"points": o.Points.CountPoints}
++    if mode in ("bands", "both"):
++        grids, floor = point_bands(o, opts, report)
++        info["floor"] = floor
++        info["bands"] = {}
++        for (lo, hi), g in grids.items():
++            name = layer_name("%s %g-%gm" % (base, lo / 1000.0, hi / 1000.0))
++            res, removed = g.outline(opts["outline"], opts["min_area"])
++            n = (out.add_lines if opts["outline"] == "lines" else out.add_loops)(name, col, res)
++            if not n:
++                out.use_layer(name, col)  # the layer is there, empty
++            info["bands"][name] = {"entities": n, "islands_removed": removed, "holes_filled": g.filled,
++                                   "cells": int(g.mask.sum())}
++        written("point cloud bands")
++    if mode in ("points", "both"):
++        raw, m = _points_xyz(o)
++        xyz = _apply(m, raw)
++        pcols = None
++        cl = o.Color if "Color" in o.PropertiesList else None
++        if cl and len(cl) == len(xyz):
++            pcols = np.array([aci(c) for c in cl], np.int16)
++        out.add_points(base, col, xyz, pcols)
++        info["point_entities"] = len(xyz)
++        written("point clouds as points")
++    report["points"][o.Label] = info
++
++
++def summary(report):
++    """The report as lines of text"""
++    lines = []
++    w = ", ".join("%s %d" % kv for kv in sorted(report["written"].items())) or "nothing"
++    lines.append("DWG plan: written: %s" % w)
++    total = sum(v["entities"] for v in report.get("layers", {}).values())
++    lines.append("  %d entities on %d layers:" % (total, len(report.get("layers", {}))))
++    for name, v in report.get("layers", {}).items():
++        lines.append("    %-30s %8d  colour %d" % (name, v["entities"], v["color"]))
++    for label, info in report.get("points", {}).items():
++        if info.get("floor") is not None:
++            lines.append("  point cloud %s: %d points, floor z = %.0f mm" % (label, info["points"], info["floor"]))
++        for name, b in info.get("bands", {}).items():
++            lines.append("    %s: %d %s, %d small islands left out, %d small holes filled" % (
++                name, b["entities"], "lines" if report["options"]["outline"] == "lines" else "outlines",
++                b["islands_removed"], b["holes_filled"]))
++    if report["hidden"]:
++        lines.append("  hidden, not written: %d (%s%s)" % (report["hidden"], ", ".join(report["hidden_names"]),
++                                                          ", ..." if report["hidden"] > len(report["hidden_names"]) else ""))  # fmt: skip
++    nw = report["not_written"]
++    if nw:
++        by = {}
++        for _, _, t, _ in nw:
++            by[t] = by.get(t, 0) + 1
++        lines.append("  NOT WRITTEN: %d objects (%s)" % (len(nw), ", ".join("%s %d" % kv for kv in sorted(by.items()))))
++        for name, label, t, why in nw[:30]:
++            lines.append("    %s (%s, %s): %s" % (label, name, t, why))
++        if len(nw) > 30:
++            lines.append("    ... and %d more" % (len(nw) - 30))
++    for n in report.get("notes", []):
++        lines.append("  note: %s" % n)
++    lines.append("  %.1f s" % report.get("seconds", 0))
++    return lines
+diff --git a/src/Mod/Unified/DwgPlanGui.py b/src/Mod/Unified/DwgPlanGui.py
+new file mode 100644
+index 000000000..a094b79c3
+--- /dev/null
++++ b/src/Mod/Unified/DwgPlanGui.py
+@@ -0,0 +1,112 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The choices of the DWG plan export asked in the GUI (File > Export, .dwg) when there are point
++clouds or meshes to write; remembered in the preferences (Mod/Unified/DwgPlan)."""
++
++import FreeCAD as App
++
++import DwgPlan
++
++try:
++    from draftutils.translate import translate
++except ImportError:  # pragma: no cover
++
++    def translate(_ctx, text):
++        return text
++
++
++MODES = (
++    ("bands", "Outlines seen from the top, one layer for each height band"),
++    ("points", "The points (POINT entities; a big file)"),
++    ("both", "Outlines and points"),
++    ("none", "Not written"),
++)
++
++
++def _counts(objects):
++    clouds = points = meshes = facets = images = 0
++    for o in DwgPlan._expand(objects):
++        if o.isDerivedFrom("Points::Feature"):
++            clouds += 1
++            points += o.Points.CountPoints
++        elif o.isDerivedFrom("Mesh::Feature"):
++            meshes += 1
++            facets += o.Mesh.CountFacets
++        elif o.isDerivedFrom("Image::ImagePlane"):
++            images += 1
++    return clouds, points, meshes, facets, images
++
++
++def ask(objects):
++    """The options chosen ({} when there is nothing to ask), or None when cancelled"""
++    clouds, points, meshes, facets, images = _counts(objects)
++    if not clouds and not meshes:
++        return {}
++    from PySide import QtWidgets
++
++    import FreeCADGui as Gui
++
++    opts = DwgPlan.settings()
++    dlg = QtWidgets.QDialog(Gui.getMainWindow())
++    dlg.setWindowTitle(translate("DwgPlan", "DWG export as a plan"))
++    lay = QtWidgets.QVBoxLayout(dlg)
++    what = []
++    if clouds:
++        what.append(translate("DwgPlan", "{0} point clouds ({1:,} points)").format(clouds, points))
++    if meshes:
++        what.append(translate("DwgPlan", "{0} meshes ({1:,} facets): their outlines from the top").format(meshes, facets))
++    if images:
++        what.append(translate("DwgPlan", "{0} image planes: as pictures beside the DWG").format(images))
++    lay.addWidget(QtWidgets.QLabel("\n".join(what)))
++    form = QtWidgets.QFormLayout()
++    mode = QtWidgets.QComboBox()
++    for key, text in MODES:
++        mode.addItem(translate("DwgPlan", text), key)
++    mode.setCurrentIndex([k for k, _ in MODES].index(opts["points"]))
++    form.addRow(translate("DwgPlan", "Point clouds:"), mode)
++    bands = QtWidgets.QLineEdit(DwgPlan.bands_text(opts["bands"]))
++    bands.setToolTip(translate("DwgPlan", "From-to in mm above the floor, separated by commas: 300-2500, 2500-4500"))
++    form.addRow(translate("DwgPlan", "Height bands (mm above the floor):"), bands)
++    floor = QtWidgets.QLineEdit("" if opts["floor"] is None else "%g" % opts["floor"])
++    floor.setPlaceholderText(translate("DwgPlan", "found: the lowest {0:g}% of the points").format(opts["floor_percentile"]))
++    form.addRow(translate("DwgPlan", "Floor (z, mm):"), floor)
++    cell = QtWidgets.QDoubleSpinBox()
++    cell.setRange(1, 10000)
++    cell.setDecimals(0)
++    cell.setSuffix(" mm")
++    cell.setValue(opts["cell"])
++    form.addRow(translate("DwgPlan", "Grid cell:"), cell)
++    area = QtWidgets.QDoubleSpinBox()
++    area.setRange(0, 1000)
++    area.setDecimals(3)
++    area.setSuffix(" m²")
++    area.setValue(opts["min_area"] / 1e6)
++    area.setToolTip(translate("DwgPlan", "Smaller islands and holes in a band are noise: left out / filled"))
++    form.addRow(translate("DwgPlan", "Leave out islands smaller than:"), area)
++    lay.addLayout(form)
++    err = QtWidgets.QLabel("")
++    err.setStyleSheet("color: #b00020")
++    lay.addWidget(err)
++    buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
++    lay.addWidget(buttons)
++    chosen = {}
++
++    def accept():
++        try:
++            b = DwgPlan._parse_bands(bands.text())
++            if not b:
++                raise ValueError(translate("DwgPlan", "give at least one band"))
++            f = float(floor.text()) if floor.text().strip() else None
++        except ValueError as e:
++            err.setText(str(e))
++            return
++        chosen.update(points=mode.currentData(), bands=b, floor=f, cell=cell.value(), min_area=area.value() * 1e6)
++        o = dict(opts)
++        o.update(chosen)
++        DwgPlan.save_settings(o)
++        dlg.accept()
++
++    buttons.accepted.connect(accept)
++    buttons.rejected.connect(dlg.reject)
++    if dlg.exec() != QtWidgets.QDialog.Accepted:
++        return None
++    return chosen
+diff --git a/src/Mod/Unified/DwgPlanSample.py b/src/Mod/Unified/DwgPlanSample.py
+new file mode 100644
+index 000000000..9ac7091ed
+--- /dev/null
++++ b/src/Mod/Unified/DwgPlanSample.py
+@@ -0,0 +1,319 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A made-up site map for the DWG plan export (DwgPlan): no real data.
++
++make_site(doc) builds, in mm, with the floor at z = FLOOR:
++- 「点群」: a scan of an L-shaped room: the floor, the walls (floor to 3 m), four shelves (to 2 m), a
++  mezzanine (3.0-3.2 m) on four columns and a high beam (4.0-4.2 m), a little noise;
++- 「棚」: three racks (meshes), red; 「設備」/「機械」: a machine (an upright cylinder) and a rack turned
++  by 30 degrees (meshes), blue;
++- 「壁」: the outline of the room (a Part wire), dark grey; a hidden box (not to be written);
++- 「配置図」: an image plane with a layout picture (a PNG made here), turned by 10 degrees.
++The colours are set on the view when the GUI is up (they come from the file without it).
++
++Bigger: make_site(doc, points=20_000_000, racks=2000, rack_facets=5000).
++
++As a script: FreeCADCmd DwgPlanSample.py -- out.FCStd [points] [racks] [rack_facets] [big_mesh] [clutter]
++"""
++
++import math
++import os
++import tempfile
++
++import FreeCAD as App
++
++FLOOR = 1234.0  # the floor is not at 0: the bands are measured from the floor found
++L_ROOM = [(0, 0), (20000, 0), (20000, 8000), (10000, 8000), (10000, 15000), (0, 15000)]
++SHELVES = [(2000, 2000, 6000, 600), (2000, 4000, 6000, 600), (12000, 2000, 6000, 600), (2000, 9000, 600, 5000)]
++COLUMNS = [(12000, 5000), (17000, 5000), (12000, 7500), (17000, 7500)]
++MEZZANINE = (11500, 4500, 6000, 3200)  # x, y, w, d at 3.0-3.2 m
++BEAM = (0, 11000, 10000, 300)  # at 4.0-4.2 m
++
++
++def _rng(seed=1):
++    import numpy as np
++
++    return np.random.default_rng(seed)
++
++
++def point_cloud(n, seed=1, clutter=0):
++    """float32 (n, 3) points of the room (see the module); clutter: so many small things (boxes
++    of 100-400 mm on the floor, 0.3-2.4 m high) about the room, for a drawing as busy as a real
++    site"""
++    import numpy as np
++
++    r = _rng(seed)
++    parts = []
++    share = {"floor": 0.30, "walls": 0.35, "shelves": 0.15, "mezz": 0.08, "cols": 0.04, "beam": 0.06,
++             "noise": 0.0015}  # fmt: skip
++    total = sum(share.values())
++    k = {key: int(n * v / total) for key, v in share.items()}
++    k["floor"] += n - sum(k.values())
++
++    # the floor: in the L, z = FLOOR +- 5 mm
++    m = k["floor"]
++    x = r.uniform(0, 20000, m * 2)
++    y = r.uniform(0, 15000, m * 2)
++    ok = (y < 8000) | (x < 10000)
++    x, y = x[ok][:m], y[ok][:m]
++    while len(x) < m:  # (never short in practice)
++        x, y = np.concatenate([x, x[: m - len(x)]]), np.concatenate([y, y[: m - len(y)]])
++    parts.append(np.stack([x, y, FLOOR + r.normal(0, 3, m)], 1))
++
++    # the walls: on the L, from the floor to 3 m, 20 mm thick
++    segs = list(zip(L_ROOM, L_ROOM[1:] + L_ROOM[:1]))
++    lens = np.array([math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in segs])
++    m = k["walls"]
++    which = r.choice(len(segs), m, p=lens / lens.sum())
++    t = r.uniform(0, 1, m)
++    a = np.array([s[0] for s in segs], float)[which]
++    b = np.array([s[1] for s in segs], float)[which]
++    d = b - a
++    nrm = np.stack([-d[:, 1], d[:, 0]], 1) / np.linalg.norm(d, axis=1)[:, None]
++    off = r.uniform(-10, 10, m)[:, None] * nrm
++    p = a + t[:, None] * d + off
++    parts.append(np.stack([p[:, 0], p[:, 1], FLOOR + r.uniform(0, 3000, m)], 1))
++
++    def box_surface(m, x0, y0, w, dd, z0, z1, top=True):
++        """points on the sides (and the top) of a box"""
++        per = 2 * (w + dd)
++        area_sides = per * (z1 - z0)
++        area_top = w * dd if top else 0
++        mt = int(m * area_top / (area_sides + area_top))
++        ms = m - mt
++        s = r.uniform(0, per, ms)
++        z = r.uniform(z0, z1, ms)
++        xs = np.where(s < w, x0 + s, np.where(s < w + dd, x0 + w, np.where(s < 2 * w + dd, x0 + (2 * w + dd - s), x0)))
++        ys = np.where(s < w, y0, np.where(s < w + dd, y0 + (s - w), np.where(s < 2 * w + dd, y0 + dd, y0 + (per - s))))
++        pts = [np.stack([xs, ys, FLOOR + z], 1)]
++        if mt:
++            pts.append(np.stack([r.uniform(x0, x0 + w, mt), r.uniform(y0, y0 + dd, mt),
++                                 FLOOR + z1 + r.normal(0, 3, mt)], 1))  # fmt: skip
++        return np.concatenate(pts)
++
++    m = k["shelves"] // len(SHELVES)
++    for x0, y0, w, dd in SHELVES:
++        parts.append(box_surface(m, x0, y0, w, dd, 0, 2000))
++    x0, y0, w, dd = MEZZANINE
++    parts.append(box_surface(k["mezz"], x0, y0, w, dd, 3000, 3200))
++    m = k["cols"] // len(COLUMNS)
++    for cx, cy in COLUMNS:
++        parts.append(box_surface(m, cx - 150, cy - 150, 300, 300, 0, 3000, top=False))
++    x0, y0, w, dd = BEAM
++    parts.append(box_surface(k["beam"], x0, y0, w, dd, 4000, 4200))
++    if clutter:
++        # 30 points on the top of each thing, 10 % of the points at most
++        per = max(8, min(30, int(n * 0.1 / clutter)))
++        cx = r.uniform(300, 19700, clutter)
++        cy = r.uniform(300, 14700, clutter)
++        ok = (cy < 7700) | (cx < 9700)
++        cx, cy = cx[ok], cy[ok]
++        w = r.uniform(100, 400, len(cx))
++        d = r.uniform(100, 400, len(cx))
++        h = r.uniform(300, 2400, len(cx))
++        u = r.uniform(0, 1, (len(cx), per))
++        v = r.uniform(0, 1, (len(cx), per))
++        parts.append(np.stack([(cx[:, None] + u * w[:, None]).ravel(), (cy[:, None] + v * d[:, None]).ravel(),
++                               (FLOOR + h[:, None] + 0 * u).ravel()], 1))  # fmt: skip
++    # noise: anywhere, any height (a few below the floor)
++    m = k["noise"]
++    parts.append(np.stack([r.uniform(-2000, 22000, m), r.uniform(-2000, 17000, m),
++                           FLOOR + r.uniform(-800, 5000, m)], 1))  # fmt: skip
++    pts = np.concatenate(parts).astype(np.float32)
++    return pts[:n] if len(pts) > n else pts
++
++
++def _write_ply(path, pts):
++    with open(path, "wb") as f:
++        f.write(("ply\nformat binary_little_endian 1.0\nelement vertex %d\nproperty float x\nproperty float y\n"
++                 "property float z\nend_header\n" % len(pts)).encode("ascii"))  # fmt: skip
++        f.write(pts.astype("<f4").tobytes())
++
++
++def box_mesh(w, d, h, facets=12):
++    """A closed box mesh from (0, 0, 0), each face split so that it has about `facets` facets"""
++    import Mesh
++
++    k = max(1, int(round(math.sqrt(max(12, facets) / 12.0))))
++    pts = []
++    tris = []
++
++    def face(o, u, v):
++        base = len(pts)
++        for i in range(k + 1):
++            for j in range(k + 1):
++                pts.append(tuple(o[c] + u[c] * i / k + v[c] * j / k for c in range(3)))
++        for i in range(k):
++            for j in range(k):
++                a = base + i * (k + 1) + j
++                b, c, dd = a + (k + 1), a + (k + 1) + 1, a + 1
++                tris.append((a, b, c))
++                tris.append((a, c, dd))
++
++    face((0, 0, 0), (0, d, 0), (w, 0, 0))
++    face((0, 0, h), (w, 0, 0), (0, d, 0))
++    face((0, 0, 0), (w, 0, 0), (0, 0, h))
++    face((0, d, 0), (0, 0, h), (w, 0, 0))
++    face((0, 0, 0), (0, 0, h), (0, d, 0))
++    face((w, 0, 0), (0, d, 0), (0, 0, h))
++    return Mesh.Mesh([pts[i] for t in tris for i in t])
++
++
++def layout_png(path, w=800, h=500):
++    from PIL import Image, ImageDraw
++
++    im = Image.new("RGB", (w, h), (255, 255, 255))
++    dr = ImageDraw.Draw(im)
++    dr.rectangle([10, 10, w - 11, h - 11], outline=(0, 0, 0), width=4)
++    for i, c in enumerate([(220, 60, 60), (60, 120, 220), (60, 170, 90)]):
++        dr.rectangle([60 + i * 230, 80, 220 + i * 230, 260], fill=c)
++    dr.line([40, 420, w - 40, 420], fill=(0, 0, 0), width=6)
++    dr.ellipse([w - 160, 300, w - 60, 400], outline=(120, 0, 120), width=5)
++    im.save(path)
++    return path
++
++
++def _color(obj, rgb):
++    if App.GuiUp and obj.ViewObject is not None:
++        vo = obj.ViewObject
++        if hasattr(vo, "ShapeAppearance"):
++            mat = vo.ShapeAppearance[0]
++            mat.DiffuseColor = rgb
++            vo.ShapeAppearance = [mat]
++        if hasattr(vo, "LineColor"):
++            vo.LineColor = rgb
++        if hasattr(vo, "PointColor"):
++            vo.PointColor = rgb
++
++
++def grid_mesh(w, d, n):
++    """A wavy sheet of 2 n^2 facets over w x d (one big mesh, like a scanned floor)"""
++    import Mesh
++    import numpy as np
++
++    x, y = np.meshgrid(np.linspace(0, w, n + 1), np.linspace(0, d, n + 1))
++    z = 50 * np.sin(x / 700.0) * np.cos(y / 900.0)
++    p = np.stack([x, y, z], -1).reshape(-1, 3)
++    i = np.arange(n)
++    a = (i[:, None] * (n + 1) + i[None, :]).ravel()
++    tri = np.concatenate([np.stack([a, a + 1, a + n + 2], 1), np.stack([a, a + n + 2, a + n + 1], 1)])
++    m = Mesh.Mesh()
++    step = 200_000
++    for k in range(0, len(tri), step):
++        t = tri[k:k + step]
++        m.addFacets([[tuple(p[j]) for j in f] for f in t.tolist()])
++    return m
++
++
++def make_site(doc=None, points=300_000, racks=3, rack_facets=12, big_mesh=0, clutter=0, workdir=None):
++    """Build the sample in doc (a new document if None); returns the document. big_mesh: the
++    facets of one more mesh, a sheet over the room (0: none)"""
++    import Mesh
++    import Part
++    import Points
++
++    doc = doc or App.newDocument("DwgPlanSite")
++    workdir = workdir or tempfile.mkdtemp(prefix="dwgplan")
++    V = App.Vector
++
++    # the scan
++    ply = os.path.join(workdir, "scan.ply")
++    _write_ply(ply, point_cloud(points, clutter=clutter))
++    before = set(o.Name for o in doc.Objects)
++    Points.insert(ply, doc.Name)  # (Points.read takes only .asc)
++    pc = [o for o in doc.Objects if o.Name not in before][0]
++    pc.Label = "点群"
++    os.remove(ply)
++
++    # racks: the shelves of the scan as meshes; with more racks, rows of them in the room
++    g_rack = doc.addObject("App::DocumentObjectGroup", "Racks")
++    g_rack.Label = "棚"
++    base = box_mesh(1000, 500, 2000, rack_facets)
++    for i in range(racks):
++        if i < 3:
++            x, y = ((2000, 2700), (5000, 2700), (12000, 2700))[i]
++        else:  # a grid of racks over the L
++            j = i - 3
++            x = 500 + (j % 18) * 1050
++            y = 500 + (j // 18 % 14) * 520
++            if x > 10000 and y > 7500:
++                y -= 7000
++        m = doc.addObject("Mesh::Feature", "Rack%d" % i)
++        m.Label = "ラック%d" % (i + 1)
++        m.Mesh = base
++        m.Placement.Base = V(x, y, FLOOR)
++        g_rack.addObject(m)
++        _color(m, (0.85, 0.1, 0.1))
++
++    g_eq = doc.addObject("App::DocumentObjectGroup", "Equipment")
++    g_eq.Label = "設備"
++    g_mc = doc.addObject("App::DocumentObjectGroup", "Machines")
++    g_mc.Label = "機械"
++    g_eq.addObject(g_mc)
++    cyl = doc.addObject("Mesh::Feature", "Machine")
++    cyl.Label = "プレス"
++    cm = Mesh.createCylinder(800.0, 1800.0, 1, 50.0, 48)  # along x
++    cyl.Mesh = cm
++    cyl.Placement = App.Placement(V(5000, 12000, FLOOR), App.Rotation(V(0, 1, 0), -90))
++    g_mc.addObject(cyl)
++    _color(cyl, (0.1, 0.2, 0.9))
++    turned = doc.addObject("Mesh::Feature", "TurnedRack")
++    turned.Label = "斜めラック"
++    turned.Mesh = box_mesh(2500, 600, 1500, 48)
++    turned.Placement = App.Placement(V(15000, 1500, FLOOR), App.Rotation(V(0, 0, 1), 30))
++    g_mc.addObject(turned)
++    _color(turned, (0.1, 0.2, 0.9))
++
++    if big_mesh:
++        sheet = doc.addObject("Mesh::Feature", "Sheet")
++        sheet.Label = "床メッシュ"
++        sheet.Mesh = grid_mesh(10000, 8000, max(1, int(math.sqrt(big_mesh / 2))))
++        sheet.Placement.Base = V(0, 0, FLOOR)
++        g_eq.addObject(sheet)
++
++    # the room's outline as a Part wire, and a hidden box
++    g_wall = doc.addObject("App::DocumentObjectGroup", "Walls")
++    g_wall.Label = "壁"
++    wire = doc.addObject("Part::Feature", "Outline")
++    wire.Label = "外形"
++    wire.Shape = Part.makePolygon([V(x, y, FLOOR) for x, y in L_ROOM + L_ROOM[:1]])
++    g_wall.addObject(wire)
++    _color(wire, (0.3, 0.3, 0.3))
++    hid = doc.addObject("Part::Box", "HiddenBox")
++    hid.Label = "隠れた箱"
++    hid.Length = hid.Width = hid.Height = 500
++    g_wall.addObject(hid)
++    hid.Visibility = False
++
++    # the layout picture
++    png = layout_png(os.path.join(workdir, "layout.png"))
++    img = doc.addObject("Image::ImagePlane", "Layout")
++    img.Label = "配置図"
++    img.ImageFile = png
++    img.XSize = 16000
++    img.YSize = 10000
++    img.Placement = App.Placement(V(32000, 7000, FLOOR), App.Rotation(V(0, 0, 1), 10))
++    g_img = doc.addObject("App::DocumentObjectGroup", "Layouts")
++    g_img.Label = "レイアウト"
++    g_img.addObject(img)
++
++    _color(pc, (0.1, 0.6, 0.2))
++    doc.recompute()
++    if App.GuiUp:
++        pc.ViewObject.Visibility = True
++        hid.ViewObject.Visibility = False
++    return doc
++
++
++if __name__ == "__main__":
++    import sys
++
++    args = sys.argv[1:]
++    out = args[0] if args else "site.FCStd"
++    n = int(float(args[1])) if len(args) > 1 else 300_000
++    racks = int(args[2]) if len(args) > 2 else 3
++    facets = int(args[3]) if len(args) > 3 else 12
++    big = int(float(args[4])) if len(args) > 4 else 0
++    clutter = int(float(args[5])) if len(args) > 5 else 0
++    d = make_site(points=n, racks=racks, rack_facets=facets, big_mesh=big, clutter=clutter)
++    d.saveAs(os.path.abspath(out))
++    print("saved", out, n, "points", racks, "racks")
+diff --git a/src/Mod/Unified/TestDwgPlan.py b/src/Mod/Unified/TestDwgPlan.py
+new file mode 100644
+index 000000000..7d6b70f4d
+--- /dev/null
++++ b/src/Mod/Unified/TestDwgPlan.py
+@@ -0,0 +1,353 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The plan of a site map in DXF / DWG (DwgPlan): outlines of grids, point cloud bands, mesh
++outlines, colours, layers, what is not written. FreeCADCmd -t TestDwgPlan"""
++
++import os
++import re
++import shutil
++import struct
++import tempfile
++import unittest
++import zipfile
++
++import FreeCAD as App
++
++import DwgPlan
++
++
++def _np():
++    import numpy as np
++
++    return np
++
++
++def _dxf_pairs(path):
++    with open(path, encoding="utf-8") as f:
++        lines = f.read().split("\n")
++    return [(a.strip(), b) for a, b in zip(lines[0::2], lines[1::2])]
++
++
++def _entities(path):
++    """[(type, layer, colour or None, {code: [values]})] of the ENTITIES section"""
++    pairs = _dxf_pairs(path)
++    out = []
++    sect = None
++    cur = None
++    for i, (c, v) in enumerate(pairs):
++        if c == "2" and i and pairs[i - 1] == ("0", "SECTION"):
++            sect = v.strip()
++        if sect != "ENTITIES":
++            continue
++        if c == "0":
++            if cur:
++                out.append(cur)
++            cur = [v.strip(), None, None, {}] if v.strip() not in ("ENDSEC",) else None
++        elif cur is not None:
++            if c == "8":
++                cur[1] = v
++            elif c == "62":
++                cur[2] = int(v)
++            cur[3].setdefault(c, []).append(v.strip())
++    return out
++
++
++def _layers(path):
++    """{name: colour} of the LAYER table"""
++    pairs = _dxf_pairs(path)
++    out = {}
++    for i, (c, v) in enumerate(pairs):
++        if (c, v) == ("0", "LAYER"):
++            name = col = None
++            for c2, v2 in pairs[i + 1:i + 20]:
++                if c2 == "0":
++                    break
++                if c2 == "2":
++                    name = v2
++                if c2 == "62":
++                    col = int(v2)
++            if name is not None:
++                out[name] = col
++    return out
++
++
++class GridOutlineTest(unittest.TestCase):
++    def test_square_gives_four_merged_lines(self):
++        np = _np()
++        m = np.zeros((10, 10), bool)
++        m[2:6, 3:8] = True  # 5 x 4 cells
++        seg = DwgPlan.grid_segments(m, oriented=False)
++        self.assertEqual(len(seg), 4)
++        got = sorted(map(tuple, seg.tolist()))
++        self.assertEqual(got, sorted([(3, 2, 8, 2), (3, 6, 8, 6), (3, 2, 3, 6), (8, 2, 8, 6)]))
++
++    def test_square_gives_one_closed_polyline(self):
++        np = _np()
++        m = np.zeros((10, 10), bool)
++        m[2:6, 3:8] = True
++        loops = DwgPlan.chain_segments(DwgPlan.grid_segments(m))
++        self.assertEqual(len(loops), 1)
++        self.assertEqual(len(loops[0]), 4)
++        self.assertEqual(sorted(map(tuple, loops[0].tolist())), [(3, 2), (3, 6), (8, 2), (8, 6)])
++
++    def test_cells_touching_at_a_corner_are_one_outline(self):
++        np = _np()
++        m = np.zeros((6, 6), bool)
++        m[1, 1] = m[2, 2] = m[3, 3] = True  # a wall at 45 degrees, as cells
++        loops = DwgPlan.chain_segments(DwgPlan.grid_segments(m))
++        self.assertEqual([len(lp) for lp in loops], [12])
++
++    def test_ring_has_outer_and_inner_loop(self):
++        np = _np()
++        m = np.zeros((7, 7), bool)
++        m[1:6, 1:6] = True
++        m[3, 3] = False
++        loops = DwgPlan.chain_segments(DwgPlan.grid_segments(m))
++        self.assertEqual(len(loops), 2)
++        lines = DwgPlan.grid_segments(m, oriented=False)
++        self.assertEqual(len(lines), 8)
++
++    def test_small_islands_and_holes(self):
++        np = _np()
++        m = np.zeros((20, 20), bool)
++        m[2:12, 2:12] = True
++        m[6, 6] = False  # a hole of one cell
++        m[16, 16] = True  # an island of one cell
++        out, removed, filled = DwgPlan.remove_small(m, 4)
++        self.assertEqual((removed, filled), (1, 1))
++        self.assertTrue(out[6, 6])
++        self.assertFalse(out[16, 16])
++        g = DwgPlan.Grid(0, 0, 999, 999, 50)
++        g.mask = m
++        loops, removed = g.outline("polyline", min_area=4 * 2500)
++        self.assertEqual(len(loops), 1)
++        self.assertEqual(sorted(map(tuple, loops[0].tolist())), [(100, 100), (100, 600), (600, 100), (600, 600)])
++
++    def test_grid_is_on_multiples_of_the_cell(self):
++        g = DwgPlan.Grid(-120, 30, 80, 140, 50)
++        self.assertEqual((g.i0, g.j0, g.nx, g.ny), (-3, 0, 5, 3))
++
++
++class SettingsTest(unittest.TestCase):
++    def tearDown(self):
++        App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified").RemGroup("DwgPlan")
++
++    def test_preferences_and_arguments(self):
++        self.assertEqual(DwgPlan.settings()["bands"], ((300.0, 2500.0), (2500.0, 4500.0)))
++        o = DwgPlan.settings()
++        o.update(points="points", bands=((0, 1000), (1000, 2000)), floor=12.5, cell=25, min_area=0)
++        DwgPlan.save_settings(o)
++        s = DwgPlan.settings()
++        self.assertEqual((s["points"], s["bands"], s["floor"], s["cell"], s["min_area"]),
++                         ("points", ((0.0, 1000.0), (1000.0, 2000.0)), 12.5, 25.0, 0.0))
++        # the arguments win; floor=None is "find it"
++        s = DwgPlan.settings(points="bands", floor=None, bands=[(100, 200)])
++        self.assertEqual((s["points"], s["floor"], s["bands"]), ("bands", None, ((100.0, 200.0),)))
++        with self.assertRaises(ValueError):
++            DwgPlan.settings(bands="2500-300")
++        with self.assertRaises(TypeError):
++            DwgPlan.settings(colour=3)
++
++
++class ColourTest(unittest.TestCase):
++    def test_aci(self):
++        self.assertEqual(DwgPlan.aci((1, 0, 0)), 1)
++        self.assertEqual(DwgPlan.aci((1, 1, 0)), 2)
++        self.assertEqual(DwgPlan.aci((0, 1, 0)), 3)
++        self.assertEqual(DwgPlan.aci((0, 0, 1)), 5)
++        self.assertEqual(DwgPlan.aci((0, 0, 0)), 7)
++        self.assertEqual(DwgPlan.aci((1, 1, 1)), 7)
++        self.assertIn(DwgPlan.aci((0.5, 0.5, 0.5)), (8, 253))
++        self.assertIsNone(DwgPlan.aci(None))
++
++    def test_aci_table(self):
++        t = DwgPlan.ACI_RGB
++        self.assertEqual(t[10], (255, 0, 0))
++        self.assertEqual(t[11], (255, 127, 127))
++        self.assertEqual(t[30], (255, 127, 0))
++        self.assertEqual(t[250], (51, 51, 51))
++
++    def test_colours_from_the_file_without_gui(self):
++        import KeepGuiData
++
++        d = tempfile.mkdtemp(prefix="dwgplan")
++        doc = App.newDocument("DwgPlanColours")
++        doc.addObject("Part::Box", "Box")
++        doc.recompute()
++        path = os.path.join(d, "c.FCStd")
++        doc.saveAs(path)
++        App.closeDocument(doc.Name)
++        xml = b"""<?xml version='1.0' encoding='utf-8'?>
++<Document SchemaVersion="1"><ViewProviderData Count="1"><ViewProvider name="Box">
++<Properties Count="3">
++<Property name="ShapeAppearance" type="App::PropertyMaterialList"><MaterialList file="ShapeAppearance1" version="3"/></Property>
++<Property name="LineColor" type="App::PropertyColor"><PropertyColor value="4278190335"/></Property>
++<Property name="Visibility" type="App::PropertyBool"><Bool value="false"/></Property>
++</Properties></ViewProvider></ViewProviderData></Document>"""
++        mat = struct.pack("<I", 1) + struct.pack("<IIII", 0, 0x0000FFFF, 0, 0) + struct.pack("<ff", 0.2, 0.0)
++        mat += struct.pack("<III", 0, 0, 0)
++        with zipfile.ZipFile(path, "a") as z:
++            z.writestr("GuiDocument.xml", xml)
++            z.writestr("ShapeAppearance1", mat)
++        doc = App.openDocument(path)
++        try:
++            info = KeepGuiData.view_colors(doc)["Box"]
++            self.assertEqual(info["ShapeColor"], (0.0, 0.0, 1.0))
++            self.assertEqual(info["LineColor"], (1.0, 0.0, 0.0))
++            self.assertFalse(info["Visibility"])
++            if not App.GuiUp:
++                c = DwgPlan._Colors(doc)
++                self.assertEqual(c.aci(doc.Box), 5)
++                self.assertEqual(c.aci(doc.Box, line=True), 1)
++        finally:
++            App.closeDocument(doc.Name)
++            shutil.rmtree(d, ignore_errors=True)
++
++
++class ExportTest(unittest.TestCase):
++    def setUp(self):
++        import Mesh
++        import Part
++        import Points
++
++        self.dir = tempfile.mkdtemp(prefix="dwgplan")
++        self.doc = App.newDocument("DwgPlanTest")
++        doc = self.doc
++        V = App.Vector
++        g = doc.addObject("App::DocumentObjectGroup", "Walls")
++        g.Label = "壁"
++        w = doc.addObject("Part::Feature", "Wire")
++        w.Shape = Part.makePolygon([V(0, 0, 0), V(1000, 0, 0), V(1000, 500, 0), V(0, 0, 0)])
++        g.addObject(w)
++        hid = doc.addObject("Part::Box", "Hidden")
++        hid.Visibility = False
++        shelf = doc.addObject("App::DocumentObjectGroup", "Shelves")
++        shelf.Label = "棚"
++        sub = doc.addObject("App::DocumentObjectGroup", "Sub")
++        sub.Label = "奥"
++        shelf.addObject(sub)
++        m = doc.addObject("Mesh::Feature", "Box")
++        m.Mesh = Mesh.createBox(1000, 500, 2000)  # centred on the origin
++        m.Placement.Base = V(600, 450, 1000)  # 100..1100 x 200..700
++        sub.addObject(m)
++        # a point cloud: the floor at z = 100, a square column (to 2 m) and a beam (3 m)
++        pts = []
++        for i in range(0, 2001, 25):
++            for j in range(0, 2001, 25):
++                pts.append((i, j, 100))
++        for k in range(0, 2000, 40):
++            for t in range(0, 500, 10):
++                z = 100 + 300 + k * 0.8
++                pts += [(500 + t, 500, z), (1000, 500 + t, z), (500 + t, 1000, z), (500, 500 + t, z)]
++        for t in range(0, 2000, 10):
++            for k in (0, 20, 40):
++                pts.append((t, 1500 + k, 100 + 3000))
++        kern = Points.Points()
++        kern.addPoints(pts)
++        pc = doc.addObject("Points::Feature", "Scan")
++        pc.Points = kern
++        doc.addObject("Spreadsheet::Sheet", "Sheet")
++        doc.recompute()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def test_plan_dxf(self):
++        dxf = os.path.join(self.dir, "plan.dxf")
++        rep = DwgPlan.write_dxf(self.doc.Objects, dxf, floor=None, cell=50, min_area=0)
++        # nothing silently left out: the sheet is reported with its name, the hidden box counted
++        names = [n for n, _, _, _ in rep["not_written"]]
++        self.assertEqual(names, ["Sheet"])
++        self.assertEqual(rep["hidden"], 1)
++        self.assertEqual(rep["written"], {"shapes": 1, "mesh outlines": 1, "point cloud bands": 1})
++        info = rep["points"]["Scan"]
++        self.assertAlmostEqual(info["floor"], 100, delta=1)
++        layers = _layers(dxf)
++        for name in ("0", "壁", "棚-奥", "Scan 0.3-2.5m", "Scan 2.5-4.5m"):
++            self.assertIn(name, layers)
++        self.assertNotIn("Wire", layers)  # the layer named after the object is gone
++        ents = _entities(dxf)
++        by_layer = {}
++        for t, layer, _, _ in ents:
++            by_layer.setdefault(layer, []).append(t)
++        self.assertEqual(by_layer["壁"], ["LINE"] * 3)
++        # the mesh: one closed outline, the box from the top
++        self.assertEqual(by_layer["棚-奥"], ["LWPOLYLINE"])
++        box = [e for e in ents if e[1] == "棚-奥"][0][3]
++        xs = sorted(set(float(x) for x in box["10"]))
++        ys = sorted(set(float(y) for y in box["20"]))
++        self.assertEqual((xs, ys), ([100.0, 1100.0], [200.0, 700.0]))
++        # the column (hollow square, in band 1 only) and the beam (band 2 only)
++        self.assertEqual(by_layer["Scan 0.3-2.5m"], ["LWPOLYLINE"] * 2)
++        self.assertEqual(by_layer["Scan 2.5-4.5m"], ["LWPOLYLINE"])
++        beam = [e for e in ents if e[1] == "Scan 2.5-4.5m"][0][3]
++        self.assertEqual(sorted(set(float(y) for y in beam["20"])), [1500.0, 1550.0])
++        # $INSUNITS 4 (mm)
++        text = open(dxf, encoding="utf-8").read()
++        self.assertRegex(text, r"\$INSUNITS\n\s*70\n4\n")
++        # handles are unique
++        handles = re.findall(r"\n  5\n([0-9A-F]+)\n", text)
++        self.assertEqual(len(handles), len(set(handles)))
++
++    def test_options(self):
++        dxf = os.path.join(self.dir, "plan.dxf")
++        rep = DwgPlan.write_dxf(self.doc.Objects, dxf, points="none", meshes="none", hidden=True)
++        names = sorted(n for n, _, _, _ in rep["not_written"])
++        self.assertEqual(names, ["Box", "Scan", "Sheet"])
++        self.assertEqual(rep["hidden"], 0)
++        dxf = os.path.join(self.dir, "lines.dxf")
++        rep = DwgPlan.write_dxf([self.doc.Scan], dxf, points="both", outline="lines", bands="300-2500")
++        ents = _entities(dxf)
++        kinds = {(t, layer) for t, layer, _, _ in ents}
++        self.assertEqual(kinds, {("LINE", "Scan 0.3-2.5m"), ("POINT", "Scan")})
++        self.assertEqual(sum(1 for t, *_ in ents if t == "POINT"), self.doc.Scan.Points.CountPoints)
++        # the hollow square: outside 4 and inside 4 lines
++        self.assertEqual(sum(1 for t, *_ in ents if t == "LINE"), 8)
++        with self.assertRaises(ValueError):
++            DwgPlan.settings(points="cloud")
++
++    def test_image_plane(self):
++        from PIL import Image
++
++        png = os.path.join(self.dir, "pic.png")
++        Image.new("RGB", (40, 20), (255, 0, 0)).save(png)
++        img = self.doc.addObject("Image::ImagePlane", "Pic")
++        img.ImageFile = png
++        img.XSize, img.YSize = 4000, 2000
++        img.Placement.Base = App.Vector(2000, 1000, 0)
++        self.doc.recompute()
++        out = os.path.join(self.dir, "out")
++        os.makedirs(out)
++        dxf = os.path.join(out, "plan.dxf")
++        rep = DwgPlan.write_dxf([img], dxf, os.path.join(out, "plan.dwg"))
++        self.assertEqual(rep["written"], {"images": 1})
++        self.assertTrue(os.path.isfile(os.path.join(out, "plan_Pic.png")))
++        ents = _entities(dxf)
++        self.assertEqual([e[0] for e in ents], ["IMAGE"])
++        e = ents[0][3]
++        self.assertEqual((float(e["10"][0]), float(e["20"][0])), (0.0, 0.0))
++        self.assertAlmostEqual(float(e["11"][0]), 100.0)  # one pixel is 100 mm
++        text = open(dxf, encoding="utf-8").read()
++        self.assertIn("IMAGEDEF\n", text)
++        self.assertIn("plan_Pic.png", text)
++        rep = DwgPlan.write_dxf([img], dxf, images="frame")
++        self.assertEqual(rep["written"], {"image frames": 1})
++
++    def test_dwg_through_importDWG(self):
++        import importDWG
++
++        if not importDWG.get_libredwg_converter("dxf2dwg"):
++            self.skipTest("no dxf2dwg")
++        dwg = os.path.join(self.dir, "plan.dwg")
++        importDWG.export(self.doc.Objects, dwg, keep_dxf=True, ask=False)
++        self.assertTrue(os.path.getsize(dwg) > 1000)
++        rep = importDWG.last_report
++        self.assertEqual([n for n, *_ in rep["not_written"]], ["Sheet"])
++        # Japanese layer names in the codepage of R2000 (Shift_JIS)
++        raw = open(os.path.join(self.dir, "plan.dxf"), "rb").read()
++        self.assertIn(b"ANSI_932", raw)
++        self.assertIn("棚-奥".encode("cp932"), raw)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

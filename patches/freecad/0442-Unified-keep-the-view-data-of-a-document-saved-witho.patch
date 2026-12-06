@@ -1,0 +1,266 @@
+From d5ef8701bc34d1101d69f30ce57729c41641038d Mon Sep 17 00:00:00 2001
+From: Shota Mizuno <monyuonyu@gmail.com>
+Date: Thu, 3 Dec 2026 11:37:20 +0900
+Subject: [PATCH 442/450] Unified: keep the view data of a document saved
+ without the GUI
+
+FreeCADCmd has no view providers, so a document opened and saved again by
+a script lost its GuiDocument.xml: the colours and the shown/hidden state
+of every object were gone (report 2026-12-03, a map of about 4,300
+objects). KeepGuiData reads the GuiDocument.xml of the file a document is
+opened from and the entries it refers to, and adds them to the file when
+it is saved without the GUI. The entries keep their original order:
+FreeCAD reads a project file once and takes the files in the order the
+XML asks for them (in another order 31 of 33 colours were lost).
+
+Checked with a GUI-made file of 33 coloured parts: after a headless
+saveAs (with an object added) and after an in-place save, the GUI shows
+all 33 colours as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt     |   2 +
+ src/Mod/Unified/Init.py            |   8 +++
+ src/Mod/Unified/KeepGuiData.py     | 106 +++++++++++++++++++++++++++++
+ src/Mod/Unified/TestKeepGuiData.py |  84 +++++++++++++++++++++++
+ 4 files changed, 200 insertions(+)
+ create mode 100644 src/Mod/Unified/KeepGuiData.py
+ create mode 100644 src/Mod/Unified/TestKeepGuiData.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 6134d1614..8f752e482 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -33,6 +33,8 @@ set(Unified_Scripts
+     TestMotionVideo.py
+     TestDrawingPdf.py
+     UnifiedFiles.py
++    KeepGuiData.py
++    TestKeepGuiData.py
+     TestUnifiedFiles.py
+     TestDrawingAuto.py
+     FirstSteps.py
+diff --git a/src/Mod/Unified/Init.py b/src/Mod/Unified/Init.py
+index 9b622a8fe..95836e387 100644
+--- a/src/Mod/Unified/Init.py
++++ b/src/Mod/Unified/Init.py
+@@ -70,6 +70,14 @@ def _install_expression_relink():
+ 
+ _install_expression_relink()
+ 
++# A document opened and saved again without the GUI keeps its colours and view settings
++try:
++    import KeepGuiData
++
++    KeepGuiData.install()
++except Exception as e:  # noqa: BLE001
++    FreeCAD.Console.PrintLog("KeepGuiData: %s\n" % e)
++
+ # The overlaps of the parts checked every time a document is saved (GUI and scripts; preference
+ # Mod/Unified/DesignCheck/CheckOnSave)
+ try:
+diff --git a/src/Mod/Unified/KeepGuiData.py b/src/Mod/Unified/KeepGuiData.py
+new file mode 100644
+index 000000000..882aa393f
+--- /dev/null
++++ b/src/Mod/Unified/KeepGuiData.py
+@@ -0,0 +1,106 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The view data (colours, visibility, display modes) of a document kept when it is saved without
++the GUI.
++
++FreeCADCmd has no view providers, so a document opened and saved again by a script lost its
++GuiDocument.xml: the colours and the shown/hidden state of every object were gone (report
++2026-12-03: a map of about 4,300 objects lost all its colours after a script added one image).
++Without the GUI, the GuiDocument.xml of the file a document is opened from and the files it refers
++to (colour lists, appearances) are read when it is opened; when it is saved, they are written into
++the new file again. Objects added by the script have no view data and get the defaults when
++the file is opened in the GUI; the data of deleted objects is ignored there.
++
++view_data(doc) gives the kept data to other tools (the DWG export takes the colours from it).
++"""
++
++import re
++import zipfile
++
++import FreeCAD as App
++
++_kept = {}  # document name -> {"GuiDocument.xml": bytes, other referenced entries: bytes}
++_FILE_ATTR = re.compile(rb'\bfile="([^"]+)"')
++
++
++def _read(path):
++    """GuiDocument.xml of a project file and the entries it refers to, or None"""
++    try:
++        with zipfile.ZipFile(path) as z:
++            names = set(z.namelist())
++            if "GuiDocument.xml" not in names:
++                return None
++            gui = z.read("GuiDocument.xml")
++            refs = {r.decode("utf-8", "replace") for r in _FILE_ATTR.findall(gui)}
++            # FreeCAD reads the entries of a project file once, in their order, and takes the
++            # files in the order the XML asked for them: keep the order of the original file
++            data = {"GuiDocument.xml": gui}
++            for name in z.namelist():
++                if name in refs:
++                    data[name] = z.read(name)
++            return data
++    except (OSError, zipfile.BadZipFile, KeyError) as e:
++        App.Console.PrintLog("KeepGuiData: %s: %s\n" % (path, e))
++        return None
++
++
++def _write(path, data):
++    """Add the kept entries a saved project file does not have"""
++    with zipfile.ZipFile(path) as z:
++        have = set(z.namelist())
++    missing = [n for n in data if n not in have]
++    if not missing:
++        return 0
++    with zipfile.ZipFile(path, "a", compression=zipfile.ZIP_DEFLATED) as z:
++        for name in missing:
++            z.writestr(name, data[name])
++    return len(missing)
++
++
++def _keep(doc):
++    """Read the view data of the file the document came from, once (before it is overwritten)"""
++    if doc.Name not in _kept:
++        _kept[doc.Name] = _read(doc.FileName) if doc.FileName else None
++    return _kept[doc.Name]
++
++
++def view_data(doc):
++    """The GuiDocument.xml of the file a document was opened from, without the GUI (bytes), or
++    None"""
++    d = _keep(doc)
++    return d.get("GuiDocument.xml") if d else None
++
++
++class _Observer:
++    # There is no Python slot for a restore. Opening a file sets the FileName of the still empty
++    # document first: the file is read then, before a save could overwrite it. A save as another
++    # name also changes the FileName, but of a document that has objects.
++    def slotChangedDocument(self, doc, prop):
++        if prop != "FileName" or App.GuiUp or doc.Name in _kept or doc.Objects:
++            return
++        _keep(doc)
++
++    def slotFinishSaveDocument(self, doc, filename):
++        if App.GuiUp:
++            return
++        data = _kept.get(doc.Name)
++        if not data:
++            return
++        try:
++            n = _write(filename, data)
++            if n:
++                App.Console.PrintLog("KeepGuiData: %d view entries written into %s\n" % (n, filename))
++        except (OSError, zipfile.BadZipFile) as e:  # the save itself is done; only say it
++            App.Console.PrintWarning("The view data (colours) could not be kept in %s: %s\n" % (filename, e))
++
++    def slotDeletedDocument(self, doc):
++        _kept.pop(doc.Name, None)
++
++
++_observer = None
++
++
++def install():
++    global _observer
++    if _observer is None:
++        _observer = _Observer()
++        App.addDocumentObserver(_observer)
+diff --git a/src/Mod/Unified/TestKeepGuiData.py b/src/Mod/Unified/TestKeepGuiData.py
+new file mode 100644
+index 000000000..a7bda763b
+--- /dev/null
++++ b/src/Mod/Unified/TestKeepGuiData.py
+@@ -0,0 +1,84 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The view data of a document survives a save without the GUI (KeepGuiData)"""
++
++import os
++import tempfile
++import unittest
++import zipfile
++
++import FreeCAD as App
++
++GUI_XML = b"""<?xml version='1.0' encoding='utf-8'?>
++<Document SchemaVersion="1">
++    <ViewProviderData Count="1">
++        <ViewProvider name="Box" expanded="0">
++            <Properties Count="1" TransientCount="0">
++                <Property name="ShapeAppearance" type="App::PropertyMaterialList" status="1">
++                    <MaterialList file="ShapeAppearance1" version="3"/>
++                </Property>
++                <Property name="LineColorArray" type="App::PropertyColorList" status="1">
++                    <ColorList file="LineColorArray1"/>
++                </Property>
++            </Properties>
++        </ViewProvider>
++    </ViewProviderData>
++</Document>
++"""
++
++
++class KeepGuiDataTest(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.mkdtemp(prefix="keepgui")
++        doc = App.newDocument("KeepGuiSrc")
++        doc.addObject("Part::Box", "Box")
++        doc.recompute()
++        self.src = os.path.join(self.dir, "src.FCStd")
++        doc.saveAs(self.src)
++        App.closeDocument(doc.Name)
++        # as the GUI writes it: the view data and the files it refers to, in that order
++        with zipfile.ZipFile(self.src, "a") as z:
++            z.writestr("GuiDocument.xml", GUI_XML)
++            z.writestr("ShapeAppearance1", b"appearance")
++            z.writestr("LineColorArray1", b"colors")
++            z.writestr("Unrelated", b"not referenced")
++
++    def _entries(self, path):
++        with zipfile.ZipFile(path) as z:
++            return z.namelist()
++
++    @unittest.skipIf(App.GuiUp, "only without the GUI")
++    def testSaveAsKeepsViewData(self):
++        doc = App.openDocument(self.src)
++        doc.addObject("Part::Box", "Added")
++        doc.recompute()
++        out = os.path.join(self.dir, "out.FCStd")
++        doc.saveAs(out)
++        App.closeDocument(doc.Name)
++        names = self._entries(out)
++        self.assertIn("GuiDocument.xml", names)
++        # the referenced files after the XML, in the original order; the unreferenced one not
++        gui = names.index("GuiDocument.xml")
++        self.assertLess(gui, names.index("ShapeAppearance1"))
++        self.assertLess(names.index("ShapeAppearance1"), names.index("LineColorArray1"))
++        self.assertNotIn("Unrelated", names)
++        with zipfile.ZipFile(out) as z:
++            self.assertEqual(z.read("GuiDocument.xml"), GUI_XML)
++
++    @unittest.skipIf(App.GuiUp, "only without the GUI")
++    def testSaveInPlaceTwice(self):
++        for _ in range(2):
++            doc = App.openDocument(self.src)
++            doc.save()
++            App.closeDocument(doc.Name)
++        names = self._entries(self.src)
++        self.assertEqual(len(names), len(set(names)))
++        self.assertIn("ShapeAppearance1", names)
++
++    @unittest.skipIf(App.GuiUp, "only without the GUI")
++    def testNewDocumentHasNoViewData(self):
++        import KeepGuiData
++
++        doc = App.newDocument("KeepGuiNew")
++        doc.addObject("Part::Box", "Box")
++        self.assertIsNone(KeepGuiData.view_data(doc))
++        App.closeDocument(doc.Name)
+-- 
+2.43.0
+

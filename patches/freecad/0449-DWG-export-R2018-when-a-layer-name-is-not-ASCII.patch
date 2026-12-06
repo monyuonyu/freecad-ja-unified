@@ -1,0 +1,105 @@
+From 36fe469adcae2b485ec89d93343a8166587267eb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 6 Dec 2026 18:03:12 +0900
+Subject: [PATCH 449/450] DWG export: R2018 when a layer name is not ASCII
+
+R2000 keeps Japanese layer names only in its codepage (Shift_JIS). ACadSharp and LibreDWG read
+them, but the ODA reader renamed every such layer ($TD_AUDIT_GENERATED_...). With no version
+asked for (argument or preference Mod/Draft/DWGExportVersion), a plan with such layer names is
+written as R2018, whose names are Unicode, and the reason is said and kept in last_report.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/importDWG.py     | 29 +++++++++++++++++++++++------
+ src/Mod/Unified/TestDwgPlan.py | 24 +++++++++++++++++++++++-
+ 2 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Draft/importDWG.py b/src/Mod/Draft/importDWG.py
+index 2dacd980b..1756e6036 100644
+--- a/src/Mod/Draft/importDWG.py
++++ b/src/Mod/Draft/importDWG.py
+@@ -118,9 +118,11 @@ def export(objectslist, filename, version=None, keep_dxf=None, ask=None, **plan)
+     the objects. Hidden objects are not written. What is not written is reported (a warning, and
+     importDWG.last_report). Then the DXF is converted to DWG.
+ 
+-    version: the DWG version LibreDWG writes ("r2000" by default, preference
+-    Mod/Draft/DWGExportVersion: opened by every AutoCAD since 2000; "r2004" to
+-    "r2018" are checked with AutoCAD's own reader too). keep_dxf: also keep
++    version: the DWG version LibreDWG writes (preference Mod/Draft/DWGExportVersion; when
++    neither is given, "r2000", opened by every AutoCAD since 2000, or "r2018" when a layer of the
++    plan has a name that is not ASCII, such as Japanese: R2000 has those names only in a
++    codepage, which some readers do not take; "r2004" to "r2018" are checked with AutoCAD's own
++    reader too). keep_dxf: also keep
+     the DXF beside the DWG (preference
+     Mod/Draft/DWGExportKeepDXF). A failed conversion raises RuntimeError.
+ 
+@@ -181,9 +183,24 @@ def export(objectslist, filename, version=None, keep_dxf=None, ask=None, **plan)
+             FCC.PrintMessage("\n".join(lines) + "\n")
+     else:
+         importDXF.export(objectslist, dxf)
+-    version = version or FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft").GetString(
+-        "DWGExportVersion", "r2000"
+-    )
++    draft = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft")
++    chosen_version = version or draft.GetString("DWGExportVersion", "")
++    version = chosen_version or "r2000"
++    if not chosen_version and last_report is not None:
++        # Layer names in Japanese (or any other non-ASCII): R2018, whose names are Unicode. In
++        # R2000 they are in the codepage (Shift_JIS); ACadSharp and LibreDWG read them, but
++        # the ODA reader renamed every such layer ($TD_AUDIT_GENERATED_...). Only when no version
++        # was asked for (argument or preference); AutoCAD opens R2018 from AutoCAD 2018
++        names = [n for n in last_report.get("layers", {}) if any(ord(c) > 127 for c in n)]
++        if names:
++            version = "r2018"
++            last_report["version_reason"] = "layer names not in ASCII (%s)" % ", ".join(names[:3])
++            FCC.PrintMessage(
++                "DWG: written as R2018 (AutoCAD 2018 or later): the layer names %s are not ASCII and "
++                "R2000 keeps them only in a codepage (preference Mod/Draft/DWGExportVersion sets "
++                "the version)\n" % ", ".join(names[:3]))
++    if last_report is not None:
++        last_report["version"] = version
+     m = re.match(r"r(\d+)", version.lower())
+     if int(m.group(1)) < 2007 if m else True:  # r12, r14, r2000, r2004
+         # before R2007 a DWG's texts are in its codepage; from R2007 they are Unicode, and
+diff --git a/src/Mod/Unified/TestDwgPlan.py b/src/Mod/Unified/TestDwgPlan.py
+index 7d6b70f4d..0bb2666fd 100644
+--- a/src/Mod/Unified/TestDwgPlan.py
++++ b/src/Mod/Unified/TestDwgPlan.py
+@@ -343,11 +343,33 @@ class ExportTest(unittest.TestCase):
+         self.assertTrue(os.path.getsize(dwg) > 1000)
+         rep = importDWG.last_report
+         self.assertEqual([n for n, *_ in rep["not_written"]], ["Sheet"])
+-        # Japanese layer names in the codepage of R2000 (Shift_JIS)
++        draft = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft")
++        if not draft.GetString("DWGExportVersion", ""):
++            # Japanese layer names and no version asked for: R2018, the names in Unicode
++            self.assertEqual(rep["version"], "r2018")
++            self.assertIn("棚-奥".encode("utf-8"), open(os.path.join(self.dir, "plan.dxf"), "rb").read())
++        # R2000 asked for: the names in its codepage (Shift_JIS)
++        importDWG.export(self.doc.Objects, dwg, version="r2000", keep_dxf=True, ask=False)
++        self.assertEqual(importDWG.last_report["version"], "r2000")
+         raw = open(os.path.join(self.dir, "plan.dxf"), "rb").read()
+         self.assertIn(b"ANSI_932", raw)
+         self.assertIn("棚-奥".encode("cp932"), raw)
+ 
++    def test_ascii_layers_stay_r2000(self):
++        import importDWG
++
++        if not importDWG.get_libredwg_converter("dxf2dwg"):
++            self.skipTest("no dxf2dwg")
++        if App.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft").GetString("DWGExportVersion", ""):
++            self.skipTest("a DWG version is set in the preferences")
++        import Part
++
++        line = self.doc.addObject("Part::Feature", "Line")  # outside any group: layer 0
++        line.Shape = Part.makeLine(App.Vector(0, 0, 0), App.Vector(100, 0, 0))
++        dwg = os.path.join(self.dir, "ascii.dwg")
++        importDWG.export([line], dwg, ask=False)
++        self.assertEqual(importDWG.last_report["version"], "r2000")
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

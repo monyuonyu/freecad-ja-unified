@@ -1,0 +1,344 @@
+From 11b07bf605589e48212a8db0774dd913eb5834cb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 6 Dec 2026 18:11:43 +0900
+Subject: [PATCH 450/450] DWG plan: stairs of cells straightened; the dialog in
+ Japanese; the kept DXF in its codepage
+
+- A wall or a rack at an angle came out as a stair of 5 cm cells. A run of corners turning
+  left and right in turn (steps of at most 2 cells across and 8 along) keeps only its ends:
+  one straight line. Walls along the grid keep their corners and their bumps and are not
+  tilted (a first try with Douglas-Peucker tilted them). Option smooth (default on), a check
+  box in the dialog, preference Smooth.
+- The dialog of the DWG export had no translation: Japanese added.
+- The DXF kept beside an R2018 DWG said ANSI_1252 and had UTF-8 layer names; it is written
+  in its codepage as for R2000.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/importDWG.py                    |  6 +-
+ src/Mod/Unified/DwgPlan.py                    | 70 +++++++++++++++--
+ src/Mod/Unified/DwgPlanGui.py                 |  6 +-
+ .../Gui/Resources/translations/Unified_ja.ts  | 75 +++++++++++++++++++
+ src/Mod/Unified/TestDwgPlan.py                | 35 ++++++++-
+ 5 files changed, 182 insertions(+), 10 deletions(-)
+
+diff --git a/src/Mod/Draft/importDWG.py b/src/Mod/Draft/importDWG.py
+index 1756e6036..24d8f03b3 100644
+--- a/src/Mod/Draft/importDWG.py
++++ b/src/Mod/Draft/importDWG.py
+@@ -211,7 +211,11 @@ def export(objectslist, filename, version=None, keep_dxf=None, ask=None, **plan)
+     if keep_dxf:
+         import shutil
+ 
+-        shutil.copy(dxf, os.path.splitext(filename)[0] + ".dxf")
++        kept = os.path.splitext(filename)[0] + ".dxf"
++        shutil.copy(dxf, kept)
++        # an R14 DXF: its texts in the codepage it says, whatever version the DWG is (the copy of
++        # the DXF for an R2018 DWG said ANSI_1252 and had UTF-8 layer names)
++        _match_codepage(kept)
+     import time
+ 
+     t0 = time.time()
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index 0f158103e..34a138380 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -55,6 +55,7 @@ DEFAULTS = {
+     "meshes": "outline",  # "outline" or "none"
+     "images": "image",  # "image" (IMAGE + the file beside the DWG), "frame", "none"
+     "hidden": False,  # also write hidden objects
++    "smooth": True,  # outlines straightened: a wall at an angle as one line, not a stair of cells
+ }
+ 
+ _INVALID_LAYER_CHARS = re.compile(r'[<>/\\":;?*|=,`\x00-\x1f]')
+@@ -117,6 +118,7 @@ def settings(**override):
+         if s:
+             opts[key] = s
+     opts["hidden"] = grp.GetBool("Hidden", False)
++    opts["smooth"] = grp.GetBool("Smooth", True)
+     for k, v in override.items():
+         if v is None and k != "floor":
+             continue
+@@ -143,6 +145,8 @@ def save_settings(opts):
+     grp.SetString("Floor", "" if opts.get("floor") is None else "%g" % opts["floor"])
+     grp.SetFloat("Cell", float(opts["cell"]))
+     grp.SetFloat("MinArea", float(opts["min_area"]))
++    if "smooth" in opts:
++        grp.SetBool("Smooth", bool(opts["smooth"]))
+ 
+ 
+ # --------------------------------------------------------------------------------------------
+@@ -353,6 +357,53 @@ def chain_segments(seg):
+     return loops
+ 
+ 
++def straighten_stairs(loop, max_step=2, max_run=8):
++    """A closed loop of cell corners (k, 2) with each stair of cells made one straight line: a run
++    of corners turning left and right in turn (three or more, the steps across at most `max_step`
++    cells and along at most `max_run`) keeps only its first and last corner. A wall at an angle
++    becomes a line; a wall along the grid keeps its corners, its bumps and notches (they turn the
++    same way twice), and is not tilted by two jogs of the scan far apart (the long runs)."""
++    import numpy as np
++
++    p = np.asarray(loop, np.int64)
++    # a point in the middle of a straight side (where a loop was started) is not a corner
++    d = p - np.roll(p, 1, axis=0)
++    straight = (d[:, 0] * np.roll(d, -1, axis=0)[:, 1] - d[:, 1] * np.roll(d, -1, axis=0)[:, 0]) == 0
++    if straight.any() and (~straight).sum() >= 3:
++        loop, p = loop[~straight], p[~straight]
++    n = len(loop)
++    if n < 6:
++        return loop
++    d_in = p - np.roll(p, 1, axis=0)  # the segment arriving at each corner
++    d_out = np.roll(d_in, -1, axis=0)  # the segment leaving it
++    turn = np.sign(d_in[:, 0] * d_out[:, 1] - d_in[:, 1] * d_out[:, 0])
++    length = np.abs(d_out).sum(1)  # the length of the segment leaving each corner
++    # corner i and i + 1 turn differently, and the segment between them is a step of a stair
++    alt = (turn != np.roll(turn, -1)) & (length <= max_run)
++    if alt.all():
++        return loop
++    keep = np.ones(n, bool)
++    start = int(np.nonzero(~alt)[0][0]) + 1  # a corner where no run passes from the one before
++    i = 0
++    while i < n:
++        a = (start + i) % n
++        k = 1
++        while k < n and alt[(a + k - 1) % n]:
++            k += 1
++        if k >= 3:
++            idx = [(a + m) % n for m in range(k)]
++            seg = length[idx[:-1]]
++            horiz = d_out[idx[:-1], 1] == 0
++            # the steps: the shorter of the two directions; a staircase steps by a cell or two
++            steps = seg[horiz] if seg[horiz].sum() < seg[~horiz].sum() else seg[~horiz]
++            if len(steps) and steps.max() <= max_step:
++                keep[idx[1:-1]] = False
++        i += k
++    if keep.sum() < 3:
++        return loop
++    return loop[keep]
++
++
+ def remove_small(mask, min_cells):
+     """The grid without the groups of full cells (touching also at corners) smaller than
+     min_cells, and with the holes (empty cells inside, touching at sides) smaller than that
+@@ -424,19 +475,26 @@ class Grid:
+         ok = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+         self.mask[iy[ok], ix[ok]] = True
+ 
+-    def outline(self, mode="polyline", min_area=0.0):
++    def outline(self, mode="polyline", min_area=0.0, smooth=False):
+         """Segments ("lines": array (n, 4) in mm) or loops ("polyline": list of arrays (k, 2) in mm)
+-        of the boundary; (result, islands removed)"""
++        of the boundary; (result, islands removed). smooth: each stair of cells made one line
++        (straighten_stairs), so a wall at an angle is a line; walls along the grid as they are"""
+         import numpy as np
+ 
+         mask, removed, filled = remove_small(self.mask, int(math.ceil(min_area / (self.cell * self.cell))))
+         self.filled = filled
+         offs = np.array([self.i0, self.j0], np.int64)
+-        if mode == "lines":
++        if mode == "lines" and not smooth:
+             seg = grid_segments(mask, oriented=False)
+             return (seg + np.concatenate([offs, offs])) * self.cell, removed
+         loops = chain_segments(grid_segments(mask, oriented=True))
+-        return [(lp + offs) * self.cell for lp in loops], removed
++        if smooth:
++            loops = [straighten_stairs(lp) for lp in loops]
++        loops = [(lp + offs) * self.cell for lp in loops]
++        if mode == "lines":
++            seg = [np.hstack([lp, np.roll(lp, -1, axis=0)]) for lp in loops]
++            return (np.vstack(seg) if seg else np.zeros((0, 4))), removed
++        return loops, removed
+ 
+ 
+ # --------------------------------------------------------------------------------------------
+@@ -1127,7 +1185,7 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+                 if g is None:
+                     dropped(o, "the mesh is empty")
+                     continue
+-                loops_or_lines, _ = g.outline(opts["outline"])
++                loops_or_lines, _ = g.outline(opts["outline"], smooth=opts["smooth"])
+                 col = colors.aci(o)
+                 k = (out.add_lines if opts["outline"] == "lines" else out.add_loops)(layer, col, loops_or_lines)
+                 if k:
+@@ -1198,7 +1256,7 @@ def _do_points(o, layer, opts, colors, out, report, written, dropped):
+         info["bands"] = {}
+         for (lo, hi), g in grids.items():
+             name = layer_name("%s %g-%gm" % (base, lo / 1000.0, hi / 1000.0))
+-            res, removed = g.outline(opts["outline"], opts["min_area"])
++            res, removed = g.outline(opts["outline"], opts["min_area"], smooth=opts["smooth"])
+             n = (out.add_lines if opts["outline"] == "lines" else out.add_loops)(name, col, res)
+             if not n:
+                 out.use_layer(name, col)  # the layer is there, empty
+diff --git a/src/Mod/Unified/DwgPlanGui.py b/src/Mod/Unified/DwgPlanGui.py
+index a094b79c3..7a8b88426 100644
+--- a/src/Mod/Unified/DwgPlanGui.py
++++ b/src/Mod/Unified/DwgPlanGui.py
+@@ -82,6 +82,9 @@ def ask(objects):
+     area.setValue(opts["min_area"] / 1e6)
+     area.setToolTip(translate("DwgPlan", "Smaller islands and holes in a band are noise: left out / filled"))
+     form.addRow(translate("DwgPlan", "Leave out islands smaller than:"), area)
++    smooth = QtWidgets.QCheckBox(translate("DwgPlan", "Straighten the stairs of cells (walls at an angle as lines)"))
++    smooth.setChecked(bool(opts.get("smooth", True)))
++    form.addRow("", smooth)
+     lay.addLayout(form)
+     err = QtWidgets.QLabel("")
+     err.setStyleSheet("color: #b00020")
+@@ -99,7 +102,8 @@ def ask(objects):
+         except ValueError as e:
+             err.setText(str(e))
+             return
+-        chosen.update(points=mode.currentData(), bands=b, floor=f, cell=cell.value(), min_area=area.value() * 1e6)
++        chosen.update(points=mode.currentData(), bands=b, floor=f, cell=cell.value(), min_area=area.value() * 1e6,
++                      smooth=smooth.isChecked())  # fmt: skip
+         o = dict(opts)
+         o.update(chosen)
+         DwgPlan.save_settings(o)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 97886ef79..8b00a0bd0 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1436,4 +1436,79 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <translation>断面</translation>
+     </message>
+ </context>
++<context>
++    <name>DwgPlan</name>
++    <message>
++        <source>DWG export as a plan</source>
++        <translation>DWG に平面図として書き出す</translation>
++    </message>
++    <message>
++        <source>{0} point clouds ({1:,} points)</source>
++        <translation>点群 {0} 個（{1:,} 点）</translation>
++    </message>
++    <message>
++        <source>{0} meshes ({1:,} facets): their outlines from the top</source>
++        <translation>メッシュ {0} 個（{1:,} 面）: 上から見た外形</translation>
++    </message>
++    <message>
++        <source>{0} image planes: as pictures beside the DWG</source>
++        <translation>画像 {0} 枚: DWG の隣に画像として置く</translation>
++    </message>
++    <message>
++        <source>Point clouds:</source>
++        <translation>点群:</translation>
++    </message>
++    <message>
++        <source>Outlines seen from the top, one layer for each height band</source>
++        <translation>上から見た輪郭（高さの帯ごとに画層を分ける）</translation>
++    </message>
++    <message>
++        <source>The points (POINT entities; a big file)</source>
++        <translation>点のまま（POINT。ファイルが大きくなる）</translation>
++    </message>
++    <message>
++        <source>Outlines and points</source>
++        <translation>輪郭と点の両方</translation>
++    </message>
++    <message>
++        <source>Not written</source>
++        <translation>書き出さない</translation>
++    </message>
++    <message>
++        <source>From-to in mm above the floor, separated by commas: 300-2500, 2500-4500</source>
++        <translation>床からの高さ（mm）を「下-上」で。複数はカンマで区切る: 300-2500, 2500-4500</translation>
++    </message>
++    <message>
++        <source>Height bands (mm above the floor):</source>
++        <translation>高さの帯（床から mm）:</translation>
++    </message>
++    <message>
++        <source>found: the lowest {0:g}% of the points</source>
++        <translation>自動: 点の下から {0:g}% の高さ</translation>
++    </message>
++    <message>
++        <source>Floor (z, mm):</source>
++        <translation>床の高さ（z, mm）:</translation>
++    </message>
++    <message>
++        <source>Grid cell:</source>
++        <translation>格子の大きさ:</translation>
++    </message>
++    <message>
++        <source>Smaller islands and holes in a band are noise: left out / filled</source>
++        <translation>これより小さい島と穴は雑音とみなす（島は省き、穴は埋める）</translation>
++    </message>
++    <message>
++        <source>Leave out islands smaller than:</source>
++        <translation>省く小さな島:</translation>
++    </message>
++    <message>
++        <source>Straighten the stairs of cells (walls at an angle as lines)</source>
++        <translation>格子の階段をまっすぐにする（斜めの壁を1本の線に）</translation>
++    </message>
++    <message>
++        <source>give at least one band</source>
++        <translation>帯を1つ以上指定してください</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/TestDwgPlan.py b/src/Mod/Unified/TestDwgPlan.py
+index 0bb2666fd..d9cccc05d 100644
+--- a/src/Mod/Unified/TestDwgPlan.py
++++ b/src/Mod/Unified/TestDwgPlan.py
+@@ -122,6 +122,35 @@ class GridOutlineTest(unittest.TestCase):
+         self.assertEqual(len(loops), 1)
+         self.assertEqual(sorted(map(tuple, loops[0].tolist())), [(100, 100), (100, 600), (600, 100), (600, 600)])
+ 
++    def test_stairs_become_straight_lines(self):
++        np = _np()
++        # a bar at about 27 degrees, as cells: the long sides are stairs of 2 across, 1 up
++        m = np.zeros((40, 80), bool)
++        for i in range(60):
++            j = i // 2
++            m[j + 2:j + 6, i + 5] = True
++        loop = DwgPlan.chain_segments(DwgPlan.grid_segments(m))[0]
++        straight = DwgPlan.straighten_stairs(loop)
++        self.assertGreater(len(loop), 100)
++        self.assertLessEqual(len(straight), 10)
++
++    def test_walls_along_the_grid_keep_their_corners(self):
++        np = _np()
++        m = np.zeros((30, 60), bool)
++        m[5:20, 5:55] = True
++        m[4, 20] = m[4, 40] = True  # bumps of one cell, far apart
++        m[19, 30] = False  # a notch
++        loop = DwgPlan.chain_segments(DwgPlan.grid_segments(m))[0]
++        self.assertEqual(DwgPlan.straighten_stairs(loop).tolist(), loop.tolist())
++        g = DwgPlan.Grid(0, 0, 2999, 1499, 50)
++        g.mask = m
++        loops, _ = g.outline("polyline", smooth=True)
++        self.assertEqual(len(loops[0]), len(loop))
++        # every segment along the grid: nothing tilted
++        lp = loops[0]
++        d = np.roll(lp, -1, axis=0) - lp
++        self.assertTrue(np.all((d[:, 0] == 0) | (d[:, 1] == 0)))
++
+     def test_grid_is_on_multiples_of_the_cell(self):
+         g = DwgPlan.Grid(-120, 30, 80, 140, 50)
+         self.assertEqual((g.i0, g.j0, g.nx, g.ny), (-3, 0, 5, 3))
+@@ -296,7 +325,8 @@ class ExportTest(unittest.TestCase):
+         self.assertEqual(names, ["Box", "Scan", "Sheet"])
+         self.assertEqual(rep["hidden"], 0)
+         dxf = os.path.join(self.dir, "lines.dxf")
+-        rep = DwgPlan.write_dxf([self.doc.Scan], dxf, points="both", outline="lines", bands="300-2500")
++        rep = DwgPlan.write_dxf([self.doc.Scan], dxf, points="both", outline="lines", bands="300-2500",
++                                smooth=False)  # fmt: skip
+         ents = _entities(dxf)
+         kinds = {(t, layer) for t, layer, _, _ in ents}
+         self.assertEqual(kinds, {("LINE", "Scan 0.3-2.5m"), ("POINT", "Scan")})
+@@ -347,7 +377,8 @@ class ExportTest(unittest.TestCase):
+         if not draft.GetString("DWGExportVersion", ""):
+             # Japanese layer names and no version asked for: R2018, the names in Unicode
+             self.assertEqual(rep["version"], "r2018")
+-            self.assertIn("棚-奥".encode("utf-8"), open(os.path.join(self.dir, "plan.dxf"), "rb").read())
++            # the DXF kept beside it is in its codepage all the same (an R14 DXF has no Unicode)
++            self.assertIn("棚-奥".encode("cp932"), open(os.path.join(self.dir, "plan.dxf"), "rb").read())
+         # R2000 asked for: the names in its codepage (Shift_JIS)
+         importDWG.export(self.doc.Objects, dwg, version="r2000", keep_dxf=True, ask=False)
+         self.assertEqual(importDWG.last_report["version"], "r2000")
+-- 
+2.43.0
+
