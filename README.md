@@ -66,6 +66,11 @@ command line and from scripts. Kept as patches on top of FreeCAD; not submitted 
 **最新版: [Releases の Latest](https://github.com/monyuonyu/freecad-ja-unified/releases/latest)**（ビルド済み。前の版は [Releases](https://github.com/monyuonyu/freecad-ja-unified/releases) の一覧に）
 
 - Linux: `FreeCAD_<版>-Linux-x86_64.AppImage`（実行権限を付けてそのまま起動）
+  - FUSE の無い環境（Docker などのコンテナ、WSL の一部）では「fuse: device not found」などで起動しない。
+    `./FreeCAD_<版>.AppImage --appimage-extract-and-run freecadcmd model.FCStd --design-check` か、
+    環境変数 `APPIMAGE_EXTRACT_AND_RUN=1` を付けて起動する（毎回一時フォルダに展開するので、起動に 1 分ほどかかる）。
+    何度も使うなら、一度 `./FreeCAD_<版>.AppImage --appimage-extract` で `squashfs-root/` に展開して、
+    `squashfs-root/AppRun freecadcmd …`（画面ありは `squashfs-root/AppRun`）で起動する
 - Windows: `FreeCAD_<版>-Windows-x86_64-installer.exe`（インストーラー）または `.7z`（展開して `bin/FreeCAD.exe`）
 
 署名はしていないので、Windows では SmartScreen の警告が出る（「詳細情報」→「実行」）。
@@ -276,6 +281,19 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 | スクリプトに引数を渡す | — | `FreeCADCmd a.py -- x y`（`--` の後ろが `sys.argv`）。`FreeCADCmd a.py x` で `x` がファイルでないときは「`script.py -- x` で渡す」と案内する |
 | `Mesh.addFacets(shape.tessellate(d))` | 接した箱どうしの面を**黙って捨てる**（52 個の箱で 624 → 12 面） | 全部入れる（`check=True` のときだけ捨て、数を警告） |
 
+### 終了コード（コマンドライン）
+
+| 終了コード | いつ |
+|---|---|
+| 0 | うまくいった（`--design-check` はエラーが無い。警告・情報だけなら 0） |
+| 1 | オプションの誤り・開けない／読めない／書けないファイル（`-o` で書くものが無いときも）・スクリプトの例外・`--design-check` でエラー（`--strict` なら警告でも）・`--sweep` で当たった・ファイルを 2 つ以上渡して検査や書き出しを頼んだ |
+| n | スクリプトが `sys.exit(n)` した値 |
+| 10 | `--check-update`: 新しい版が出ている |
+
+失敗の知らせは標準エラーに 1 行（トレースバックはスクリプトの例外と、プログラムの誤りのときだけ）、結果（JSON や「Wrote …」）は標準出力に。
+
+`-o 図面.dwg` は、3D のモデルでも**上から見た平面図**になる（DWG は平面図の書き出し）。3D の形のまま渡すときは `-o model.step`。
+
 ## 本家から取り込んだ修正（PR 一覧）
 
 本家 FreeCAD に出されていて、まだ本家に入っていない PR のうち、精査して取り込んだもの（作者の名前はコミットにそのまま残している）。
@@ -387,6 +405,23 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 |---|---|---|
 | [#34746](https://github.com/FreeCAD/FreeCAD/pull/34746) | TechDraw: ビューやページを消すと、ハッチや寸法が残る・ページの削除で落ちる（#33799） | ⏳ 審査中 |
 <!-- upstream-prs:end -->
+
+## 0.9.12 の変更
+
+- **失敗はコマンドラインで 1 行に**（試用レポート 2026-12 の指摘。下の表はその一覧 → [docs/trial-report-2026-12.md](docs/trial-report-2026-12.md)）
+  - 知らないオプションは「`unknown option --design-chek (did you mean --design-check?)`」と `--help` の案内だけ（オプションの一覧を何ページも出さない）。値の要るオプションに値が無いときも同じ
+  - FreeCAD の文書でないファイル（中身が壊れている・空・テキスト）は「`Could not open x.FCStd: not a FreeCAD document`」で止まる（トレースバックと「no document is open」を出さない）
+  - `--ignore-pairs`・`--sweep`・`--render-list` のファイルが無い・JSON が壊れている、`--render`・`--export-web` などで書けない、`--export-drawings` で図面が無い: オプションの名前つきで 1 行。同じ文を 2 回、`<class 'OSError'>:` つきで出していたのをやめた
+- **`--design-check`**
+  - **ファイルから読めなかった形はエラー**: 途中で切れた・壊れた FCStd で、部品の形が読めなかったとき（「Failed to load BRep file」）、その部品は形が無いまま「重なりなし・浮きなし」になって、0 件・終了コード 0 だった。「形をファイルから読めなかった」エラーにする（`--design-check interference` では `not_loaded`）
+  - 知らない検査の名前（`--design-check bogus`）は、名前の一覧（all・interference・sweep）を言って終了コード 1（前は全部の検査を黙って走らせていた）。`screws` のように規則の言葉なら、どの規則で `all` が調べるかも言う
+  - ファイルを 2 つ以上渡すと、最後の 1 つだけを調べていた: 何も開かずに「1 つずつ」と言って止める（`--render`・`--export-*`・`-o` も同じ）
+  - **浮き**（どこにも接していない部品）: 部品が 1 つなら調べない（JSON の `not_checked` に理由）。モデルのいちばん低い所（床）に置いた部品は、ほかの部品に接していなくても浮きにしない
+  - JSON に、走らせた検査と規則と秒数（`checks`）、調べなかった規則（`not_checked`）
+  - `--design-check-out report.json` で JSON をファイルに（標準出力には件数の 1 行）。`--strict` で警告でも終了コード 1
+- **`-o 〇〇.dwg` で書くものが無ければ終了コード 1**（ファイルを作らない。前は空の DWG と終了コード 0）。DWG の知らせの 1 行目に「上から見た平面図。3D は .step で」と出す
+- `--help` と README に終了コードの表。AppImage が FUSE の無い環境（コンテナ・WSL）で起動しないときの起動のしかたを README に
+- 画面なしの検査の言葉: 設定で言語を選んでいなければ、LC_ALL・LC_MESSAGES・LANG の順で決める（前は LANG だけ）
 
 ## 0.9.11 の変更
 

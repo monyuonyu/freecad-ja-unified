@@ -1,0 +1,46 @@
+# 試用レポート（2026-12、Muse）への対応
+
+0.9.11 を試してもらったときの指摘と、それぞれにどうしたか。F1〜F7 は 2026-12-05 の最初のレポート（0.9.11 で対応）、
+N1〜N23 は 0.9.11 を試した 2 回目のレポート（0.9.12 で対応）。どの指摘も、直す前にこちらで再現を確かめた。
+
+コミットは FreeCAD 本体（`unified-ui` ブランチ）のもの。試験は `tests/run.sh`（CLI）と `FreeCADCmd -t TestDesignCheck`。
+
+## 2 回目（N1〜N23、0.9.12）
+
+| # | 内容（短く） | 対応 | 理由・どう直したか | コミット |
+|---|---|---|---|---|
+| N1 | 途中で切れた FCStd で部品の形が読めない（Failed to load BRep file）のに、検査は 0/0/0・終了コード 0 | 直した | 形の無い部品は「重なりなし・浮きなし」に数えられていた。文書を開いた後、形が空の物を FCStd の中身と突き合わせ、中身があるのに読めていない（切れている・欠けている）物を**エラー**「ファイルから読めなかった形」に（6 件以上は 1 件にまとめる）。zip の目次まで切れたファイルは、各ファイルの頭を順に読んで調べる。`--design-check interference` では `not_loaded` に出して終了コード 1。空のまま保存した形はエラーにしない | 859f11913, b21f010e3 |
+| N2 | でたらめな中身・半分壊れたファイルで、トレースバックと「no document is open」 | 直した | `.FCStd` が zip でなければ開く前に「Could not open x.FCStd: not a FreeCAD document（…）」、空なら「the file is empty」、開いている途中で壊れていれば「the file is damaged or cut short」。開けなかったモデル（読み込むファイルも）は、無いファイル（F4）と同じくそこで止まり終了コード 1。スクリプトの失敗は今までどおり先へ進む | f17738c81 |
+| N3 | 設定の言語が日本語なのに、画面なしの検査の題・文が英語のまま | 一部 | **再現しなかった**: LANG=C・LC_ALL=C で設定に Language=Japanese を保存すると、ソースのビルドでも 0.9.11 の AppImage でも日本語になる（設定を先に見て、無いときだけ環境変数を見る作り）。別の設定フォルダ（AppImage の `--appimage-portable-config`、コンテナの HOME など）に保存されていた可能性がある。設定が無いときの環境変数は LANG だけを見ていたので、gettext と同じ LC_ALL → LC_MESSAGES → LANG の順に直した。設定に従うことを run.sh で確かめるようにした | 859f11913 |
+| N4 | FCStd を何個も渡すと最後の 1 個だけ検査、ほかは黙って無視 | 直した（止める方に） | 1 個ずつ検査して JSON を並べる案もあったが、止める方にした: JSON の形がファイルの数で変わらない、`--ignore-pairs`・`--sweep` はモデルごとのもの、大きなモデルを全部 1 つのプロセスに開かずに済む、シェルのループ 1 行で足りる。何も開かずに「One model at a time: 2 files were given (…)」と言って終了コード 1。同じく最後の 1 個だけを書いていた `--render`・`--export-*`・`-o` も止める | f17738c81 |
+| N5 | `--design-check bogus` で何も調べず全部 0・終了コード 0 | 直した | 実際は、知らない名前でも黙って全部の検査を走らせていた。all・interference・sweep 以外は「no check named 'bogus' (the checks: all, interference, sweep)」で終了コード 1 | b21f010e3 |
+| N6 | 部品が 1 つの文書では浮きを調べない | 直した（言うようにした） | 部品が 1 つなら接する相手が無く、浮きは意味が無いので調べないのは今までどおり。黙っていたのをやめ、JSON の `not_checked` に `{"rule": "floating", "why": "立体の部品が 2 つ未満: 接する相手が無い"}` | 859f11913 |
+| N7 | z=0 に置いた部品が「浮き」になる（ほかの部品に接していないと浮き） | 直した | モデルのいちばん低い所（全部の立体の Z の最小）を床とし、床に載っている部品は浮きにしない。z=0 決め打ちでなく最小の Z にしたのは、床の高さが 0 でないモデル（STEP など）でも同じに働くため。指摘は減る方だけ（うるさくしない）。床より上で何にも接していない部品は今までどおり「浮いていないか」。文を「どの部品にも床（モデルのいちばん低い所）にも接していない」に | 859f11913 |
+| N8 | DWG に書けるものが何も無いのに終了コード 0 と空の DWG | 直した | 平面図に図形が 1 つも無ければ（表だけの文書・全部隠した部品）、変換の前に理由つきで止め、ファイルを作らずに終了コード 1（「DWG: nothing to write (the 1 objects are hidden); o.dwg was not written」）。GUI の書き出しでもエラーになる | bc99a06c5 |
+| N9 | `--ignore-pairs` のファイルが無いとトレースバック | 直した | 「--ignore-pairs: cannot read nope.txt: …」の 1 行と終了コード 1。`--sweep` のファイルが無い・JSON が壊れているときも同じ | b21f010e3, f17738c81 |
+| N10 | `--render-list` の JSON が壊れているとトレースバック | 直した | 「--render-list: bad.json is not valid JSON: …（行・桁）」の 1 行 | f17738c81 |
+| N11 | 図面の無いファイルに `--export-drawings` でトレースバック | 直した | 「--export-drawings: No drawing page in …」の 1 行 | f17738c81 |
+| N12 | `--render`・`--export-web` の失敗で `<class 'OSError'>:` と同じ文が 2 回 | 直した | 画面なしの検査・書き出し（DesignCheck・PartViews・PlateCut・MjcfExport）を共通の入口から呼び、利用者が起こしうる誤り（OSError・ValueError・RuntimeError）はオプション名つきの 1 行に（「--render: Cannot write file: …」「--export-web: cannot write /nonexistent: …」）。プログラムの誤り（TypeError など）はトレースバックを残す。`-o` の書き出しの誤りも「Export failed」の行で 1 回だけ言う | f17738c81 |
+| N13 | 知らないオプションでオプションの一覧が何ページも出る | 直した | 「unknown option --design-chek (did you mean --design-check?)」と「See 'FreeCADCmd --help' for the options.」の 2 行、終了コード 1。候補は 2 文字（長い名前は 3 文字）違いまで | f17738c81 |
+| N14 | 値の無い `--sweep` でヘルプが全部出る | 直した | 「the required argument for option '--sweep' is missing」と `--help` の案内だけ（N13 と同じ所） | f17738c81 |
+| N15 | JSON をファイルに書く方法が無い（標準出力だけ） | 直した | `--design-check-out report.json`。標準出力には「Wrote report.json (0 errors, 1 warnings, 0 notes)」の 1 行。書けなければ 1 行で終了コード 1 | b21f010e3, f17738c81 |
+| N16 | 警告で失敗にする `--strict` が無い | 直した | `--strict` で警告でも終了コード 1（interference は測れなかった組でも）。付けなければ今までどおり | b21f010e3, f17738c81 |
+| N17 | 規則ごとの時間が分からない | 直した | JSON の `checks` に、検査ごとの `{"check", "rules", "seconds"}`。時間は検査（関数）ごと: 干渉・ねじ・浮きは 1 回の計算で同時に出るので、規則ごとには分けられない | 859f11913, b21f010e3 |
+| N18 | 検査の名前の誤りを、`--render` の視点名のように言ってほしい | 直した | N5 と同じ | b21f010e3 |
+| N19 | 3D のモデルを `-o model.dwg` にすると黙って平面図になる | 一部（言うようにした） | 動きは変えない（DWG の書き出しは現場の平面図のための作りで、3D は STEP が向く）。DWG の知らせの 1 行目を「DWG plan (2D, seen from the top; for the 3D model write .step)」に。`--help` の例と README にも書いた | bc99a06c5, f17738c81 |
+| N20 | FUSE の無い環境（コンテナ・WSL）で AppImage が生の FUSE のエラーで起動しない | 直した（README） | AppImage の実行部はそのまま。README に `--appimage-extract-and-run`・`APPIMAGE_EXTRACT_AND_RUN=1`（毎回展開するので起動に約 1 分。0.9.11 で確かめた）と、一度 `--appimage-extract` して `squashfs-root/AppRun freecadcmd …` で起動する方法を書いた | README |
+| N21 | コマンドごとに終了コードがばらばら | 直した | 不具合だったのは DWG の「書くものが無いのに 0」（N8）。ほかは 0 成功・1 失敗・sys.exit の値・`--check-update` の 10（新しい版がある）で揃っていた。表を `--help` と README に | f17738c81, bc99a06c5 |
+| N22 | `--design-check screws` でねじ穴が無いと何も言わない | 一部 | `screws` という検査は無く、全部の検査が黙って走っていた（N5 と同じ原因）。今は「no check named 'screws'…; thread_fit (Screws in threaded holes) is checked by 'all'」で終了コード 1。「ねじ穴が無いので調べることが無い」の情報は足さない: ねじの無いモデルすべてに指摘が 1 件増える（うるさくなる）。何を調べたかは `checks` の thread_fit で分かる | b21f010e3 |
+| N23 | JSON にどの規則を調べたかが無い | 直した | `checks` の `rules`（調べた規則の名前）と、`not_checked`（調べなかった規則と理由。部品が 1 つのときの浮きなど）。全部の規則がどれかの検査に 1 回ずつ入っていることを試験で確かめる | 859f11913, b21f010e3 |
+
+## 最初のレポート（F1〜F7、0.9.11）
+
+| # | 内容（短く） | 対応 | 理由・どう直したか | コミット |
+|---|---|---|---|---|
+| F1 | 英語（C/POSIX）の設定で JSON の「mm³」が「?」になる | 直した | 標準出力を UTF-8 に | faf4328cf |
+| F2 | 「どこにも接していない」が 59 件並んで、1 件の重なりが埋もれる | 直した | 同じ規則の情報が 6 件以上なら、JSON では件数つきの 1 件に | faf4328cf |
+| F3 | `--export-svg x.dxf` で SVG を x.dxf の名前で書いて「書いた」と言う | 直した | 拡張子が違えば、何もせずに止める | faf4328cf |
+| F4 | 無いファイルを渡すと、トレースバックと「no document is open」 | 直した | 「No such file」とだけ言って止まる | faf4328cf |
+| F5 | （0.9.11 で一部対応） | 一部 | 0.9.11 のときの対応どおり（この文書を書いた時点で、指摘の文面の控えが手元に無い） | — |
+| F6 | スケッチの拘束の矛盾の知らせの文言（保存時に 2 回出ていた） | 直した | 「…: 2, 3」と 1 行に、保存時の検査で 2 回出さない | faf4328cf |
+| F7 | 残っている不具合の説明 | README | 土台の OpenCASCADE の不具合（B スプラインの押し出しの体積など）を README の「まだ残っているもの」に | README（7a42eeff） |

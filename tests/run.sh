@@ -69,6 +69,43 @@ check "--export-svg に .dxf の名前は止める"  1 "writes SVG, not x.dxf" "
 [ -e x.dxf ] && ng "拡張子違いでは何も書かない" "x.dxf がある" || ok "拡張子違いでは何も書かない"
 check "無いファイルは原因だけ言って止まる"   1 "No such file: nothere.FCStd" "Traceback" -- "$CMD" nothere.FCStd --design-check
 
+# 試用レポート（2026-12）の指摘: 失敗は 1 行で終了コード 1、検査の名前・ファイルの数・読めなかった形・浮き・DWG
+head -c 3000 /dev/urandom > garbage.FCStd
+check "壊れたファイルは「開けない」と 1 行"      1 "Could not open garbage.FCStd: not a FreeCAD document" "Traceback" -- "$CMD" garbage.FCStd --design-check
+check "知らないオプションは 1 行と候補"          1 "unknown option --design-chek (did you mean --design-check?)" "Allowed options" -- "$CMD" ov.FCStd --design-chek
+check "値の無い --sweep はオプションの一覧を出さない" 1 "--sweep' is missing" "Allowed options" -- "$CMD" ov.FCStd --sweep
+check "--design-check の知らない名前は止める"    1 "the checks: all, interference, sweep" "Traceback" -- "$CMD" ov.FCStd --design-check bogus
+check "--design-check screws はどこで調べるか言う" 1 "thread_fit" "Traceback" -- "$CMD" ov.FCStd --design-check screws
+printf 'import FreeCAD as App, Part\nd=App.newDocument("f")\nd.addObject("Part::Feature","A").Shape=Part.makeBox(10,10,10)\nd.addObject("Part::Feature","B").Shape=Part.makeBox(10,10,10,App.Vector(30,0,0))\nf=d.addObject("Part::Feature","F")\nf.Shape=Part.makePlane(10,10,App.Vector(60,0,0))\nd.recompute()\nd.saveAs("feat.FCStd")\nd2=App.newDocument("one")\nd2.addObject("Part::Box","A")\nd2.recompute()\nd2.saveAs("one.FCStd")\nd3=App.newDocument("two")\nd3.addObject("Part::Box","A")\nb=d3.addObject("Part::Box","B")\nb.Placement.Base=App.Vector(30,0,0)\nd3.recompute()\nd3.saveAs("floor.FCStd")\nd4=App.newDocument("sh")\nd4.addObject("Spreadsheet::Sheet","S")\nd4.saveAs("sheet.FCStd")\n' > mk.py
+timeout 60 "$CMD" --no-check-on-save mk.py >/dev/null 2>&1
+check "ファイルが 2 つなら黙って片方にしない"     1 "One model at a time: 2 files" - -- "$CMD" ov.FCStd one.FCStd --design-check
+head -c "$(( $(grep -abo 'A.Shape.brp' feat.FCStd | head -1 | cut -d: -f1) + 200 ))" feat.FCStd > cut.FCStd
+check "形を読めなかったファイルはエラー"          1 '"rule": "shape_not_loaded"' - -- "$CMD" cut.FCStd --design-check
+check "--design-check interference でも読めなかった形" 1 '"not_loaded": [' - -- "$CMD" cut.FCStd --design-check interference
+check "部品が 1 つなら浮きは「調べていない」"     0 '"rule": "floating"' '"severity"' -- "$CMD" one.FCStd --design-check
+check "床（いちばん低い所）に置いた部品は浮きでない" 0 '"not_checked": []' '"rule": "floating"' -- "$CMD" floor.FCStd --design-check
+check "JSON に調べた規則と秒数"                  0 '"seconds"' - -- "$CMD" floor.FCStd --design-check
+check "--design-check-out でファイルに"           0 "Wrote r.json (0 errors" '"summary"' -- "$CMD" floor.FCStd --design-check-out r.json
+python3 -c 'import json; json.load(open("r.json"))' 2>/dev/null && ok "--design-check-out の中身は JSON" || ng "--design-check-out の中身は JSON" "r.json が読めない"
+check "警告だけなら終了コード 0"                  0 '"warning": 1' - -- "$CMD" feat.FCStd --design-check
+check "--strict なら警告でも 1"                   1 '"warning": 1' - -- "$CMD" feat.FCStd --design-check --strict
+check "--ignore-pairs の無いファイルは 1 行"      1 "--ignore-pairs: cannot read nope.txt" "Traceback" -- "$CMD" ov.FCStd --design-check --ignore-pairs nope.txt
+check "--sweep の無いファイルは 1 行"             1 "--sweep: cannot read nope.json" "Traceback" -- "$CMD" ov.FCStd --sweep nope.json
+echo '{bad' > bad.json
+check "--render-list の壊れた JSON は 1 行"       1 "--render-list: bad.json is not valid JSON" "Traceback" -- "$CMD" ov.FCStd --render-list bad.json
+check "--export-drawings に図面が無ければ 1 行"   1 "--export-drawings: No drawing page" "Traceback" -- "$CMD" ov.FCStd --export-drawings d.pdf
+out=$(timeout 120 "$CMD" ov.FCStd --render /nonexistent/a.png 2>&1); code=$?
+[ "$code" = 1 ] && [ "$(grep -c 'Cannot write' <<<"$out")" = 1 ] && ! grep -q "<class" <<<"$out" && ok "--render の書けない場所は 1 回だけ言う" || ng "--render の書けない場所は 1 回だけ言う" "code=$code $(tr '\n' '|' <<<"$out" | head -c 120)"
+check "--export-web の書けない場所は 1 行"        1 "--export-web: cannot write" "Traceback" -- "$CMD" ov.FCStd --export-web /nonexistent/a.html
+check "DWG に書くものが無ければ 1"               1 "nothing to write" "Traceback" -- "$CMD" sheet.FCStd -o empty.dwg
+[ -e empty.dwg ] && ng "書くものが無い DWG は作らない" "empty.dwg がある" || ok "書くものが無い DWG は作らない"
+check "3D の DWG は上から見た平面図と言う"        0 "seen from the top" - -- "$CMD" ov.FCStd -o plan.dwg
+check "--help に終了コードの表"                   0 "10  --check-update" - -- "$CMD" --help
+LCFG=$(mktemp -d)
+env XDG_CONFIG_HOME=$LCFG XDG_DATA_HOME=$LCFG LANG=C LC_ALL=C timeout 60 "$CMD" -c 'import FreeCAD as App; App.ParamGet("User parameter:BaseApp/Preferences/General").SetString("Language","Japanese")' >/dev/null 2>&1
+check "設定の言語が日本語なら LANG=C でも日本語"   1 "部品どうしの干渉" - -- env XDG_CONFIG_HOME=$LCFG XDG_DATA_HOME=$LCFG LANG=C LC_ALL=C "$CMD" ov.FCStd --design-check
+rm -rf "$LCFG"
+
 if [ -n "$GUI" ]; then
   echo "== freecad (GUI, --hidden): $GUI"
   cat > render.py <<'PY'
