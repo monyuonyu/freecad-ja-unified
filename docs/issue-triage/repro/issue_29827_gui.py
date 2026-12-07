@@ -40,9 +40,14 @@ def run():
         b = [o for o in new if o.TypeId == "PartDesign::ShapeBinder"]
         sk = [o for o in new if o.TypeId == "Sketcher::SketchObject"]
         if b:
-            src_c = rail.Shape.BoundBox.Center
-            s = b[0].Shape.copy(); s.Placement = b[0].getGlobalPlacement()
-            off = (s.BoundBox.Center - src_c).Length
+            # compare the picked face with the binder's face, both in global coordinates
+            # (the first version compared the face with the whole rail: 8.75 mm apart anyway)
+            src = rail.Shape.Faces[faces[0]].copy()
+            src.transformShape((rail.getGlobalPlacement() * rail.Placement.inverse()).toMatrix())
+            s = b[0].Shape.copy()
+            s.transformShape((b[0].getGlobalPlacement() * b[0].Placement.inverse()).toMatrix())
+            off = max((s.BoundBox.Center - src.BoundBox.Center).Length,
+                       abs(s.Area - src.Area))
             log("binder offset from source: %.3f mm, Support=%s TraceSupport=%s" % (off, b[0].Support, b[0].TraceSupport))
             log("REPRODUCED" if off > 1e-3 else "NOT_REPRODUCED")
         else:
