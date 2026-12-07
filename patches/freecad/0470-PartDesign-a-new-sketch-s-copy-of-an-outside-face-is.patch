@@ -1,0 +1,206 @@
+From 6f08a1ec88421d5eaa815f75ee7cfcb9711e94ae Mon Sep 17 00:00:00 2001
+From: Ayushjo <ayushs24101@iiitnr.edu.in>
+Date: Tue, 8 Dec 2026 05:16:12 +0900
+Subject: [PATCH 470/470] PartDesign: a new sketch's copy of an outside face is
+ placed at the face (FreeCAD#29827)
+
+A new sketch on a face outside the active body makes a copy with
+TaskFeaturePick::makeCopy() and puts it in the body. The copy kept the
+coordinates of the source, so the placement of the body (and of a Part
+holding it) came on top: in the report the ShapeBinder was about 100 mm
+away from the face.
+
+Now the dependent copy turns on TraceSupport, and the independent copy
+gets the same transform ShapeBinder::updatedShape() uses, so it stays
+fixed in the body where the face was. Only the new sketch path is
+changed; existing files stay as they are.
+
+From FreeCAD PR #34336 (Ayushjo), re-applied on unified-ui. The sketch
+on the copy is still turned to the body's axes (6e1653da8); one test is
+added for that (testCopyKeepsBodyAxes: a cylinder turned by 180 degrees).
+
+Test: TestPartDesignGui TestSketchOnFaceOutsideBody (GUI, 4 tests from
+the PR and 1 added; the previous build fails the four from the PR).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/Gui/SketchWorkflow.cpp |  22 ++++
+ src/Mod/PartDesign/TestPartDesignGui.py   | 121 ++++++++++++++++++++++
+ 2 files changed, 143 insertions(+)
+
+diff --git a/src/Mod/PartDesign/Gui/SketchWorkflow.cpp b/src/Mod/PartDesign/Gui/SketchWorkflow.cpp
+index ea41a783e..6cf991ced 100644
+--- a/src/Mod/PartDesign/Gui/SketchWorkflow.cpp
++++ b/src/Mod/PartDesign/Gui/SketchWorkflow.cpp
+@@ -388,10 +388,32 @@ private:
+         auto copy = PartDesignGui::TaskFeaturePick::makeCopy(selectedObject, sub, independent);
+ 
+         addToBodyOrPart(copy);
++        placeCopyAtSource(copy, selectedObject, independent);
+ 
+         return copy;
+     }
+ 
++    // makeCopy keeps the coordinates of the source, not those of the body or part holding the copy
++    void placeCopyAtSource(App::DocumentObject* copy, App::DocumentObject* source, bool independent)
++    {
++        auto* binder = freecad_cast<PartDesign::ShapeBinder*>(copy);
++        auto* feature = freecad_cast<App::GeoFeature*>(source);
++        if (!binder || !feature) {
++            return;
++        }
++        if (!independent) {
++            binder->TraceSupport.setValue(true);
++            return;
++        }
++
++        Base::Placement sourceCS = feature->globalPlacement()
++            * feature->Placement.getValue().inverse();
++        Base::Placement targetCS = binder->globalPlacement() * binder->Placement.getValue().inverse();
++        Part::TopoShape shape = binder->Shape.getShape();
++        shape.setPlacement(targetCS.inverse() * sourceCS * shape.getPlacement());
++        binder->Shape.setValue(shape);
++    }
++
+     std::string supportFromCopy(App::DocumentObject* copy)
+     {
+         std::string supportString;
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 62fe03996..01745b7b5 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -110,6 +110,21 @@ class CallableCheckExemptionDialogWasClosed:
+         self.test.assertIsNone(dialog, "Dialog box was not closed by accept()")
+ 
+ 
++class CallableChooseReference:
++    def __init__(self, option):
++        self.option = option
++        self.chosen = False
++
++    def __call__(self):
++        dialog = QApplication.activeModalWidget()
++        if dialog is not None:
++            button = dialog.findChild(QtGui.QRadioButton, self.option)
++            if button is not None:
++                button.setChecked(True)
++                self.chosen = True
++            QtCore.QTimer.singleShot(0, dialog, QtCore.SLOT("accept()"))
++
++
+ App = FreeCAD
+ Gui = FreeCADGui
+ 
+@@ -539,3 +554,109 @@ class TestDatumPlane(unittest.TestCase):
+         )
+ 
+         self.assertEqual(packed_color, color)
++
++
++class TestSketchOnFaceOutsideBody(unittest.TestCase):
++    def setUp(self):
++        self.param = App.ParamGet("User parameter:BaseApp/Preferences/Mod/PartDesign")
++        self.useAttachment = self.param.GetBool("NewSketchUseAttachmentDialog", False)
++        self.param.SetBool("NewSketchUseAttachmentDialog", False)
++        self.Doc = FreeCAD.newDocument("PartDesignTestSketchOnFaceOutsideBody")
++        self.Box = self.Doc.addObject("Part::Box", "Box")
++        self.Box.Placement = App.Placement(App.Vector(5, -7, 3), App.Rotation(30, 20, 10))
++        self.Body = self.Doc.addObject("PartDesign::Body", "Body")
++        self.Body.Placement = App.Placement(App.Vector(100, 20, -30), App.Rotation(90, 0, 45))
++        self.Doc.recompute()
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        if Gui.ActiveDocument.getInEdit():
++            Gui.ActiveDocument.resetEdit()
++        FreeCAD.closeDocument(self.Doc.Name)
++        self.param.SetBool("NewSketchUseAttachmentDialog", self.useAttachment)
++
++    def makeSketch(self, option, obj, sub):
++        Gui.activateView("Gui::View3DInventor", True)
++        Gui.activeView().setActiveObject("pdbody", self.Body)
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.Doc.Name, obj.Name, sub)
++        chooser = CallableChooseReference(option)
++        QtCore.QTimer.singleShot(500, chooser)
++        Gui.runCommand("PartDesign_NewSketch", 0)
++        Gui.ActiveDocument.resetEdit()
++        self.Doc.recompute()
++        self.assertTrue(chooser.chosen, "Reference dialog was not shown")
++        binders = [o for o in self.Body.Group if o.isDerivedFrom("PartDesign::ShapeBinder")]
++        sketches = [o for o in self.Body.Group if o.isDerivedFrom("Sketcher::SketchObject")]
++        self.assertEqual(len(binders), 1)
++        self.assertEqual(len(sketches), 1)
++        return binders[0], sketches[0]
++
++    def assertOnFace(self, binder, sketch, face):
++        placement = self.Body.getGlobalPlacement()
++        center = face.CenterOfMass
++        normal = face.normalAt(0, 0)
++        copy = binder.Shape.Faces[0].copy()
++        copy.Placement = placement.multiply(copy.Placement)
++        self.assertLess((copy.CenterOfMass - center).Length, 1e-6)
++        self.assertLess((copy.normalAt(0, 0) - normal).Length, 1e-6)
++        origin = placement.multiply(sketch.Placement)
++        self.assertLess(abs((origin.Base - center).dot(normal)), 1e-6)
++        self.assertLess(origin.Rotation.multVec(App.Vector(0, 0, 1)).cross(normal).Length, 1e-6)
++
++    def testIndependentCopy(self):
++        binder, sketch = self.makeSketch("radioIndependent", self.Box, "Face6")
++        self.assertOnFace(binder, sketch, self.Box.Shape.Faces[5])
++
++    def testDependentCopyFollowsSource(self):
++        binder, sketch = self.makeSketch("radioDependent", self.Box, "Face6")
++        self.assertOnFace(binder, sketch, self.Box.Shape.Faces[5])
++        moved = App.Placement(App.Vector(10, 0, 5), App.Rotation(0, 0, 20))
++        self.Box.Placement = moved.multiply(self.Box.Placement)
++        self.Doc.recompute()
++        self.assertOnFace(binder, sketch, self.Box.Shape.Faces[5])
++        self.Body.Placement = moved.multiply(self.Body.Placement)
++        self.Doc.recompute()
++        self.assertOnFace(binder, sketch, self.Box.Shape.Faces[5])
++
++    def testCopyOfFaceInOtherBody(self):
++        other = self.Doc.addObject("PartDesign::Body", "Other")
++        other.Placement = App.Placement(App.Vector(30, -60, 8), App.Rotation(15, 25, 35))
++        profile = other.newObject("Sketcher::SketchObject", "Profile")
++        profile.addGeometry(Part.Circle(App.Vector(), App.Vector(0, 0, 1), 5))
++        pad = other.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = profile
++        pad.Length = 4
++        self.Doc.recompute()
++        binder, sketch = self.makeSketch("radioIndependent", other, pad.Name + ".Face2")
++        self.assertOnFace(binder, sketch, other.getSubObject(pad.Name + ".Face2"))
++
++    def testCopyInBodyInsidePart(self):
++        part = self.Doc.addObject("App::Part", "Part")
++        part.Placement = App.Placement(App.Vector(-50, 10, 5), App.Rotation(0, 90, 0))
++        part.addObject(self.Body)
++        self.Doc.recompute()
++        Gui.activateView("Gui::View3DInventor", True)
++        Gui.activeView().setActiveObject("part", part)
++        binder, sketch = self.makeSketch("radioIndependent", self.Box, "Face6")
++        self.assertOnFace(binder, sketch, self.Box.Shape.Faces[5])
++
++
++    def testCopyKeepsBodyAxes(self):
++        # the copy is placed at its source and the sketch on it is still turned to the body's X
++        # (the sketch on a round face of a turned cylinder must not come upside down)
++        cylinder = self.Doc.addObject("Part::Cylinder", "Cylinder")
++        cylinder.Placement = App.Placement(
++            App.Vector(40, 0, 0), App.Rotation(App.Vector(0, 0, 1), 180)
++        )
++        self.Body.Placement = App.Placement(App.Vector(0, 100, 0), App.Rotation())
++        self.Doc.recompute()
++        top = [
++            i
++            for i, f in enumerate(cylinder.Shape.Faces)
++            if f.Surface.TypeId == "Part::GeomPlane" and f.CenterOfMass.z > 5
++        ][0]
++        binder, sketch = self.makeSketch("radioIndependent", cylinder, "Face%d" % (top + 1))
++        self.assertOnFace(binder, sketch, cylinder.Shape.Faces[top])
++        xAxis = sketch.Placement.Rotation.multVec(App.Vector(1, 0, 0))
++        self.assertLess((xAxis - App.Vector(1, 0, 0)).Length, 1e-6)
+-- 
+2.43.0
+

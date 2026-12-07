@@ -1,0 +1,153 @@
+From 5875a9358519b10db6a2da81a0dc31d837d61baa Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 04:46:38 +0900
+Subject: [PATCH 466/470] Gui: OK in the preferences keeps the camera type of
+ the 3D views (FreeCAD#24404)
+
+Pressing OK in the preferences switched a perspective view back to
+orthographic, even without a sketch. Saving the 3D View page writes the
+"Orthographic" parameter again, and View3DSettings::OnChange() switched
+the camera of every view on each notification, also when the value had
+not changed; a camera chosen with View > Perspective was lost.
+
+- View3DSettings remembers the value it last applied and switches the
+  camera only on the first call and when the value really changed.
+- The 3D View page shows the projection from "Orthographic", the value
+  the views follow. "Perspective" can be missing (this build stores only
+  "Orthographic" = false for the integrated environment); both radio
+  buttons were then left as in the .ui, orthographic checked, and OK
+  stored orthographic.
+
+Upstream PR #29370 instead writes the preference whenever the camera of
+a view is changed; that makes a per-view choice the default for new
+views, so it is not taken.
+
+Test: Test Workbench.TestCameraTypePreference (GUI: the previous build
+switches the perspective view to orthographic when the same value is
+written again).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../PreferencePages/DlgSettings3DViewImp.cpp  | 10 ++++++
+ src/Gui/View3DSettings.cpp                    | 19 ++++++-----
+ src/Gui/View3DSettings.h                      |  4 +++
+ src/Mod/Test/Workbench.py                     | 32 +++++++++++++++++++
+ 4 files changed, 57 insertions(+), 8 deletions(-)
+
+diff --git a/src/Gui/PreferencePages/DlgSettings3DViewImp.cpp b/src/Gui/PreferencePages/DlgSettings3DViewImp.cpp
+index fbce5eb6a..43ae62ec0 100644
+--- a/src/Gui/PreferencePages/DlgSettings3DViewImp.cpp
++++ b/src/Gui/PreferencePages/DlgSettings3DViewImp.cpp
+@@ -91,6 +91,16 @@ void DlgSettings3DViewImp::loadSettings()
+     ui->axisLetterColor->onRestore();
+     ui->radioPerspective->onRestore();
+     ui->radioOrthographic->onRestore();
++    // The views follow "Orthographic" only; "Perspective" may be missing or stale (a radio button
++    // in a group cannot be unchecked, so it would show orthographic and OK would store that)
++    {
++        ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/View"
++        );
++        const bool orthographic = hGrp->GetBool("Orthographic", true);
++        ui->radioOrthographic->setChecked(orthographic);
++        ui->radioPerspective->setChecked(!orthographic);
++    }
+     ui->comboTransparentRender->onRestore();
+     ui->xAxisColor->onRestore();
+     ui->yAxisColor->onRestore();
+diff --git a/src/Gui/View3DSettings.cpp b/src/Gui/View3DSettings.cpp
+index c95ff63f6..1b5dccc38 100644
+--- a/src/Gui/View3DSettings.cpp
++++ b/src/Gui/View3DSettings.cpp
+@@ -456,15 +456,18 @@ void View3DSettings::OnChange(ParameterGrp::SubjectType& rCaller, ParameterGrp::
+         }
+     }
+     else if (strcmp(Reason, "Orthographic") == 0) {
+-        // check whether a perspective or orthogrphic camera should be set
+-        if (rGrp.GetBool("Orthographic", true)) {
++        // Saving the preferences writes the value again even when it is unchanged; switching then
++        // would undo a camera type chosen for the view (e.g. View > Perspective). So switch only on
++        // the first call (applySettings) and when the stored value really changed.
++        const bool orthographic = rGrp.GetBool("Orthographic", true);
++        if (appliedOrthographic != orthographic) {
++            appliedOrthographic = orthographic;
++            // check whether a perspective or orthogrphic camera should be set
+             for (auto _viewer : _viewers) {
+-                _viewer->setCameraType(SoOrthographicCamera::getClassTypeId());
+-            }
+-        }
+-        else {
+-            for (auto _viewer : _viewers) {
+-                _viewer->setCameraType(SoPerspectiveCamera::getClassTypeId());
++                _viewer->setCameraType(
++                    orthographic ? SoOrthographicCamera::getClassTypeId()
++                                 : SoPerspectiveCamera::getClassTypeId()
++                );
+             }
+         }
+     }
+diff --git a/src/Gui/View3DSettings.h b/src/Gui/View3DSettings.h
+index 2be7715d3..e0b7487db 100644
+--- a/src/Gui/View3DSettings.h
++++ b/src/Gui/View3DSettings.h
+@@ -22,6 +22,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ #include <Base/Parameter.h>
+ #include <QApplication>
+ 
+@@ -56,6 +58,8 @@ private:
+     ParameterGrp::handle hLightSourcesGrp;
+ 
+     std::vector<View3DInventorViewer*> _viewers;
++    /// the "Orthographic" value last applied to the viewers (none before the first)
++    std::optional<bool> appliedOrthographic;
+ };
+ 
+ class NaviCubeSettings
+diff --git a/src/Mod/Test/Workbench.py b/src/Mod/Test/Workbench.py
+index 165e9e90d..47674c210 100755
+--- a/src/Mod/Test/Workbench.py
++++ b/src/Mod/Test/Workbench.py
+@@ -202,3 +202,35 @@ class TestNavigationStyle(unittest.TestCase):
+ 
+     def tearDown(self):
+         FreeCAD.closeDocument("CreateTest")
++
++
++class TestCameraTypePreference(unittest.TestCase):
++    """FreeCAD#24404: saving the preferences must not change the camera of a view."""
++
++    def setUp(self):
++        self.Grp = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        self.Saved = self.Grp.GetBool("Orthographic", True)
++        self.Grp.SetBool("Orthographic", True)
++        self.Doc = FreeCAD.newDocument("CameraPrefTest")
++        self.View = FreeCADGui.getDocument(self.Doc).ActiveView
++
++    def testRewritingSameValueKeepsCamera(self):
++        self.assertEqual(self.View.getCameraType(), "Orthographic")
++        self.View.setCameraType("Perspective")
++        # what OK in the preferences dialog does: the same value written again
++        self.Grp.SetBool("Orthographic", True)
++        self.assertEqual(self.View.getCameraType(), "Perspective")
++
++    def testChangedValueSwitchesCamera(self):
++        self.View.setCameraType("Perspective")
++        self.Grp.SetBool("Orthographic", False)
++        self.assertEqual(self.View.getCameraType(), "Perspective")
++        self.View.setCameraType("Orthographic")
++        self.Grp.SetBool("Orthographic", True)
++        self.assertEqual(self.View.getCameraType(), "Orthographic")
++        self.Grp.SetBool("Orthographic", False)
++        self.assertEqual(self.View.getCameraType(), "Perspective")
++
++    def tearDown(self):
++        FreeCAD.closeDocument("CameraPrefTest")
++        self.Grp.SetBool("Orthographic", self.Saved)
+-- 
+2.43.0
+
