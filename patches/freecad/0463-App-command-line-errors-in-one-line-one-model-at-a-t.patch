@@ -1,0 +1,531 @@
+From f17738c81ffc886ec5af76c54ce7a80f820bfe15 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 7 Dec 2026 13:01:07 +0900
+Subject: [PATCH 463/464] App: command line errors in one line; one model at a
+ time; a file not opened stops the run
+
+From the trial report of 2026-12:
+- An unknown option: "unknown option --design-chek (did you mean --design-check?)"
+  and "See 'FreeCADCmd --help'", not the pages of every option; a missing value
+  (--sweep with nothing after it) the same way.
+- A .FCStd that is not one (random bytes, text, empty): "Could not open x.FCStd:
+  not a FreeCAD document ..."; a model or import that fails to open says
+  "Could not open X: <reason>" and ends the run (exit code 1) like a missing file,
+  instead of a traceback and "no document is open".
+- --design-check, --render, --export-*, -o with several models checked or wrote the
+  last one only: refused before anything is opened, with the files named.
+- The cli_main of DesignCheck, PartViews, PlateCut and MjcfExport run through
+  runCliMain(): OSError, ValueError and RuntimeError said in one line, no traceback
+  ("<class 'OSError'>:" and the sentence twice before); PartViews prefixes the
+  option (--render: ..., --export-web: cannot write ...).
+- -o: an exporter's error said once, in the "Export failed" line (evaluated with
+  runStringObject); a TypeError and the like (a bug) keeps its traceback.
+- New options --design-check-out and --strict; --help has a table of exit codes and
+  says -o x.dwg is a plan seen from the top (STEP for the 3D model).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp   | 225 ++++++++++++++++++++++++++++++++++----
+ src/Mod/Part/PartViews.py |  60 +++++++---
+ 2 files changed, 249 insertions(+), 36 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 915403641..aec215b7c 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2442,6 +2442,41 @@ bool stdinIsTerminal()
+ // Arguments following '--' on the command line; they are handed to scripts via sys.argv
+ std::vector<std::string> dashDashArgs;
+ 
++// The option of `options` nearest to `name` (a typing mistake: two letters at most, or three for
++// a long name), or "" if none is that near
++std::string nearestOption(const std::string& name, const boost::program_options::options_description& options)
++{
++    auto distance = [](const std::string& a, const std::string& b) {
++        std::vector<size_t> row(b.size() + 1);
++        for (size_t j = 0; j <= b.size(); j++) {
++            row[j] = j;
++        }
++        for (size_t i = 1; i <= a.size(); i++) {
++            size_t diagonal = row[0];
++            row[0] = i;
++            for (size_t j = 1; j <= b.size(); j++) {
++                const size_t up = row[j];
++                row[j] = std::min({row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1)});
++                diagonal = up;
++            }
++        }
++        return row[b.size()];
++    };
++    std::string best;
++    size_t bestDistance = name.size() > 8 ? 3 : 2;
++    for (const auto& option : options.options()) {
++        const std::string& candidate = option->long_name();
++        if (candidate.empty()) {
++            continue;
++        }
++        const size_t d = distance(name, candidate);
++        if (d <= bestDistance && (best.empty() || d < distance(name, best))) {
++            best = candidate;
++        }
++    }
++    return best;
++}
++
+ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::program_options::variables_map& vm)
+ {
+     // Declare a group of options that will be
+@@ -2517,7 +2552,9 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("mjcf-mesh", "With --export-mjcf: also each part's mesh (STL next to the file) for the looks");
+     boost::program_options::options_description unified_checks("Checks of the design (freecad-ja-unified)");
+     unified_checks.add_options()
+-    ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of the file (overlapping parts, broken shapes, joints that do not hold...): the issues as JSON on standard output (no file name: > report.json), exit code 1 on an error; with --progress the step on stderr; --design-check interference for the overlaps only, --design-check sweep for parts turned (--sweep)")
++    ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlaps only), sweep (parts turned, --sweep)")
++    ("design-check-out", boost::program_options::value<std::string>(), "With --design-check: write the JSON to this file instead of standard output (then a line with the counts on standard output)")
++    ("strict", "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked)")
+     ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment)")
+     ("sweep", boost::program_options::value<std::string>(), "Turn parts and check their overlaps at each step (implies --design-check sweep): a JSON file {\"moving\": [\"Bar*\"], \"axis\": [px, py, pz, dx, dy, dz], \"from\": 0, \"to\": 80, \"step\": 5}; \"carry\": {\"from\": [\"Bolts\"], \"margin\": 3} also turns the solids of those parts whose centre is in the moving parts' box; {\"joint\": \"Revolute\", \"from\": 0, \"to\": 360, \"step\": 10} turns an assembly's revolute joint instead, the parts moving as the joints and formulas say")
+     ("no-check-on-save", "Do not check the overlaps of the parts when a document is saved (on by default: one line a pair on stderr)")
+@@ -2605,6 +2642,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     boost::program_options::positional_options_description p;
+     p.add("input-file", -1);
+ 
++    // the name the program was started with (e.g. FreeCADCmd), not only "FreeCAD"
++    const std::string prog = ac > 0 ? Base::FileInfo(av[0]).fileName() : exe;
+     try {
+         store( boost::program_options::command_line_parser(args).
+                options(cmdline_options).positional(p).extra_parser(Util::customSyntax).run(), vm);
+@@ -2614,20 +2653,32 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+             store(parse_config_file(ifs, config_file_options), vm);
+         notify(vm);
+     }
++    // A wrong option is said in one line, with the option meant if it is a typing mistake, not with
++    // the pages of every option after it (trial report 2026-12, N13 and N14)
++    catch (const boost::program_options::unknown_option& e) {
++        std::string name = e.get_option_name();
++        name.erase(0, name.find_first_not_of('-'));
++        std::stringstream str;
++        str << "unknown option --" << name;
++        const std::string near = nearestOption(name, visible);
++        if (!near.empty()) {
++            str << " (did you mean --" << near << "?)";
++        }
++        str << '\n' << "See '" << prog << " --help' for the options." << '\n';
++        throw Base::UnknownProgramOption(str.str());
++    }
+     catch (const std::exception& e) {
+         std::stringstream str;
+-        str << e.what() << '\n' << '\n' << visible << '\n';
++        str << e.what() << '\n' << "See '" << prog << " --help' for the options." << '\n';
+         throw Base::UnknownProgramOption(str.str());
+     }
+     catch (...) {
+         std::stringstream str;
+-        str << "Wrong or unknown option, bailing out!" << '\n' << '\n' << visible << '\n';
++        str << "Wrong or unknown option. See '" << prog << " --help' for the options." << '\n';
+         throw Base::UnknownProgramOption(str.str());
+     }
+ 
+     if (vm.contains("help")) {
+-        // Show the name the program was started with (e.g. FreeCADCmd), not only "FreeCAD"
+-        const std::string prog = ac > 0 ? Base::FileInfo(av[0]).fileName() : exe;
+         std::stringstream str;
+         str << exe << '\n' << '\n';
+         str << "For a detailed description see https://www.freecad.org/wiki/Start_up_and_Configuration" << '\n'<<'\n';
+@@ -2648,16 +2699,23 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  " << prog << " model.FCStd --export-web model.html             a 3D page for a browser\n"
+                "  " << prog << " model.FCStd --export-drawings sheet.pdf         the drawing pages as PDF\n"
+                "  " << prog << " model.FCStd --export-plates cut/               cutting drawings of the plates\n"
+-               "  " << prog << " site.FCStd -o site.dwg       a plan (DWG, mm): shapes and texts; point clouds as\n"
++               "  " << prog << " site.FCStd -o site.dwg       a plan (DWG, mm), seen from the top, also of a 3D\n"
++               "      model (for the 3D model itself write .step): shapes and texts; point clouds as\n"
+                "      outlines seen from the top for each height band, 0.3-2.5 m and 2.5-4.5 m above the floor;\n"
+                "      meshes as their outlines; image planes as pictures copied beside it; a layer for each group\n"
+                "      with the objects' colours. Hidden objects are not written; what is not written (a sheet,\n"
+                "      an empty mesh...) is listed with its name. Options: preferences Mod/Unified/DwgPlan or\n"
+                "      importDWG.export below. DWG R2000 (AutoCAD 2000 or later), or R2018 (AutoCAD 2018 or\n"
+                "      later) when a layer name is not ASCII (Japanese group names); preference\n"
+-               "      Mod/Draft/DWGExportVersion fixes the version\n\n";
+-        str << "Exit status: 0 on success, 1 if a file could not be processed or a script\n"
+-               "raised an exception, or the value passed to sys.exit().\n\n";
++               "      Mod/Draft/DWGExportVersion fixes the version; nothing to write: exit status 1, no file\n\n";
++        str << "Exit status:\n"
++               "  0   success\n"
++               "  1   a wrong option; a file that could not be opened, read or written (-o with nothing\n"
++               "      to write too); a script that raised an exception; --design-check found an error\n"
++               "      (with --strict also a warning), --sweep a hit\n"
++               "  n   the value a script passed to sys.exit(n)\n"
++               "  10  --check-update: a newer release is out\n"
++               "Errors are one line on standard error; the output (JSON, \"Wrote ...\") on standard output.\n\n";
+         str << visible << '\n';
+         str << "In scripts (freecad-ja-unified; help(module) says more):\n"
+                "  DesignCheck.interference_report(doc)      overlaps as a dict: pairs, where, parts checked and not\n"
+@@ -2814,6 +2872,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"mjcf-density", "MjcfDensity"},
+         {"ignore-pairs", "DesignCheckIgnorePairs"},
+         {"sweep", "DesignCheckSweep"},
++        {"design-check-out", "DesignCheckOut"},
+     };
+     for (const auto& [option, key] : viewOptions) {
+         if (vm.contains(option)) {
+@@ -2831,6 +2890,12 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if (vm.contains("sweep") && !vm.contains("design-check")) {
+         mConfig["DesignCheck"] = "sweep";
+     }
++    if (vm.contains("strict")) {
++        mConfig["DesignCheckStrict"] = "1";
++    }
++    if ((vm.contains("strict") || vm.contains("design-check-out")) && !mConfig.contains("DesignCheck")) {
++        mConfig["DesignCheck"] = "all";  // options of the check: they ask for it
++    }
+     if (vm.contains("mjcf-mesh")) {
+         mConfig["MjcfMesh"] = "1";
+     }
+@@ -3347,6 +3412,50 @@ void setScriptArgv(const std::string& script)
+     }
+     PySys_SetObject("argv", argv.ptr());
+ }
++
++bool isScriptFile(const Base::FileInfo& file)
++{
++    return file.hasExtension("py") || file.hasExtension("fcmacro") || file.hasExtension("fcscript");
++}
++
++// Why a .FCStd cannot be opened when it is not one at all (a FCStd is a zip archive): said instead of
++// "basic_ios::clear: iostream error" (trial report 2026-12, N2); "" when it starts like a zip
++std::string notADocument(const Base::FileInfo& file)
++{
++    std::ifstream in(file.filePath(), std::ios::binary);
++    char head[4] = {};
++    in.read(head, sizeof(head));
++    if (in.gcount() == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4) {
++        return {};
++    }
++    return in.gcount() == 0 ? "the file is empty" : "not a FreeCAD document (a .FCStd is a zip archive; this file is not one)";
++}
++
++// Run Module.cli_main() for an option (--design-check, --render...). An error the user can cause
++// (a file not found or not readable, JSON that is not valid, a wrong name refused with its reason:
++// OSError, ValueError, RuntimeError) is said in one line, without the traceback (it was printed
++// twice, as "<class 'OSError'>: ...", and the sentence again; trial report 2026-12, N9-N12), and
++// ends in SystemExit(1). Other errors (a bug) keep their traceback.
++void runCliMain(const char* module)
++{
++    std::string code = std::string("def _fc_cli_main():\n"
++                                   "    import FreeCAD\n"
++                                   "    import ") + module + "\n"
++        "    try:\n"
++        "        " + module + ".cli_main()\n"
++        "    except (OSError, ValueError, RuntimeError) as e:\n"
++        "        if isinstance(e, OSError) and e.filename:\n"
++        "            msg = '%s: %s' % (e.filename, e.strerror or e)\n"
++        "        else:\n"
++        "            msg = str(e).strip() or type(e).__name__\n"
++        "        FreeCAD.Console.PrintError(msg + '\\n')\n"
++        "        raise SystemExit(1)\n"
++        "try:\n"
++        "    _fc_cli_main()\n"
++        "finally:\n"
++        "    del _fc_cli_main\n";
++    Base::Interpreter().runString(code.c_str());
++}
+ }  // namespace
+ 
+ std::list<std::string> Application::processFiles(const std::list<std::string>& files)
+@@ -3386,13 +3495,18 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+             }
+             continue;
+         }
+-        if (file.hasExtension("py") || file.hasExtension("fcmacro") || file.hasExtension("fcscript")) {
++        if (isScriptFile(file)) {
+             sawScript = true;
+         }
+ 
+         try {
+             if (file.hasExtension("fcstd") || file.hasExtension("fcbak")
+                 || file.hasExtension("std")) {
++                const std::string why = notADocument(file);
++                if (!why.empty()) {
++                    Base::Console().error("Could not open {}: {}\n", it, why);
++                    continue;
++                }
+                 // try to open
+                 Application::_pcSingleton->openDocument(file.filePath().c_str());
+                 processed.push_back(it);
+@@ -3434,10 +3548,20 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+             throw; // re-throw to main() function
+         }
+         catch (const Base::PyException& e) {
+-            reportScriptError(file.filePath(), e);
++            if (isScriptFile(file)) {
++                reportScriptError(file.filePath(), e);
++            }
++            else {  // a document or a file to import: the reason, not the importer's traceback
++                Base::Console().error("Could not open {}: {}\n", it, e.what());
++            }
+         }
+         catch (const Base::Exception& e) {
+-            Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
++            if (isScriptFile(file)) {
++                Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
++            }
++            else {
++                Base::Console().error("Could not open {}: {}\n", it, e.what());
++            }
+         }
+         catch (const Py::Exception&) {
+             // a Python error raised through PyCXX: report it with its message and traceback
+@@ -3445,7 +3569,15 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+             reportScriptError(file.filePath(), Base::PyException());
+         }
+         catch (const std::exception& e) {
+-            Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
++            if (isScriptFile(file)) {
++                Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
++            }
++            else if (std::string(e.what()).find("iostream") != std::string::npos) {
++                Base::Console().error("Could not open {}: the file is damaged or cut short ({})\n", it, e.what());
++            }
++            else {
++                Base::Console().error("Could not open {}: {}\n", it, e.what());
++            }
+         }
+         catch (...) {
+             Base::Console().error("Unknown exception while processing file: {} \n", file.filePath());
+@@ -3526,6 +3658,32 @@ void Application::processCmdLineFiles()
+         }
+     }
+     else {
++        // The checks and exports work on one model: with several, only the last was checked or
++        // written and the others were left out without a word (trial report 2026-12, N4). Said
++        // before anything is opened; run the command once a file
++        static const char* oneModelKeys[] = {"DesignCheck", "RenderFile", "RenderList", "InterferenceReport",
++                                             "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
++                                             "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile"};
++        const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
++                                       [](const char* key) { return mConfig.contains(key); });
++        std::vector<std::string> models;
++        for (const auto& file : files) {
++            if (!isScriptFile(Base::FileInfo(file))) {
++                models.push_back(file);
++            }
++        }
++        if (asked && models.size() > 1 && mConfig["RunMode"] == "Exit") {
++            std::string names;
++            for (const auto& m : models) {
++                names += (names.empty() ? "" : ", ") + m;
++            }
++            Base::Console().error("One model at a time: {} files were given ({}); run the command once for "
++                                  "each file (a shell loop: for f in *.FCStd; do ...; done)\n",
++                                  models.size(), names);
++            Base::PyGILStateLocker lock;
++            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
++            throw Base::SystemExitException();
++        }
+         const std::list<std::string> processed = processFiles(files);
+         if (files.empty()) {
+             if (mConfig["RunMode"] == "Exit")
+@@ -3539,10 +3697,11 @@ void Application::processCmdLineFiles()
+         }
+         // A file that does not exist ends the run there, after its "No such file": the checks
+         // and exports asked for after it said "no document is open" with a traceback instead of
+-        // the cause (trial report 2026-12-05, F4)
++        // the cause (trial report 2026-12-05, F4). So does a model that could not be opened, after
++        // its "Could not open" (N2); a script that failed does not (the run goes on as before)
+         if (mConfig["RunMode"] == "Exit"
+             && std::any_of(failed.begin(), failed.end(), [](const std::string& f) {
+-                   return !Base::FileInfo(f).exists();
++                   return !Base::FileInfo(f).exists() || !isScriptFile(Base::FileInfo(f));
+                })) {
+             Base::PyGILStateLocker lock;
+             PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+@@ -3579,14 +3738,32 @@ void Application::processCmdLineFiles()
+             try {
+                 Base::Interpreter().loadModule(mod.c_str());
+                 Base::Interpreter().runStringArg("import %s", mod.c_str());
+-                Base::Interpreter().runStringArg("%s.export(App.ActiveDocument.Objects, '%s')",
+-                                                 mod.c_str(), output.c_str());
++                // evaluated, not run: an error is said once, in the "Export failed" line below,
++                // not first with its traceback (a DWG with nothing to write; trial report 2026-12)
++                {
++                    Base::PyGILStateLocker lock;  // the result is released here
++                    Base::Interpreter().runStringObject(
++                        (mod + ".export(App.ActiveDocument.Objects, '" + output + "')").c_str());
++                }
+                 exported = fs::exists(target, ec)
+                     && (!existedBefore || fs::last_write_time(target, ec) != timeBefore);
+                 if (!exported) {
+                     reasons += "\n  " + mod + ": the file was not written";
+                 }
+             }
++            catch (const Base::SystemExitException&) {
++                throw;
++            }
++            catch (const Base::PyException& e) {
++                const std::string type = e.getErrorType();
++                for (const char* bug : {"TypeError", "AttributeError", "NameError", "KeyError", "IndexError"}) {
++                    if (type.find(bug) != std::string::npos) {
++                        reportScriptError(mod, e);  // a bug in the exporter: its traceback
++                        break;
++                    }
++                }
++                reasons += "\n  " + mod + ": " + e.what();
++            }
+             catch (const Base::Exception& e) {
+                 reasons += "\n  " + mod + ": " + e.what();
+             }
+@@ -3627,7 +3804,7 @@ void Application::processCmdLineFiles()
+ 
+     if (cfg.contains("DesignCheck")) {
+         try {
+-            Base::Interpreter().runString("import DesignCheck\nDesignCheck.cli_main()\n");
++            runCliMain("DesignCheck");
+         }
+         catch (const Base::SystemExitException&) {
+             failed.emplace_back("--design-check");
+@@ -3643,7 +3820,10 @@ void Application::processCmdLineFiles()
+ 
+     if (cfg.contains("ExportPlates")) {
+         try {
+-            Base::Interpreter().runString("import PlateCut\nPlateCut.cli_main()\n");
++            runCliMain("PlateCut");
++        }
++        catch (const Base::SystemExitException&) {
++            failed.emplace_back("--export-plates");
+         }
+         catch (const Base::PyException& e) {
+             reportScriptError("PlateCut", e);
+@@ -3656,7 +3836,10 @@ void Application::processCmdLineFiles()
+ 
+     if (cfg.contains("ExportMjcf")) {
+         try {
+-            Base::Interpreter().runString("import MjcfExport\nMjcfExport.cli_main()\n");
++            runCliMain("MjcfExport");
++        }
++        catch (const Base::SystemExitException&) {
++            failed.emplace_back("--export-mjcf");
+         }
+         catch (const Base::PyException& e) {
+             reportScriptError("MjcfExport", e);
+@@ -3681,7 +3864,7 @@ void Application::processCmdLineFiles()
+             return cfg.contains(key);
+         })) {
+         try {
+-            Base::Interpreter().runString("import PartViews\nPartViews.cli_main()");
++            runCliMain("PartViews");
+         }
+         catch (const Base::SystemExitException&) {
+             failed.emplace_back("PartViews");  // it has said why (a wrong output name)
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index b879c5e11..8a23db770 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1326,7 +1326,10 @@ def render_many(doc, spec, **base):
+ 
+     if isinstance(spec, str):
+         with open(spec, encoding="utf-8-sig") as f:
+-            entries = json.load(f)
++            try:
++                entries = json.load(f)
++            except ValueError as e:
++                raise ValueError("%s is not valid JSON: %s" % (spec, e)) from None
+         here = os.path.dirname(os.path.abspath(spec))
+     else:
+         entries, here = spec, os.getcwd()
+@@ -1394,6 +1397,26 @@ def _check_extensions():
+         sys.exit(1)
+ 
+ 
++class _OptionErrors:
++    """with _OptionErrors("--render", path): an error said as "--render: ..." in one line (the
++    caller prints RuntimeError without a traceback; trial report 2026-12, N10-N12)"""
++
++    def __init__(self, option, path):
++        self.option, self.path = option, path
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, kind, e, tb):
++        if e is None or not isinstance(e, (OSError, ValueError, RuntimeError)):
++            return False
++        if isinstance(e, OSError) and e.strerror:
++            msg = "cannot write %s: %s" % (e.filename or self.path, e.strerror)
++        else:
++            msg = str(e).strip() or type(e).__name__
++        raise RuntimeError(msg if msg.startswith("--") else "%s: %s" % (self.option, msg)) from None
++
++
+ def cli_main():
+     """Run the command line options of this module (see the module docstring)."""
+     doc = App.ActiveDocument
+@@ -1410,14 +1433,16 @@ def cli_main():
+     png = _config("RenderFile")
+     render_list = _config("RenderList")
+     if render_list:
+-        for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
+-                               colors=colors, **view_kw):  # fmt: skip
+-            print("Wrote %s" % out)
++        with _OptionErrors("--render-list", render_list):
++            for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
++                                   colors=colors, **view_kw):  # fmt: skip
++                print("Wrote %s" % out)
+     if png:
+         views = [_view_arg(v) for v in _split_views(view)]
+-        for out in render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
+-                          deflection=deflection, colors=colors, **view_kw):  # fmt: skip
+-            print("Wrote %s" % out)
++        with _OptionErrors("--render", png):
++            for out in render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
++                              deflection=deflection, colors=colors, **view_kw):  # fmt: skip
++                print("Wrote %s" % out)
+     svg = _config("ExportSvg")
+     poly = _config("ExportPolygons")
+     pptx = _config("ExportPptx")
+@@ -1435,30 +1460,35 @@ def cli_main():
+             return "%d faces, %d edges" % (len(data["faces"]), len(data["edges"]) if mode == "all" else 0)
+ 
+         if svg:
+-            export_svg(path=svg, data=data, edges=modes["svg"])
++            with _OptionErrors("--export-svg", svg):
++                export_svg(path=svg, data=data, edges=modes["svg"])
+             print("Wrote %s (%s)" % (svg, counts(modes["svg"])))
+         if poly:
+-            export_polygons(path=poly, data=data, edges=modes["poly"])
++            with _OptionErrors("--export-polygons", poly):
++                export_polygons(path=poly, data=data, edges=modes["poly"])
+             print("Wrote %s (%s)" % (poly, counts(modes["poly"])))
+         if pptx:
+-            export_pptx(path=pptx, data=data, edges=modes["pptx"])
++            with _OptionErrors("--export-pptx", pptx):
++                export_pptx(path=pptx, data=data, edges=modes["pptx"])
+             print("Wrote %s (edges: %s)" % (pptx, modes["pptx"]))
+     web = _config("ExportWeb")
+     if web:
+         import PartWebView
+ 
+         split = lambda v: [x.strip() for x in (v or "").split(",") if x.strip()]  # noqa: E731
+-        PartWebView.export(doc, web, deflection=deflection, exclude=split(_config("WebExclude")),
+-                           simplify=split(_config("WebSimplify")), colors=colors)  # fmt: skip
++        with _OptionErrors("--export-web", web):
++            PartWebView.export(doc, web, deflection=deflection, exclude=split(_config("WebExclude")),
++                               simplify=split(_config("WebSimplify")), colors=colors)  # fmt: skip
+         print("Wrote %s" % web)
+     drawings = _config("ExportDrawings")
+     if drawings:
+         import DrawingPdf
+ 
+         width = _config("DrawingLineWidth")
+-        for name in DrawingPdf.export(doc, drawings, line_width=float(width) if width else None,
+-                                      check_layout=bool(_config("DrawingCheckLayout"))):  # fmt: skip
+-            print("Wrote %s" % name)
++        with _OptionErrors("--export-drawings", drawings):
++            for name in DrawingPdf.export(doc, drawings, line_width=float(width) if width else None,
++                                          check_layout=bool(_config("DrawingCheckLayout"))):  # fmt: skip
++                print("Wrote %s" % name)
+     report = _config("InterferenceReport")
+     if report:
+         found, st = interference(doc, stats=True)
+-- 
+2.43.0
+

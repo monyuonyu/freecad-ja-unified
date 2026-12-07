@@ -1,0 +1,416 @@
+From 859f1191314a78af89f0943c566a85b3e958e4ee Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 7 Dec 2026 13:00:53 +0900
+Subject: [PATCH 461/464] DesignCheck: a shape not read from the file is an
+ error; floating needs two parts, the floor holds
+
+From the trial report of 2026-12:
+- A FCStd cut short or damaged opens, but a part whose BRep could not be read has no
+  shape and was counted as neither overlapping nor floating: 0 issues, exit code 0.
+  shapes_not_loaded(doc) compares the empty shapes with the entries of the file (read
+  from the local headers when the zip is cut short); each is an error
+  "shape_not_loaded" (one issue for more than 5).
+- Floating is not checked with fewer than two solid parts (said in not_checked), and
+  the lowest parts of the model stand on the floor: a part resting at the lowest Z
+  touching no other part is not "floating" (quieter, not noisier).
+- Issues.checks: each check run, the rules it covers and its seconds;
+  Issues.not_checked: the rules left out and why. CHECK_RULES maps checks to rules.
+- The command line's language without a saved preference follows LC_ALL,
+  LC_MESSAGES, LANG in that order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py                | 165 ++++++++++++++++--
+ .../Gui/Resources/translations/Unified_ja.ts  |  24 ++-
+ src/Mod/Unified/TestDesignCheck.py            |  84 +++++++++
+ 3 files changed, 259 insertions(+), 14 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 250a8a8a8..6e7db8e81 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -31,8 +31,12 @@ def _cli_translator():
+         return _translator[0]
+     import os
+     t = None
++    # the language chosen in the preferences (General > Language, saved as "Japanese"); if none was
++    # chosen, the system's, in the order of gettext: LC_ALL, LC_MESSAGES, LANG (LANG=C with
++    # LC_ALL=ja_JP.UTF-8 stayed in English)
+     lang = App.ParamGet("User parameter:BaseApp/Preferences/General").GetString("Language", "")
+-    code = {"Japanese": "ja"}.get(lang) or (os.environ.get("LANG", "")[:2] if not lang else "")
++    env = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), "")
++    code = {"Japanese": "ja"}.get(lang) or (env[:2] if not lang else "")
+     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "translations", "Unified_%s.qm" % code)
+     if code and os.path.exists(path):
+         try:
+@@ -62,6 +66,7 @@ DEFAULTS = {
+ 
+ # 規則の名前（一覧に出す）
+ RULES = {
++    "shape_not_loaded": QT_TRANSLATE_NOOP("DesignCheck", "Shape not read from the file"),
+     "feature_error": QT_TRANSLATE_NOOP("DesignCheck", "Step failed to compute"),
+     "invalid_shape": QT_TRANSLATE_NOOP("DesignCheck", "Broken shape"),
+     "split": QT_TRANSLATE_NOOP("DesignCheck", "Part split into pieces"),
+@@ -85,6 +90,20 @@ RULES = {
+ }
+ 
+ 
++# Which check function finds which rules (the JSON of --design-check says what was checked)
++CHECK_RULES = {
++    "loaded": ["shape_not_loaded"],
++    "features": ["feature_error"],
++    "bodies": ["empty_body", "unused_step"],
++    "hidden": ["hidden_skipped"],
++    "shapes": ["invalid_shape", "split", "not_solid", "tiny_edge"],
++    "sketches": ["sketch_conflict", "sketch_redundant", "sketch_malformed", "sketch_free"],
++    "drawings": ["drawing_dim", "drawing_view"],
++    "assemblies": ["joint_broken"],
++    "interference": ["interference", "interference_unchecked", "thread_fit", "thread_short", "floating"],
++}
++
++
+ class Issue:
+     def __init__(self, severity, rule, message, objects=(), location=None, fix=None):
+         self.severity = severity
+@@ -287,6 +306,104 @@ def _touching(solids, tol):
+     return len(seen) == n
+ 
+ 
++# ------------------------------------------------------------------ 読めなかった形
++def _zip_entries(path):
++    """{name: uncompressed size, or None when the entry is cut off} of the FCStd at path, and the
++    bytes of its Document.xml. A file cut short has no central directory for zipfile: its local
++    headers are read one after the other then (FreeCAD reads it the same way, so it opens)."""
++    import struct
++    import zipfile
++    import zlib
++
++    try:
++        with zipfile.ZipFile(path) as z:
++            sizes = {i.filename: i.file_size for i in z.infolist()}
++            return sizes, z.read("Document.xml") if "Document.xml" in sizes else b""
++    except (zipfile.BadZipFile, OSError, KeyError, zlib.error):
++        pass
++    with open(path, "rb") as f:
++        data = f.read()
++    sizes, xml, at = {}, b"", 0
++    while True:
++        at = data.find(b"PK\x03\x04", at)
++        if at < 0 or at + 30 > len(data):
++            break
++        _, _, flag, method, _, _, _, csize, usize, nlen, xlen = struct.unpack("<IHHHHHIIIHH", data[at:at + 30])
++        name = data[at + 30:at + 30 + nlen].decode("utf-8", "replace")
++        start = at + 30 + nlen + xlen
++        whole = not flag & 8 and start + csize <= len(data)
++        sizes[name] = usize if whole else None
++        if name == "Document.xml" and whole:
++            raw = data[start:start + csize]
++            try:
++                xml = zlib.decompressobj(-15).decompress(raw) if method == 8 else raw
++            except zlib.error:
++                xml = b""
++        at = start + (csize if whole else 0) if start > at else at + 4
++    return sizes, xml
++
++
++def shapes_not_loaded(doc):
++    """The objects whose shape the file has but that came out empty when it was opened (a file cut
++    short, a damaged entry: "Failed to load BRep file" on the console, and the part then counted as
++    neither overlapping nor floating; trial report 2026-12). [object names]"""
++    import os
++
++    empty = []
++    for o in doc.Objects:
++        try:
++            if "Shape" in o.PropertiesList and o.getTypeIdOfProperty("Shape") == "Part::PropertyPartShape" \
++                    and o.Shape.isNull():
++                empty.append(o)
++        except Exception:
++            continue
++    path = getattr(doc, "FileName", "")
++    if not empty or not path or not os.path.isfile(path):
++        return []
++    try:
++        import xml.etree.ElementTree as ET
++
++        sizes, text = _zip_entries(path)
++        root = ET.fromstring(text)
++    except Exception:
++        return []
++    files = {}
++    for obj in root.iter("Object"):
++        name = obj.get("name")
++        for prop in obj.iter("Property"):
++            if prop.get("name") == "Shape":
++                part = prop.find("Part")
++                if part is not None and part.get("file"):
++                    files[name] = part.get("file")
++    out = []
++    for o in empty:
++        f = files.get(o.Name)
++        if f is None:
++            continue
++        size = sizes.get(f, None)
++        if size is None or size > 0:  # missing or cut off, or there but not read
++            out.append(o.Name)
++    return out
++
++
++def check_loaded(doc, issues, opt):
++    names = shapes_not_loaded(doc)
++    if not names:
++        return
++    labels = [doc.getObject(n).Label for n in names]
++    if len(names) <= 5:
++        for n, label in zip(names, labels):
++            issues.append(Issue(ERROR, "shape_not_loaded",
++                                translate("DesignCheck", "{0}: its shape could not be read from the file (the file is "
++                                          "damaged or cut short); not checked").format(label), [n]))  # fmt: skip
++    else:
++        issues.append(Issue(ERROR, "shape_not_loaded",
++                            translate("DesignCheck", "{0} shapes could not be read from the file (the file is damaged "
++                                      "or cut short); not checked: {1}").format(
++                                len(names), ", ".join(labels[:8]) + (" …" if len(names) > 8 else "")),
++                            names))  # fmt: skip
++
++
+ def check_features(doc, issues, opt):
+     for o in doc.Objects:
+         try:
+@@ -842,7 +959,16 @@ def iter_interference(doc, issues, opt, shapes):
+     shapes = {n: s for n, s in shapes.items() if s.Solids}   # 干渉と浮きは立体だけ
+     items = list(shapes.items())
+     need_touch = opt.get("floating", True) and len(shapes) >= 2
+-    touch = {n: False for n in shapes}
++    if opt.get("floating", True) and len(shapes) < 2:
++        # one part touches nothing by itself: not "floating" (trial report 2026-12, N6), said instead
++        opt.setdefault("not_checked", {})["floating"] = translate(
++            "DesignCheck", "fewer than two solid parts: there is nothing for a part to touch")
++    elif not opt.get("floating", True):
++        opt.setdefault("not_checked", {})["floating"] = "not asked for (floating=False)"
++    # The lowest parts of the model stand on the floor (z = the lowest point of all the solids): a
++    # part resting there is held, not floating, though it touches no other part (N7)
++    floor = min((s.BoundBox.ZMin for s in shapes.values()), default=0.0)
++    touch = {n: s.BoundBox.ZMin <= floor + opt["touch_mm"] for n, s in shapes.items()}
+     prepared = {}
+ 
+     def prep(n):
+@@ -961,7 +1087,8 @@ def iter_interference(doc, issues, opt, shapes):
+         for n, t in touch.items():
+             if not t:
+                 issues.append(Issue(INFO, "floating",
+-                                    translate("DesignCheck", "{0} touches no other part (floating?)").format(
++                                    translate("DesignCheck", "{0} touches no other part and is above the floor (the "
++                                              "lowest point of the model): floating?").format(
+                                         doc.getObject(n).Label),
+                                     [n], shapes[n].BoundBox.Center,
+                                     fix="snap" if _movable(doc.getObject(n)) else None))
+@@ -1509,6 +1636,7 @@ def skipped_parts(doc):
+     (a mesh in the JSON neither as checked nor as left out could not be told from "no overlap")"""
+     found = parts(doc)
+     out = []
++    lost = None
+     for o in doc.Objects:
+         if o.Name in found or not _visible(o):
+             continue
+@@ -1522,7 +1650,9 @@ def skipped_parts(doc):
+                 and not o.isDerivedFrom("Part::Part2DObject") and not o.isDerivedFrom("Part::Datum"):
+             s = _global_shape(o)
+             if s is None or s.isNull():
+-                why = "no shape"
++                if lost is None:
++                    lost = set(shapes_not_loaded(doc))
++                why = "its shape could not be read from the file" if o.Name in lost else "no shape"
+             elif not s.Faces:
+                 why = "lines only, no faces"
+         if why:
+@@ -1575,8 +1705,11 @@ def _is_ignored(doc, issue):
+ 
+ 
+ class Issues(list):
+-    """検査の結果（Issue のリスト）。ignored は「わざと」として無視した指摘の数"""
++    """検査の結果（Issue のリスト）。ignored は「わざと」として無視した指摘の数。
++    checks は調べた検査ごとの {"check", "rules", "seconds"}、not_checked は調べなかった規則と理由"""
+     ignored = 0
++    checks = ()
++    not_checked = ()
+ 
+ 
+ def run(doc=None, **options):
+@@ -1594,21 +1727,29 @@ def iter_run(doc=None, **options):
+     if doc is None:
+         yield Issues()
+         return
++    import time
++
+     opt = dict(DEFAULTS, **options)
+     issues = []
++    checks = []
+     yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
+     shapes = parts(doc)
+-    check_features(doc, issues, opt)
+-    check_bodies(doc, issues, opt)
+-    check_hidden(doc, issues, opt)
+-    check_shapes(doc, issues, opt, shapes)
+-    check_sketches(doc, issues, opt)
+-    check_drawings(doc, issues, opt)
+-    check_assemblies(doc, issues, opt)
++    for name, check in (("loaded", check_loaded), ("features", check_features), ("bodies", check_bodies),
++                        ("hidden", check_hidden), ("shapes", lambda d, i, o: check_shapes(d, i, o, shapes)),
++                        ("sketches", check_sketches), ("drawings", check_drawings),
++                        ("assemblies", check_assemblies)):  # fmt: skip
++        start = time.perf_counter()
++        check(doc, issues, opt)
++        checks.append({"check": name, "rules": CHECK_RULES[name], "seconds": round(time.perf_counter() - start, 3)})
++    start = time.perf_counter()
+     yield from iter_interference(doc, issues, opt, shapes)
++    rules = [r for r in CHECK_RULES["interference"] if r != "floating" or "floating" not in opt.get("not_checked", {})]
++    checks.append({"check": "interference", "rules": rules, "seconds": round(time.perf_counter() - start, 3)})
+     kept = Issues(i for i in issues if not _is_ignored(doc, i))
+     kept.ignored = len(issues) - len(kept) + opt.get("allowed_pairs", 0)
+     kept.sort(key=lambda i: ORDER[i.severity])
++    kept.checks = checks
++    kept.not_checked = [{"rule": r, "why": why} for r, why in opt.get("not_checked", {}).items()]
+     yield kept
+ 
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 8b00a0bd0..2a2fab025 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -424,6 +424,26 @@
+ </context>
+ <context>
+     <name>DesignCheck</name>
++    <message>
++        <source>Shape not read from the file</source>
++        <translation>ファイルから読めなかった形</translation>
++    </message>
++    <message>
++        <source>{0}: its shape could not be read from the file (the file is damaged or cut short); not checked</source>
++        <translation>{0}: 形をファイルから読めなかった（ファイルが壊れているか、途中で切れている）。検査していない</translation>
++    </message>
++    <message>
++        <source>{0} shapes could not be read from the file (the file is damaged or cut short); not checked: {1}</source>
++        <translation>{0} 個の形をファイルから読めなかった（ファイルが壊れているか、途中で切れている）。検査していない: {1}</translation>
++    </message>
++    <message>
++        <source>fewer than two solid parts: there is nothing for a part to touch</source>
++        <translation>立体の部品が 2 つ未満: 接する相手が無い</translation>
++    </message>
++    <message>
++        <source>not asked for (floating=False)</source>
++        <translation>頼まれていない（floating=False）</translation>
++    </message>
+     <message>
+         <source>Step failed to compute</source>
+         <translation>計算に失敗した手順</translation>
+@@ -533,8 +553,8 @@
+         <translation>{0} と {1} が {2:.1f} mm³ 重なっている</translation>
+     </message>
+     <message>
+-        <source>{0} touches no other part (floating?)</source>
+-        <translation>{0} がどの部品にも接していない（浮いていないか）</translation>
++        <source>{0} touches no other part and is above the floor (the lowest point of the model): floating?</source>
++        <translation>{0} がどの部品にも床（モデルのいちばん低い所）にも接していない（浮いていないか）</translation>
+     </message>
+     <message>
+         <source>{0} times: {1} ...</source>
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index f93eff681..588d5f562 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -340,6 +340,90 @@ class StopBackgroundTest(unittest.TestCase):
+         self.assertIn("r", done)  # returned, the pairs not done left out
+ 
+ 
++class DesignCheckTrialReportTest(unittest.TestCase):
++    """Trial report 2026-12: a shape not read from a damaged file, floating with one part or on the
++    floor, what was checked"""
++
++    def setUp(self):
++        DesignCheck._PAIR_CACHE.clear()
++        self.tmp = tempfile.mkdtemp()
++        self.docs = []
++
++    def tearDown(self):
++        for d in self.docs:
++            App.closeDocument(d.Name)
++        shutil.rmtree(self.tmp)
++
++    def new(self, name):
++        d = App.newDocument(name)
++        self.docs.append(d)
++        return d
++
++    def test_a_shape_not_read_from_a_file_cut_short_is_an_error(self):
++        d = self.new("whole")
++        d.addObject("Part::Feature", "A").Shape = Part.makeBox(10, 10, 10)
++        d.addObject("Part::Feature", "B").Shape = Part.makeBox(10, 10, 10, App.Vector(5, 5, 5))
++        d.recompute()
++        import CheckOnSave
++
++        CheckOnSave.set_enabled(False)
++        try:
++            path = os.path.join(self.tmp, "whole.FCStd")
++            d.saveAs(path)
++        finally:
++            CheckOnSave.set_enabled(True)
++        with open(path, "rb") as f:
++            data = f.read()
++        cut = os.path.join(self.tmp, "cut.FCStd")
++        # Document.xml whole, A's shape cut off in the middle, B's not there at all
++        start = data.index(b"A.Shape.brp") + 200
++        with open(cut, "wb") as f:
++            f.write(data[:start])
++        opened = App.openDocument(cut)
++        self.docs.append(opened)
++        self.assertEqual(sorted(DesignCheck.shapes_not_loaded(opened)), ["A", "B"])
++        issues = DesignCheck.run(opened)
++        lost = [i for i in issues if i.rule == "shape_not_loaded"]
++        self.assertEqual(sorted(n for i in lost for n in i.objects), ["A", "B"])
++        self.assertTrue(all(i.severity == DesignCheck.ERROR for i in lost))
++        # the whole file: nothing lost
++        self.assertEqual(DesignCheck.shapes_not_loaded(d), [])
++
++    def test_an_empty_shape_saved_empty_is_not_lost(self):
++        d = self.new("empty")
++        d.addObject("Part::Feature", "Nothing")
++        d.recompute()
++        path = os.path.join(self.tmp, "empty.FCStd")
++        d.saveAs(path)
++        self.assertEqual(DesignCheck.shapes_not_loaded(d), [])
++
++    def test_floating_needs_two_parts_and_the_floor_holds(self):
++        d = self.new("floor")
++        box(d, "Alone", 0, 0, 0)
++        d.recompute()
++        issues = DesignCheck.run(d)
++        self.assertFalse([i for i in issues if i.rule == "floating"])
++        self.assertEqual([n["rule"] for n in issues.not_checked], ["floating"])
++        box(d, "Beside", 30, 0, 0)    # on the floor too: held
++        box(d, "Up", 0, 0, 50)        # above it, touching nothing: floating
++        box(d, "OnTop", 30, 0, 10)    # on Beside: held
++        d.recompute()
++        DesignCheck._PAIR_CACHE.clear()
++        issues = DesignCheck.run(d)
++        self.assertEqual([i.objects for i in issues if i.rule == "floating"], [["Up"]])
++        self.assertEqual(list(issues.not_checked), [])
++
++    def test_the_checks_name_every_rule_once(self):
++        d = self.new("rules")
++        box(d, "A", 0, 0, 0)
++        d.recompute()
++        issues = DesignCheck.run(d)
++        names = [r for c in DesignCheck.CHECK_RULES.values() for r in c]
++        self.assertEqual(sorted(names), sorted(DesignCheck.RULES))
++        self.assertEqual([c["check"] for c in issues.checks], list(DesignCheck.CHECK_RULES))
++        self.assertTrue(all(c["seconds"] >= 0 for c in issues.checks))
++
++
+ class DesignCheckCommandLineTest(unittest.TestCase):
+     def test_design_check_interference(self):
+         import DrawingPdf
+-- 
+2.43.0
+

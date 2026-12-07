@@ -1,0 +1,192 @@
+From b21f010e366f1bfe36c9fe3e568cd0820687d275 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 7 Dec 2026 13:01:07 +0900
+Subject: [PATCH 462/464] DesignCheck: --design-check refuses an unknown check;
+ JSON to a file, --strict, what was checked
+
+From the trial report of 2026-12:
+- --design-check bogus ran the whole check (on some models: nothing found, exit 0).
+  A name other than all / interference / sweep is refused with the names; a word of
+  a rule ("screws") says which rule and that 'all' checks it.
+- --design-check-out report.json writes the JSON to the file (a line with the counts
+  on stdout); --strict also fails on a warning (interference: on an unchecked pair).
+- The JSON of 'all' has "checks" (each check, its rules, its seconds) and
+  "not_checked"; 'interference' has "not_loaded" (shapes not read from the file:
+  exit code 1) and says so in "skipped".
+- --ignore-pairs / --sweep files not found or not JSON: one line with the option
+  and the file (RuntimeError, printed without a traceback by the caller).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 100 +++++++++++++++++++++++------
+ src/Mod/Unified/TestDesignCheck.py |   5 ++
+ 2 files changed, 86 insertions(+), 19 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 6e7db8e81..cb320d370 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1786,28 +1786,86 @@ def grouped_dicts(issues, doc=None, most=5):
+     return out
+ 
+ 
++CLI_CHECKS = ("all", "interference", "sweep")
++
++
++def _unknown_check(what):
++    """The error for --design-check <what> when no check has that name: the names, and the check
++    that has a rule of that name or word in it ('screws': all, 'Screws in threaded holes')"""
++    word = what.lower().strip().rstrip("s")
++    rules = [r for r, title in RULES.items()
++             if word and (word in r or any(w.lower().rstrip("s") == word for w in title.split()))]  # fmt: skip
++    hint = ""
++    if rules:
++        hint = "; %s %s checked by 'all'" % (
++            ", ".join("%s (%s)" % (r, RULES[r]) for r in rules[:3]), "is" if len(rules) == 1 else "are")
++    return "--design-check: no check named '%s' (the checks: %s%s)" % (what, ", ".join(CLI_CHECKS), hint)
++
++
++def _read_json(path, option):
++    import json
++
++    try:
++        with open(path, encoding="utf-8-sig") as f:
++            return json.load(f)
++    except OSError as e:
++        raise RuntimeError("%s: cannot read %s: %s" % (option, path, e.strerror or e)) from None
++    except ValueError as e:
++        raise RuntimeError("%s: %s is not valid JSON: %s" % (option, path, e)) from None
++
++
+ def cli_main():
+-    """FreeCADCmd model.FCStd --design-check [interference|sweep] [--ignore-pairs pairs.txt]
+-    [--sweep motion.json]: the open document checked, the issues as JSON on stdout, exit code 1
+-    on an error (sweep: on a hit at any angle)"""
++    """FreeCADCmd model.FCStd --design-check [all|interference|sweep] [--ignore-pairs pairs.txt]
++    [--sweep motion.json] [--design-check-out report.json] [--strict]: the open document checked,
++    the issues as JSON on stdout (or in the file), exit code 1 on an error (--strict: also on a
++    warning; sweep: on a hit at any angle). A wrong name, a file that cannot be read: one line
++    (RuntimeError, said by the caller without a traceback) and exit code 1"""
+     import json
+     import sys
+     import time
+ 
++    what = App.ConfigGet("DesignCheck") or "all"
++    if what not in CLI_CHECKS:
++        raise RuntimeError(_unknown_check(what))
+     doc = App.ActiveDocument
+     if doc is None:
+         raise RuntimeError("--design-check: no document is open (give a .FCStd file)")
+     progress = App.ConfigGet("RenderProgress") == "1"
+-    doc.recompute()
+-    what = App.ConfigGet("DesignCheck") or "all"
++    strict = App.ConfigGet("DesignCheckStrict") == "1"
++    out_file = App.ConfigGet("DesignCheckOut")
+     pairs_file = App.ConfigGet("DesignCheckIgnorePairs")
+-    options = {"ignore_pairs": load_pairs(pairs_file)} if pairs_file else {}
++    if pairs_file:
++        try:
++            options = {"ignore_pairs": load_pairs(pairs_file)}
++        except OSError as e:
++            raise RuntimeError("--ignore-pairs: cannot read %s: %s" % (pairs_file, e.strerror or e)) from None
++    else:
++        options = {}
++    spec = None
+     if what == "sweep":
+         spec_file = App.ConfigGet("DesignCheckSweep")
+         if not spec_file:
+             raise RuntimeError("--design-check sweep: give the motion with --sweep motion.json")
+-        with open(spec_file, encoding="utf-8-sig") as f:
+-            spec = json.load(f)
++        spec = _read_json(spec_file, "--sweep")
++        if not isinstance(spec, dict):
++            raise RuntimeError("--sweep: %s is not a JSON object {\"moving\": ..., \"axis\": ...}" % spec_file)
++    doc.recompute()
++
++    def emit(data, line):
++        """The JSON on stdout, or in --design-check-out's file (then `line` on stdout)"""
++        text = json.dumps(data, ensure_ascii=False, indent=1, default=lambda v: list(v))
++        if out_file:
++            try:
++                with open(out_file, "w", encoding="utf-8") as f:
++                    f.write(text + "\n")
++            except OSError as e:
++                raise RuntimeError("--design-check-out: cannot write %s: %s" % (out_file, e.strerror or e)) from None
++            print("Wrote %s (%s)" % (out_file, line))
++        else:
++            print(text)
++        sys.stdout.flush()
++
++    if what == "sweep":
+         known = {"moving", "axis", "from", "to", "step", "carry", "joint"}
+         if set(spec) - known:
+             raise RuntimeError("--sweep: unknown keys %s (known: %s)" % (sorted(set(spec) - known), sorted(known)))
+@@ -1819,9 +1877,9 @@ def cli_main():
+                 raise RuntimeError("--sweep: no joint named %s" % name)
+             result = sweep_joint(joint, float(spec.get("from", 0)), float(spec.get("to", 360)),
+                                  float(spec.get("step", 10)), **options)  # fmt: skip
+-            print(json.dumps({"sweep": result}, ensure_ascii=False, indent=1, default=lambda v: list(v)))
+-            sys.stdout.flush()
+-            if [h for h in result["hits"] if sorted(h["names"]) not in result["always"]]:
++            hits = [h for h in result["hits"] if sorted(h["names"]) not in result["always"]]
++            emit({"sweep": result}, "%d hits" % len(hits))
++            if hits:
+                 sys.exit(1)
+             return
+         moving = spec.get("moving") or []
+@@ -1832,14 +1890,16 @@ def cli_main():
+             raise RuntimeError("--sweep: axis is [px, py, pz, dx, dy, dz] (a point and a direction)")
+         result = sweep(doc, moving, (axis[:3], axis[3:]), float(spec.get("from", 0)), float(spec.get("to", 90)),
+                        float(spec.get("step", 5)), carry=spec.get("carry"), **options)  # fmt: skip
+-        print(json.dumps({"sweep": result}, ensure_ascii=False, indent=1))
++        emit({"sweep": result}, "%d hits" % len(result["hits"]))
+         errors = bool(result["hits"])
+     elif what == "interference":
+         rep = interference_report(doc, options.get("ignore_pairs"))
+-        print(json.dumps({"interferences": rep["interferences"], "checked": rep["checked"],
+-                          "skipped": rep["skipped"], "allowed_pairs": rep["allowed_pairs"]},
+-                         ensure_ascii=False, indent=1, default=lambda v: list(v)))  # fmt: skip
+-        errors = rep["count"] > 0
++        lost = [doc.getObject(n).Label for n in shapes_not_loaded(doc)]
++        unchecked = sum(1 for f in rep["interferences"] if f["volume"] is None)
++        emit({"interferences": rep["interferences"], "checked": rep["checked"], "skipped": rep["skipped"],
++              "not_loaded": lost, "allowed_pairs": rep["allowed_pairs"]},
++             "%d overlaps%s" % (rep["count"], ", %d shapes not read from the file" % len(lost) if lost else ""))  # fmt: skip
++        errors = rep["count"] > 0 or bool(lost) or (strict and unchecked > 0)
+     else:
+         issues = Issues()
+         shown, last = None, 0.0
+@@ -1852,9 +1912,11 @@ def cli_main():
+                 sys.stderr.write("design-check: %s%s\n" % (step, r.message))
+                 sys.stderr.flush()
+                 shown, last = r.message, time.monotonic()
+-        print(json.dumps({"summary": summary(issues), "issues": grouped_dicts(issues, doc)},
+-                         ensure_ascii=False, indent=1))  # fmt: skip
+-        errors = bool(summary(issues)[ERROR])
++        counts = summary(issues)
++        emit({"summary": counts, "issues": grouped_dicts(issues, doc), "checks": list(issues.checks),
++              "not_checked": list(issues.not_checked)},
++             "%d errors, %d warnings, %d notes" % (counts[ERROR], counts[WARNING], counts[INFO]))  # fmt: skip
++        errors = bool(counts[ERROR]) or (strict and bool(counts[WARNING]))
+     sys.stdout.flush()
+     if errors:
+         sys.exit(1)
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 588d5f562..3f78bb83e 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -423,6 +423,11 @@ class DesignCheckTrialReportTest(unittest.TestCase):
+         self.assertEqual([c["check"] for c in issues.checks], list(DesignCheck.CHECK_RULES))
+         self.assertTrue(all(c["seconds"] >= 0 for c in issues.checks))
+ 
++    def test_an_unknown_check_lists_the_names(self):
++        msg = DesignCheck._unknown_check("bogus")
++        self.assertIn("all, interference, sweep", msg)
++        self.assertIn("thread_fit", DesignCheck._unknown_check("screws"))
++
+ 
+ class DesignCheckCommandLineTest(unittest.TestCase):
+     def test_design_check_interference(self):
+-- 
+2.43.0
+
