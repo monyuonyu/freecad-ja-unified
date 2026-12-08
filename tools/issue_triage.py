@@ -6,7 +6,7 @@ an issue wins). Writes docs/issue-triage/README.md from it.
 usage: issue_triage.py add '{"issue": 12345, ...}'   add (or update) one issue
        issue_triage.py render                         write README.md
 Fields: issue, title, area, date (examined), stage (選別 / 再現 / 修正 / 取り込み済み),
-verdict (取り込む / 見送り / 保留 / 本家で直っている), reason (日本語), version (the build checked),
+verdict (取り込む / 見送り / 保留 / 本家で直っている / うちで直っている), reason (日本語), version (the build checked),
 repro (a file in docs/issue-triage/repro, or ""), commit (the fix in unified-ui, or "")"""
 import json
 import os
@@ -15,7 +15,7 @@ import sys
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "issue-triage")
 LEDGER = os.path.join(HERE, "ledger.jsonl")
 FIELDS = ("issue", "title", "area", "date", "stage", "verdict", "reason", "version", "repro", "commit")
-VERDICTS = ("取り込む", "見送り", "保留", "本家で直っている")
+VERDICTS = ("取り込む", "見送り", "保留", "本家で直っている", "うちで直っている")
 
 
 def load():
@@ -52,7 +52,7 @@ def render():
         "取り込んだものも見送ったものも、全部その理由を残す（正本は `ledger.jsonl`、この表は `tools/issue_triage.py render` で作る）。",
         "再現は `repro/issue_<番号>.py`（REPRODUCED か NOT_REPRODUCED を出す）。中の `/home/...` は、issue の添付をダウンロードした手元の場所。",
         "",
-        "段階: 選別＝読んで決めた／再現＝この版で動かして決めた／修正＝直した。判定: 取り込む・見送り・保留・本家で直っている。",
+        "段階: 選別＝読んで決めた／再現＝この版で動かして決めた／修正＝直した。判定: 取り込む・見送り・保留・本家で直っている・うちで直っている（本家ではまだ起きるが、この改良版の前からのパッチで直っている）。",
         "",
         "見た issue: %d 件（%s）" % (len(rows), "、".join("%s %d" % (k, v) for k, v in count.items())),
         "",
