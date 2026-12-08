@@ -8,6 +8,15 @@
 import math
 import FreeCAD as App, FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
+import os, sys, builtins
+_log = open(os.environ["REPRO_LOG"], "w") if os.environ.get("REPRO_LOG") else None
+
+
+def print(*a, **k):
+    builtins.print(*a, **k)
+    sys.__stdout__.write(" ".join(str(x) for x in a) + "\n"); sys.__stdout__.flush()
+    if _log:
+        _log.write(" ".join(str(x) for x in a) + "\n"); _log.flush()
 
 
 def flush(ms):
