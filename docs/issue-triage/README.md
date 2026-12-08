@@ -8,6 +8,8 @@
 
 見た issue: 396 件（取り込む 62、見送り 238、保留 69、本家で直っている 23、うちで直っている 4）
 
+網羅: 2026-12-09 時点で本家に開いている issue 3565 件のうち 394 件を見た（残り 3171 件。続きは `.progress.json` の順）。
+
 | issue | 分野 | 判定 | 段階 | 理由 | 確かめた版 | 再現 | 修正 |
 |---|---|---|---|---|---|---|---|
 | [#15671](https://github.com/FreeCAD/FreeCAD/issues/15671) PartDesign: Sub-object(s) shape binder doesn't bind points of a sketch in some cases | PartDesign/Part | 取り込む | 修正 | SubShapeBinder は NeedSubElement で形を取るが、src/Mod/Part/App/PartFeature.cpp の Feature::simplifyCompound() は「ソリッド・面・辺・ワイヤなどがちょうど1つ」の複合を、他に何が入っていてもその1つに置き換えるため、線1本（または閉じたワイヤ1つ）＋点のスケッチでは点が捨てられていた。MakeFace のときは makeElementWires/makeElementFace でも点が落ちていた。バインダーだけ、単純化せずに形を取り、その1つが複合の面・辺・頂点を全部含むときだけ単純化する（simplifyCompound(shape, true)）ようにし、MakeFace では辺に乗らない頂点を結果の複合に戻す（オフセットのときは戻さない）。トリアージ案どおり simplifyCompound 自体を全体で直すと、実在のファイル（#18588 の InfinityAchse_002a、点を持つスケッチのヘリックスの Mirrored）の面が 58→57 に変わったので、他の機能が使う単純化は変えていない。点を持つスケッチがある手元の FCStd 54 個で前後を比べ（直す前を2回走らせ、berry-picker と test_Body_top_fillet は前どうしでも揺れるので除外）、変わったのは boolean-recompute-bug のバインダーがスケッチの点2つを持つようになっただけで、その上に作った物は同じ。試験 TestPartDesignApp TestSubShapeBinder.testBinderKeepsPointsOfSketch（0.9.14 で失敗、直した後は通る）。再現スクリプトは直す前（0.9.14）REPRODUCED、後 NOT_REPRODUCED。 | freecad-src 4d1d09498 | [issue_15671.py](repro/issue_15671.py) | 4d1d09498 |

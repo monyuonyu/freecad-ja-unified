@@ -40,6 +40,18 @@ def add(entry):
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def coverage(rows):
+    """「開いている M 件のうち N 件」: M と、その時点で開いていた番号は .progress.json（sweep のたびに gh で取り直す）。"""
+    prog = os.path.join(HERE, ".progress.json")
+    if not os.path.exists(prog):
+        return ""
+    p = json.load(open(prog, encoding="utf-8"))
+    opened = set(p.get("open", []))
+    seen = sum(1 for d in rows if int(d["issue"]) in opened)
+    return "網羅: %s 時点で本家に開いている issue %d 件のうち %d 件を見た（残り %d 件。続きは `.progress.json` の順）。" % (
+        p.get("open_as_of", "?"), len(opened), seen, len(opened) - seen)
+
+
 def render():
     rows = sorted(load().values(), key=lambda d: (VERDICTS.index(d.get("verdict", "保留")) if d.get("verdict") in VERDICTS else 9, int(d["issue"])))
     count = {}
@@ -55,6 +67,8 @@ def render():
         "段階: 選別＝読んで決めた／再現＝この版で動かして決めた／修正＝直した。判定: 取り込む・見送り・保留・本家で直っている・うちで直っている（本家ではまだ起きるが、この改良版の前からのパッチで直っている）。",
         "",
         "見た issue: %d 件（%s）" % (len(rows), "、".join("%s %d" % (k, v) for k, v in count.items())),
+        "",
+        coverage(rows),
         "",
         "| issue | 分野 | 判定 | 段階 | 理由 | 確かめた版 | 再現 | 修正 |",
         "|---|---|---|---|---|---|---|---|",
