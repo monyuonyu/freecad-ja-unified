@@ -1,9 +1,26 @@
 # 試用レポート（2026-12、Muse）への対応
 
 0.9.11 を試してもらったときの指摘と、それぞれにどうしたか。F1〜F7 は 2026-12-05 の最初のレポート（0.9.11 で対応）、
-N1〜N23 は 0.9.11 を試した 2 回目のレポート（0.9.12 で対応）。どの指摘も、直す前にこちらで再現を確かめた。
+N1〜N23 は 0.9.11 を試した 2 回目のレポート（0.9.12 で対応）、O1・O2 と P1〜P9 は 0.9.13〜0.9.15 を試した 3 回目のレポート
+（0.9.17 で対応）。どの指摘も、直す前にこちらで再現を確かめた。
 
 コミットは FreeCAD 本体（`unified-ui` ブランチ）のもの。試験は `tests/run.sh`（CLI）と `FreeCADCmd -t TestDesignCheck`。
+
+## 3 回目（O1・O2、P1〜P9、0.9.17）
+
+| # | 内容（短く） | 対応 | 理由・どう直したか | コミット |
+|---|---|---|---|---|
+| O1 | `--export-web /nonexistent/dir/a.html` は成功し、同じ場所への `--render` は失敗する。run.sh の検査が AppImage で落ち続ける | 直した（作る方に揃えた） | 無いフォルダを作るのはスクリプトに便利なので、作る方に揃えた: `--render`（`--render-list` の各絵も）・`--export-svg`・`--export-polygons`・`--export-pptx`・`--interference-report`・`--design-check-out`・`-o` も、`--export-web`・`--export-drawings`・`--export-plates`・`--export-mjcf` と同じく無いフォルダを作る。`-o` は書けなかったら作ったフォルダを消す。親がファイルなら「Not a directory」の 1 行（前は「File exists」）。こちらのソースのビルドで run.sh が通ったのは、ふつうの利用者では `/nonexistent` を作れず（Permission denied）`--export-web` も失敗していたため。評価の VM は root で動いていたらしく（レポートの K3 で tar が所有者を変えようとしたのは root で動くときだけ）、`/nonexistent` を作れて成功になった。run.sh の書けない場所は、root でも書けない `/proc/a.png` と「親がファイルのパス」に変えた | db46b78f7 |
+| O2 | DXF・DWG の書き出しで「ImpExpDxf - unknown curve type: 8」が 17〜40 回 | 直した | 8 は OpenCASCADE の GeomAbs_OtherCurve（3D の曲線を持たない辺）。正体は、球の極やフィレットの角にできる「つぶれた辺」（長さ 0 の点）で、描くものが無い。つぶれた辺は飛ばし、面の上にだけある曲線・双曲線・放物線・オフセット曲線は、楕円やスプラインを分割するときと同じ短い線（ポリライン）で書く。それでも書けない辺は、形ごとに数を 1 行で言う | 288014e03 |
+| P1 | `--sweep z:0:360` が「cannot read z:0:360: No such file」とだけ言う | 直した | ファイルが無く「軸:始め:終わり」の形なら、「--sweep は動きの JSON ファイルを取る」と例（`{"moving": ["Arm"], "axis": [...], ...}`）と `--help` の案内を 1 行で。なお、こちらの履歴では `--sweep` は最初から JSON ファイルで、`z:0:360` の書き方の版は無かった（だから「旧記法」とは言わず「ファイルではない」と言う） | 2391ad5d8 |
+| P2 | `--render --size abc` で Python の「invalid literal for int()」 | 直した | 描く前に確かめ、「--size: give the picture size in pixels as WxH or W (e.g. 1600x1200, or 800 for 800x600), not 'abc'」と `--section` のように受け付ける形を言う。0 以下・数が 3 つも同じ | a52a58b01 |
+| P3 | `--design-check interference` の JSON に浮き（floating）が無い。一覧では interference の規則に入っている | 直した（出す方に） | 浮きは interference の検査の中で計算しているので、一覧を直すのでなく、interference 単独でも `all` と同じく計算して出す方にした。重なり以外（浮き・ねじの 2 つ）を `all` と同じ形の `issues` に、`checks`・`not_checked` も付ける。終了コードも `all` と同じ: エラーで 1、警告は `--strict` で 1、情報（浮き）は 0。浮きを調べる分、interference 単独は少し重くなる | 83a0f6b5f |
+| P4 | フォルダを入力や `-o` に渡すと「File format not supported: /tmp 」（末尾に空白） | 直した | 「Could not open /tmp: it is a directory (give a model file in it)」「Cannot export to /tmp: it is a directory (give a file name, e.g. -o /tmp/model.step)」、終了コード 1。「File format not supported」の末尾の空白も消した | d414dfb19 |
+| P5 | 現場の DWG で「Converting: ['…/dxf2dwg', '/tmp/tmp…', …]」が通常の出力に出る | 直した | 変換のコマンドと、dxf2dwg 自身の「Reading DXF file /tmp/tmp…」「Writing DWG file …」はログ（`--write-log`・`--log-file`）だけに。変換が失敗したときは、エラーにコマンドと dxf2dwg の最後の行を付ける。`-v` のような詳しく出すスイッチは FreeCADCmd に無いので、ログを使う。DWG を読むときの「Converting:」「Conversion successful」も同じ | 0f8957aef |
+| P6 | ラベル「設備A」のグループが 2 つあると、片方の画層が「設備A001」 | 直した（判断の前提だけ違った） | 「設備A001」は内部名ではなく、FreeCAD が同じラベルの 2 つめに付けた番号（設定 DuplicateLabels が切りなら、ラベルを付けた時点で 設備A001 に変わる。内部名は別の G2 など）。画層はもともとラベルから作っていて、内部名は使っていない。利用者は両方を「設備A」と名付けたので、グループ・Draft の画層のラベルが「ほかのラベル＋数字 3 桁」（FreeCAD が付ける番号）なら、そのラベルの画層に入れ、知らせに「設備A001 -> 設備A」と書く。「棚2024」のような自分で付けた番号はそのまま。残る曖昧さ: 自分で「設備A」と「設備A001」を別物として名付けた場合も 1 つの画層になる | 4b3f01738 |
+| P7 | `--render-list` の無いファイルで「cannot write」 | 直した | 一覧の読み込みを別にして「--render-list: cannot read nope.json: …」 | ea864a2ea |
+| P8 | `--design-check` が検査の名前を 1 つしか受け付けない | 直した | `interference,sweep` のようにカンマで並べられる。名前ごとに今までと同じ 1 行で確かめ（「no check named 'bogus' (the checks: all, interference, sweep; several: interference,sweep)」）、順に 1 回ずつ走らせる。JSON は各検査の欄を並べ、`checks` に走らせたもの（sweep も）。どれかが失敗なら終了コード 1。`all` は interference を含むので、並べても 2 回は走らせない | 50dd9c85c |
+| P9 | `--render` が既存のファイルを黙って上書きする | 直した（言うだけ） | CLI の道具の常どおり上書きは続け、聞き返しはしない（スクリプトが止まる）。「Wrote a.png (replaced the file that was there)」と言う。`--render-list` の各絵・`--export-svg`・`--export-polygons`・`--export-pptx`・`--export-web` も同じ | 8ff3475c2 |
 
 ## 2 回目（N1〜N23、0.9.12）
 

@@ -51,7 +51,11 @@ out=$(timeout 60 "$CMD" < pipe_ng.py 2>&1); code=$?
 check "--output で変換できる"             0 - -                 -- "$CMD" in.step -o out.stl
 [ -s out.stl ] && ok "--output の出力ファイルがある" || ng "--output の出力ファイルがある" "out.stl が無い"
 check "--output の未対応形式は 1"         1 "not supported" -  -- "$CMD" in.step -o out.xyz123
-check "--output の書き込み失敗は 1"       1 "not written" -    -- "$CMD" in.step -o /nonexistent/dir/o.stl
+# 書けない場所: 親がファイルのパス。/nonexistent は root なら作れてしまう（試用レポート 2026-12 の O1: 評価の VM は root）
+echo "a file" > afile
+check "--output の書き込み失敗は 1"       1 "not written" -    -- "$CMD" in.step -o afile/dir/o.stl
+check "--output は無いフォルダを作る"     0 - -                -- "$CMD" in.step -o made/dir/o.stl
+[ -s made/dir/o.stl ] && ok "--output の無いフォルダの中に書く" || ng "--output の無いフォルダの中に書く" "made/dir/o.stl が無い"
 check "--help に使い方の例と終了コード"    0 "Exit status" -    -- "$CMD" --help
 ASM=$(ls "$(dirname "$CMD")"/../share/examples/AssemblyExample.FCStd "$(dirname "$CMD")"/../data/examples/AssemblyExample.FCStd 2>/dev/null | head -1)
 if [ -n "$ASM" ]; then
@@ -107,13 +111,28 @@ check "--sweep の無いファイルは 1 行"             1 "--sweep: cannot re
 echo '{bad' > bad.json
 check "--render-list の壊れた JSON は 1 行"       1 "--render-list: bad.json is not valid JSON" "Traceback" -- "$CMD" ov.FCStd --render-list bad.json
 check "--export-drawings に図面が無ければ 1 行"   1 "--export-drawings: No drawing page" "Traceback" -- "$CMD" ov.FCStd --export-drawings d.pdf
-out=$(timeout 120 "$CMD" ov.FCStd --render /nonexistent/a.png 2>&1); code=$?
+out=$(timeout 120 "$CMD" ov.FCStd --render /proc/a.png 2>&1); code=$?
 [ "$code" = 1 ] && [ "$(grep -c 'Cannot write' <<<"$out")" = 1 ] && ! grep -q "<class" <<<"$out" && ok "--render の書けない場所は 1 回だけ言う" || ng "--render の書けない場所は 1 回だけ言う" "code=$code $(tr '\n' '|' <<<"$out" | head -c 120)"
-check "--export-web の書けない場所は 1 行"        1 "--export-web: cannot write" "Traceback" -- "$CMD" ov.FCStd --export-web /nonexistent/a.html
+check "--render の親がファイルなら 1 行"          1 "--render: cannot write afile/a.png: Not a directory" "Traceback" -- "$CMD" ov.FCStd --render afile/a.png
+check "--export-web の書けない場所は 1 行"        1 "--export-web: cannot write" "Traceback" -- "$CMD" ov.FCStd --export-web afile/a.html
+check "--render は無いフォルダを作る（--export-web と同じ）" 0 "Wrote new/dir/a.png" - -- "$CMD" ov.FCStd --render new/dir/a.png
 check "DWG に書くものが無ければ 1"               1 "nothing to write" "Traceback" -- "$CMD" sheet.FCStd -o empty.dwg
 [ -e empty.dwg ] && ng "書くものが無い DWG は作らない" "empty.dwg がある" || ok "書くものが無い DWG は作らない"
-check "3D の DWG は上から見た平面図と言う"        0 "seen from the top" - -- "$CMD" ov.FCStd -o plan.dwg
+check "3D の DWG は上から見た平面図と言う"        0 "seen from the top" "Converting:" -- "$CMD" ov.FCStd -o plan.dwg
 check "--help に終了コードの表"                   0 "10  --check-update" - -- "$CMD" --help
+# 試用レポート（2026-12）の 3 回目（P1〜P9）: 旧記法の --sweep・--size・フォルダ・読めない一覧・検査の組み合わせ・上書き
+check "--sweep z:0:360 は JSON のファイルが要ると言う" 1 "--sweep takes a motion JSON file" "No such file" -- "$CMD" ov.FCStd --sweep z:0:360
+check "--size abc は受け付ける形を言う"            1 "--size: give the picture size in pixels as WxH or W" "invalid literal" -- "$CMD" ov.FCStd --render s.png --size abc
+check "フォルダを渡すと「ディレクトリ」と言う"       1 "it is a directory" "not supported" -- "$CMD" "$T"
+check "-o にフォルダを渡すと「ディレクトリ」と言う"  1 "Cannot export to $T: it is a directory" "not supported" -- "$CMD" ov.FCStd -o "$T"
+check "--render-list の無いファイルは「読めない」"   1 "--render-list: cannot read nope.json" "cannot write" -- "$CMD" ov.FCStd --render-list nope.json
+printf 'import FreeCAD as App\nd=App.newDocument("fl")\nd.addObject("Part::Box","A")\nb=d.addObject("Part::Box","B")\nb.Placement.Base=App.Vector(0,0,50)\nd.recompute()\nd.saveAs("fl.FCStd")\n' > fl.py
+timeout 60 "$CMD" --no-check-on-save fl.py >/dev/null 2>&1
+check "--design-check interference に浮きも出る"     0 '"rule": "floating"' - -- "$CMD" fl.FCStd --design-check interference
+check "--design-check は名前をカンマで並べられる"     0 '"check": "interference"' - -- "$CMD" floor.FCStd --design-check all,interference
+check "--design-check のカンマの中の知らない名前"    1 "no check named 'bogus'" "Traceback" -- "$CMD" floor.FCStd --design-check interference,bogus
+"$CMD" ov.FCStd --render again.png --size 120x90 >/dev/null 2>&1
+check "--render の上書きは Wrote の行で言う"         0 "Wrote again.png (replaced the file that was there)" - -- "$CMD" ov.FCStd --render again.png --size 120x90
 LCFG=$(mktemp -d)
 env XDG_CONFIG_HOME=$LCFG XDG_DATA_HOME=$LCFG LANG=C LC_ALL=C timeout 60 "$CMD" -c 'import FreeCAD as App; App.ParamGet("User parameter:BaseApp/Preferences/General").SetString("Language","Japanese")' >/dev/null 2>&1
 check "設定の言語が日本語なら LANG=C でも日本語"   1 "部品どうしの干渉" - -- env XDG_CONFIG_HOME=$LCFG XDG_DATA_HOME=$LCFG LANG=C LC_ALL=C "$CMD" ov.FCStd --design-check

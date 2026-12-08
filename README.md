@@ -412,6 +412,10 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 | [#34746](https://github.com/FreeCAD/FreeCAD/pull/34746) | TechDraw: ビューやページを消すと、ハッチや寸法が残る・ページの削除で落ちる（#33799） | ⏳ 審査中 |
 <!-- upstream-prs:end -->
 
+## 0.9.17 の変更
+
+- **試用レポート 2026-12 の 3 回目の指摘（O1・O2、P1〜P9）を直した**（一覧と判断の理由 → [docs/trial-report-2026-12.md](docs/trial-report-2026-12.md)）: 書き出し先の無いフォルダは `--render` も `-o` も作る（`--export-web` と同じに）。DXF・DWG の「unknown curve type: 8」の繰り返しをなくした（つぶれた辺は飛ばし、ほかの曲線は短い線で書く）。`--design-check interference` も浮きを出し、`interference,sweep` のように検査を並べられる。`--sweep z:0:360`・`--size abc`・フォルダの指定・読めない `--render-list` は何がいけないかを 1 行で。DWG の変換のコマンドは通常の出力に出さない。同じラベルのグループ（FreeCAD が 設備A001 と番号を付けたもの）は 1 つの画層に。上書きしたときは「Wrote …」の行で言う
+
 ## 0.9.16 の変更
 
 - **名前を freecad-plus に変えた**（KiCad の改良版 kicad-plus とそろえた）。設定・マクロ・アドオンの場所は `freecad-plus` になり、初めて起動したときに前の `FreeCAD-ja-unified` の中身をそこへコピーする（移動ではないので、前の版も自分の設定のまま動く。新しい場所が既にあれば何もしない）。AI の鍵も前の名前で保存したものを読んで新しい名前へ移す。Windows のインストール先は `freecad-plus 26.3`。リリースのタグは `ja-unified-` のまま
