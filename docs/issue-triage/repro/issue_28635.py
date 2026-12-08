@@ -64,4 +64,4 @@ try:
 except Exception as e:
     import traceback; traceback.print_exc(); res = "NOT_REPRODUCED (error: %s)" % e
 print(res, flush=True)
-QtCore.QTimer.singleShot(0, Gui.getMainWindow().close)
+os._exit(0)
