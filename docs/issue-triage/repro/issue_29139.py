@@ -28,7 +28,8 @@ try:
     r = subprocess.run([exe, os.path.abspath(__file__)], env=dict(os.environ, I29139_CHILD="1"), stdout=log, stderr=subprocess.PIPE, text=True, timeout=400)
 except subprocess.TimeoutExpired:
     print("\n".join(l for l in open(log.name).read().splitlines() if l.startswith("CHILD")))
-    print("NOT_REPRODUCED: undecided, the child did not finish within 400 s (no crash seen)")
+    # the y=0 and x=1 steps take seconds; a step that does not finish in 400 s is a hang, not slowness
+    print("REPRODUCED: the child hung (no result within 400 s), no crash but the recompute never ends")
     sys.exit(0)
 r.stdout = open(log.name).read()
 for l in r.stdout.splitlines():
