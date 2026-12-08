@@ -15,22 +15,22 @@ def attach(doc, body, support, option):
     datum.AttachmentSupport = support
     datum.MapMode = "FlatFace"
     doc.recompute()
-    def dismiss():
-        d = QtGui.QApplication.activeModalWidget()
-        if isinstance(d, QtGui.QMessageBox):
-            QtCore.QTimer.singleShot(0, d, QtCore.SLOT("accept()"))
-    def choose():
+    seen = []
+    def handle():
         d = QtGui.QApplication.activeModalWidget()
         if d is not None:
             b = d.findChild(QtGui.QRadioButton, option)
             if b is not None:
                 b.setChecked(True)
+            seen.append(type(d).__name__ + ":" + (d.windowTitle() or ""))
             QtCore.QTimer.singleShot(0, d, QtCore.SLOT("accept()"))
-            QtCore.QTimer.singleShot(500, dismiss)
+        if len(seen) < 6:
+            QtCore.QTimer.singleShot(300, handle)
+    QtCore.QTimer.singleShot(300, handle)
     Gui.getDocument(doc.Name).setEdit(datum.Name)
-    QtCore.QTimer.singleShot(500, choose)
     Gui.Control.activeTaskDialog().accept()
     doc.recompute()
+    out('  dialogs:', seen)
     return datum
 
 def case(option):
