@@ -8,8 +8,8 @@ FILE = os.path.join(os.environ.get("TRIAGE_DL", ""), "15353", "screen_bracket.FC
 doc = App.openDocument(FILE)
 for o in doc.Objects: o.touch()
 doc.recompute()
-# the attached file has 3 of the 4 circles of each sketch as construction (the reporter's workaround):
-# make every circle real again so that each hole has several circles, as in the report
+# in case the reporter left circles as construction (the workaround), make every circle real
+# (in the attached file each hole sketch has one circle: the case is two threaded holes)
 for sk in ("Sketch003", "Sketch004"):
     s = doc.getObject(sk)
     for i, g in enumerate(s.Geometry):
