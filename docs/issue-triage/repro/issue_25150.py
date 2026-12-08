@@ -26,8 +26,12 @@ for legacy in (False, True, "ctrl"):
         if not s.isNull(): bb.add(s.BoundBox)
     res[legacy] = bb
     print("legacy=%s expected XMin %.3f  reimported XMin %.3f" % (legacy, expected.XMin, bb.XMin))
-bad = [k for k, bb in res.items() if k != "ctrl" and abs(bb.XMin - expected.XMin) > 1e-6]
-if bad:
-    print("REPRODUCED: placement lost for legacy=%s" % bad)
+# The verdict is on the default exporter (ExportOCAF2, legacy=False). The legacy exporter
+# (ExportOCAF, "Use legacy exporter") sets the location on the root assembly, which STEP cannot
+# store; it is printed for information only (not fixed with #25150).
+if abs(res[True].XMin - expected.XMin) > 1e-6:
+    print("note: the legacy exporter still loses the placement (XMin %.3f)" % res[True].XMin)
+if abs(res[False].XMin - expected.XMin) > 1e-6:
+    print("REPRODUCED: placement lost by the default exporter (legacy=False)")
 else:
-    print("NOT_REPRODUCED: re-imported cube sits at x=50 with both exporters")
+    print("NOT_REPRODUCED: re-imported cube sits at x=50 with the default exporter")

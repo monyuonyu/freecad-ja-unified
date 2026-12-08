@@ -1,40 +1,50 @@
-# Issue 16257: Pad shows a flat "surface" artifact at certain Deviation/AngularDeflection.
-# Headless check: mesh each face like the view provider does (BRepMesh with the object's
-# Deviation-derived linear deflection and AngularDeflection) and compare mesh area with B-rep area per face.
-import FreeCAD as App, sys, math
-import MeshPart
-path = "/home/shota/upstream-prep/issue-pilot/dl/16257/t.zip"
-doc = App.openDocument(path)
-doc.recompute()
-pads = [o for o in doc.Objects if o.TypeId == "PartDesign::Pad"]
-print("pads:", [(p.Name, p.Label) for p in pads])
-bad = []
-for obj in [o for o in doc.Objects if o.TypeId in ("PartDesign::Body",)]:
-    s = obj.Shape
-    if s.isNull(): continue
-    # ViewProviderPartExt: deflection = Deviation/100 * (dx+dy+dz)/3 ... angular in degrees
-    vo_dev = 0.5; vo_ang = 28.5
+# Issue 16257: Pad shows a flat "surface" artifact (a square) at certain Deviation/AngularDeflection.
+# GUI (xvfb, run_gui.sh): read the triangles the Part view provider sends to Coin for Face1 of the Pad
+# (file's Deviation=1, AngularDeflection=10). BRepMesh leaves that ring face without triangles, and
+# ViewProviderPartExt fell back to Part::Tools::triangulationOfFace(), meant for infinite faces, which
+# meshes the surface over the face's whole UV box: 2 triangles, area 6561 (81x81) for a face of 485.28.
+# (The earlier headless version of this script meshed with MeshPart only and did not reach that code.)
+import os, sys, FreeCAD as App, FreeCADGui as Gui
+from PySide import QtCore
+OUT = os.environ.get("RLOG", "/tmp/issue_16257.log")
+LOG = open(OUT, "w")
+def log(*a):
+    LOG.write(" ".join(map(str, a)) + "\n"); LOG.flush()
+    print(*a)
+def run():
     try:
-        import xml.etree.ElementTree as ET, zipfile
-        gx = ET.fromstring(zipfile.ZipFile(path).read("GuiDocument.xml"))
-        for vp in gx.iter("ViewProvider"):
-            if vp.get("name") == obj.Name:
-                for p in vp.iter("Property"):
-                    if p.get("name") == "Deviation": vo_dev = float(p.find("Float").get("value"))
-                    if p.get("name") == "AngularDeflection": vo_ang = float(p.find("Float").get("value"))
-    except Exception as e:
-        print("could not read GuiDocument.xml:", e)
-    bb = s.BoundBox
-    lin = (bb.XLength + bb.YLength + bb.ZLength) / 300.0 * vo_dev
-    ang = math.radians(vo_ang)
-    print(obj.Name, "Deviation", vo_dev, "AngularDeflection", vo_ang, "lin", round(lin, 4))
-    whole = MeshPart.meshFromShape(Shape=s, LinearDeflection=lin, AngularDeflection=ang, Relative=False)
-    print("whole-shape mesh area", round(whole.Area, 3), "B-rep area", round(s.Area, 3))
-    if abs(whole.Area - s.Area) / s.Area > 0.05:
-        bad.append((obj.Name, "whole", round(s.Area, 3), round(whole.Area, 3)))
-    for i, f in enumerate(s.Faces):
-        m = MeshPart.meshFromShape(Shape=f, LinearDeflection=lin, AngularDeflection=ang, Relative=False)
-        if f.Area > 1e-9 and abs(m.Area - f.Area) / f.Area > 0.2:
-            bad.append((obj.Name, "Face%d" % (i+1), round(f.Area, 3), round(m.Area, 3), f.Surface.__class__.__name__))
-print("faces whose mesh area differs >20% from B-rep area:", bad)
-print("REPRODUCED (OCC BRepMesh leaves the bottom ring face Face1 empty at the file settings Deviation=1, AngularDeflection=10; finer settings mesh it fine)" if bad else "NOT_REPRODUCED (per-face meshing with the file's settings looks right; GUI tessellation path not exercised directly)")
+        from pivy import coin
+        doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/16257/t.zip"); doc.recompute()
+        Gui.updateGui()
+        bad = []
+        for o in doc.Objects:
+            if not o.TypeId.startswith("PartDesign::") or o.TypeId == "PartDesign::Body":
+                continue
+            vp = o.ViewObject
+            sa = coin.SoSearchAction(); sa.setType(coin.SoType.fromName("SoBrepFaceSet")); sa.setInterest(coin.SoSearchAction.ALL); sa.apply(vp.RootNode)
+            sb = coin.SoSearchAction(); sb.setType(coin.SoCoordinate3.getClassTypeId()); sb.setInterest(coin.SoSearchAction.ALL); sb.apply(vp.RootNode)
+            if not sa.getPaths().getLength() or not sb.getPaths().getLength():
+                continue
+            fs = sa.getPaths()[0].getTail(); co = sb.getPaths()[0].getTail()
+            pts = [App.Vector(*co.point[i].getValue()) for i in range(co.point.getNum())]
+            ci = [fs.coordIndex[i] for i in range(fs.coordIndex.getNum())]
+            pi = [fs.partIndex[i] for i in range(fs.partIndex.getNum())]
+            k0 = 0
+            for f, n in zip(o.Shape.Faces, pi):
+                area = 0.0
+                for k in range(k0, k0 + n):
+                    a, b, c = [pts[ci[4 * k + j]] for j in range(3)]
+                    area += (b - a).cross(c - a).Length / 2
+                k0 += n
+                if area > f.Area * 1.2:
+                    bad.append((o.Name, n, round(area, 3), round(f.Area, 3)))
+            log(o.Name, "Deviation", vp.Deviation, "AngularDeflection", vp.AngularDeflection,
+                "triangles per face", pi[:8])
+        log("faces drawn larger than the face (name, triangles, drawn area, face area):", bad)
+        log("REPRODUCED: a face is drawn as its whole bounding square" if bad else
+            "NOT_REPRODUCED: every face is drawn within its own area")
+    except Exception:
+        import traceback; log("ERROR", traceback.format_exc())
+    sys.stdout.flush()
+    os._exit(0)
+QtCore.QTimer.singleShot(2000, run)
