@@ -1,5 +1,6 @@
 # Issue 10411: an arc with a large radius (901 m) cannot be dragged: movePoint raises
 # "Not able to move point with the id and type: (0, 0)"
+# Edge drag (PointPos 0) fails for both radii in FreeCADCmd; the check is whether the 901 m arc behaves differently from the 1 m one.
 import FreeCAD, Part, Sketcher
 V = FreeCAD.Vector
 res = {}
