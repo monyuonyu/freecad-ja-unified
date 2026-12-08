@@ -1,0 +1,150 @@
+From fc0637e0fd6c09534edb89b791c27a0983df9f82 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 17:53:45 +0900
+Subject: [PATCH 490/501] App: apply the LCS placement to its axes and planes
+ in getSubObject (FreeCAD#22618)
+
+From AstoCAD f74978b94f4a3d8e6cf671161be125d74ef9a882 (LGPL-2.1).
+
+LocalCoordinateSystem::extensionGetSubObject() ignored its 'transform'
+argument, so the accumulated matrix of a sub path through an LCS never
+included the LCS placement. Since the attachment editor writes nested
+paths (Part, "LCS.Y_Axis."), a sketch attached to an axis of an LCS
+inside a Part was placed at the Part's position instead of the axis
+(100,0,0 instead of 100,50,7 in the test).
+
+The LCS placement is now applied when 'transform' is set, as
+GeoFeatureGroupExtension::extensionGetSubObject() does. Shape lookups
+that start at the LCS itself (Part::Feature::getTopoShape, the attacher
+with a direct LCS link) pass transform=false and add the top placement
+themselves, so they are unchanged. Body origins (App::Origin, an LCS
+with a fixed identity placement) give the same result as before.
+
+Objects attached through such a nested path move to the axis or plane
+on their next recompute. Among the local test files only one has an LCS
+with attachments, and it does not change.
+
+Tests: TestPartApp PartAttachNestedLCS.testAttachToAxisOfNestedLCS,
+Document DocumentBasicCases.testSubObjectOfNestedLCS (the previous
+build places the attachment at the Part).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Datums.cpp          |  7 ++++++-
+ src/Mod/Part/TestPartApp.py | 40 +++++++++++++++++++++++++++++++++++++
+ src/Mod/Test/Document.py    | 23 +++++++++++++++++++++
+ 3 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/src/App/Datums.cpp b/src/App/Datums.cpp
+index bbb6adb23..da91e3c98 100644
+--- a/src/App/Datums.cpp
++++ b/src/App/Datums.cpp
+@@ -365,7 +365,7 @@ bool LocalCoordinateSystem::extensionGetSubObject(DocumentObject*& ret,
+                                                                 const char* subname,
+                                                                 PyObject** pyobj,
+                                                                 Base::Matrix4D* mat,
+-                                                                bool,
++                                                                bool transform,
+                                                                 int depth) const
+ {
+     if (Base::Tools::isNullOrEmpty(subname)) {
+@@ -401,6 +401,11 @@ bool LocalCoordinateSystem::extensionGetSubObject(DocumentObject*& ret,
+         else {
+             subname = "";
+         }
++        // Like GeoFeatureGroupExtension, apply our own placement, otherwise an
++        // axis or plane of a nested LCS (e.g. "Part.LCS.Y_Axis.") ignores it.
++        if (mat && transform) {
++            *mat *= Placement.getValue().toMatrix();
++        }
+         ret = ret->getSubObject(subname, pyobj, mat, true, depth + 1);
+         return true;
+     }
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index a58ae9153..78a90aeda 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -1083,6 +1083,46 @@ class PartBOPTestContainer(unittest.TestCase):
+         FreeCAD.closeDocument(self.Doc.Name)
+ 
+ 
++class PartAttachNestedLCS(unittest.TestCase):
++    def setUp(self):
++        self.Doc = FreeCAD.newDocument()
++
++    def testAttachToAxisOfNestedLCS(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/22618
++        # Attaching to "Part.LCS.Y_Axis." must use the placement of the LCS,
++        # like attaching to a line at the same place does.
++        part = self.Doc.addObject("App::Part", "Part")
++        part.Placement.Base = FreeCAD.Vector(100, 0, 0)
++        lcs = self.Doc.addObject("Part::LocalCoordinateSystem", "LCS")
++        part.addObject(lcs)
++        lcs.Placement.Base = FreeCAD.Vector(0, 50, 7)
++        line = self.Doc.addObject("Part::Line", "Line")
++        line.X2 = line.Z2 = 0
++        line.Y2 = 10
++        part.addObject(line)
++        line.Placement.Base = FreeCAD.Vector(0, 50, 7)
++        self.Doc.recompute()
++        axis = [o for o in lcs.OriginFeatures if o.Role == "Y_Axis"][0]
++
++        shape = Part.getShape(part, "{}.{}.".format(lcs.Name, axis.Name), needSubElement=True)
++        self.assertAlmostEqual(shape.Placement.Base.distanceToPoint(FreeCAD.Vector(100, 50, 7)), 0)
++
++        def attached(support):
++            feat = self.Doc.addObject("Part::Feature", "Attached")
++            feat.addExtension("Part::AttachExtensionPython")
++            feat.AttachmentSupport = support
++            feat.MapMode = "NormalToEdge"
++            self.Doc.recompute()
++            return feat.Placement
++
++        onLine = attached([(part, "Line.Edge1")])
++        onAxis = attached([(part, "{}.{}.".format(lcs.Name, axis.Name))])
++        self.assertTrue(onAxis.isSame(onLine, 1e-7), "{} != {}".format(onAxis, onLine))
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.Doc.Name)
++
++
+ class BSplineCurve2d(unittest.TestCase):
+     def setUp(self):
+         vec2 = FreeCAD.Base.Vector2d
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index 2e8bbc597..1dd849e9d 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -376,6 +376,29 @@ class DocumentBasicCases(unittest.TestCase):
+             self.assertTrue(False)
+         del L2
+ 
++    def testSubObjectOfNestedLCS(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/22618
++        # The placement of an LCS must apply to its axes and planes.
++        part = self.Doc.addObject("App::Part", "Part")
++        part.Placement.Base = FreeCAD.Vector(100, 0, 0)
++        lcs = self.Doc.addObject("App::LocalCoordinateSystem", "LCS")
++        part.addObject(lcs)
++        lcs.Placement = FreeCAD.Placement(
++            FreeCAD.Vector(0, 50, 7), FreeCAD.Rotation(FreeCAD.Vector(0, 0, 1), 90)
++        )
++        self.Doc.recompute()
++        axis = [o for o in lcs.OriginFeatures if o.Role == "X_Axis"][0]
++
++        expected = part.Placement * lcs.Placement * axis.Placement
++        res = part.getSubObject("{}.{}.".format(lcs.Name, axis.Name), retType=3)
++        self.assertTrue(res.isSame(expected, 1e-9), str(res))
++
++        expected = lcs.Placement * axis.Placement
++        res = lcs.getSubObject(axis.Name + ".", retType=3)
++        self.assertTrue(res.isSame(expected, 1e-9), str(res))
++        res = lcs.getSubObject(axis.Name + ".", retType=3, transform=False)
++        self.assertTrue(res.isSame(axis.Placement, 1e-9), str(res))
++
+     def testSubObject(self):
+         obj = self.Doc.addObject("App::Origin", "Origin")
+         self.Doc.recompute()
+-- 
+2.43.0
+

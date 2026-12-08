@@ -1,0 +1,157 @@
+From 8918c30f0e9d8d9c914c7ee3c4082025fee73266 Mon Sep 17 00:00:00 2001
+From: Abhigyan Dey <vaderdarklord55@gmail.com>
+Date: Tue, 8 Dec 2026 16:54:17 +0900
+Subject: [PATCH 486/501] Part: the InertialCS symmetry warning names its
+ object (FreeCAD#19350)
+
+From the open upstream PR #34035.
+
+A coordinate system attached in Inertial CS mode to a symmetric shape
+(the top face of a box, for instance) logs "inertia tensor has axis of
+symmetry" on every recompute, without saying which object it is, so in
+a model with many attachments it cannot be traced back.
+
+AttachExtension::updateAttacherVals() now gives the attacher the label of
+its owner, and AttachEngine3D prints it in the warning:
+"...:InertialCS (LCS): inertia tensor has axis of symmetry...". The
+attachment itself is unchanged.
+
+Test: TestPartApp RegressionTests.test_issue_19350_inertial_cs_warning_names_object
+(the previous build prints the warning without the name).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/AttachExtension.cpp       |  6 ++++
+ src/Mod/Part/App/Attacher.cpp              | 11 +++++--
+ src/Mod/Part/App/Attacher.h                |  5 +++
+ src/Mod/Part/parttests/regression_tests.py | 38 ++++++++++++++++++++++
+ 4 files changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Part/App/AttachExtension.cpp b/src/Mod/Part/App/AttachExtension.cpp
+index b8243bf80..eabea4ec4 100644
+--- a/src/Mod/Part/App/AttachExtension.cpp
++++ b/src/Mod/Part/App/AttachExtension.cpp
+@@ -797,6 +797,12 @@ void AttachExtension::updateAttacherVals(bool base) const
+     if (!props.attachment) {
+         return;
+     }
++
++    auto* owner = getExtendedObject();
++    const char* rawName = owner ? owner->Label.getValue() : nullptr;
++    std::string owner_name = rawName ? rawName : std::string {};
++    attacher(base).setOwnerName(owner_name);
++
+     attacher(base).setUp(
+         *props.attachment,
+         eMapMode(props.mapMode->getValue()),
+diff --git a/src/Mod/Part/App/Attacher.cpp b/src/Mod/Part/App/Attacher.cpp
+index 5f0236988..128fa7c25 100644
+--- a/src/Mod/Part/App/Attacher.cpp
++++ b/src/Mod/Part/App/Attacher.cpp
+@@ -437,6 +437,7 @@ void AttachEngine::setUp(const AttachEngine& another)
+     this->surfU = another.surfU;
+     this->surfV = another.surfV;
+     this->attachmentOffset = another.attachmentOffset;
++    this->ownerName = another.ownerName;
+ }
+ 
+ void AttachEngine::setOffset(const Base::Placement& offset)
+@@ -444,6 +445,11 @@ void AttachEngine::setOffset(const Base::Placement& offset)
+     this->attachmentOffset = offset;
+ }
+ 
++void AttachEngine::setOwnerName(const std::string& owner_name)
++{
++    this->ownerName = owner_name;
++}
++
+ Base::Placement AttachEngine::placementFactory(
+     const gp_Dir& ZAxis,
+     gp_Vec XAxis,
+@@ -1617,8 +1623,9 @@ Base::Placement AttachEngine3D::_calculateAttachedPlacement(
+             }
+             if (pr.HasSymmetryAxis()) {
+                 Base::Console().warning(
+-                    "AttachEngine3D::calculateAttachedPlacement:InertialCS: inertia tensor has "
+-                    "axis of symmetry. Second and third axes of inertia are undefined.\n"
++                    "AttachEngine3D::calculateAttachedPlacement:InertialCS ({}): inertia tensor "
++                    "has axis of symmetry. Second and third axes of inertia are undefined.\n",
++                    ownerName
+                 );
+                 // find defined axis, and use it as Z axis
+                 // situation: we have two moments that are almost equal, and one
+diff --git a/src/Mod/Part/App/Attacher.h b/src/Mod/Part/App/Attacher.h
+index c59cb5759..f10d82e56 100644
+--- a/src/Mod/Part/App/Attacher.h
++++ b/src/Mod/Part/App/Attacher.h
+@@ -250,6 +250,8 @@ public:  // methods
+ 
+     void setOffset(const Base::Placement& offset);
+ 
++    void setOwnerName(const std::string& name);
++
+     virtual AttachEngine* copy() const = 0;
+ 
+     Base::Placement calculateAttachedPlacement(
+@@ -425,6 +427,9 @@ public:  // members
+     double precision = 1.0e-7;
+     Base::Placement attachmentOffset;
+ 
++    // Holds the name of engine owner object
++    std::string ownerName;
++
+     /**
+      * @brief modeEnabled is an indicator, whether some mode is ever suggested
+      * or not. Set to false to suppress suggesting some mode, like so:
+diff --git a/src/Mod/Part/parttests/regression_tests.py b/src/Mod/Part/parttests/regression_tests.py
+index eb7fc4ec8..0eeebf9f8 100644
+--- a/src/Mod/Part/parttests/regression_tests.py
++++ b/src/Mod/Part/parttests/regression_tests.py
+@@ -244,6 +244,44 @@ class RegressionTests(unittest.TestCase):
+             # AttacherEngine should show "Engine Plane" (not "Engine 3D")
+             self.assertEqual(attacher_engine, "Engine Plane")
+ 
++    def test_issue_19350_inertial_cs_warning_names_object(self):
++        """
++        19350: the InertialCS "axis of symmetry" warning did not say which object
++        raised it, so it could not be traced in a big model.
++        """
++        import tempfile
++
++        box = self.Doc.addObject("Part::Box", "Box")
++        self.Doc.recompute()
++        lcs = self.Doc.addObject("Part::LocalCoordinateSystem", "InertialLCS19350")
++        top = [
++            i + 1
++            for i, f in enumerate(box.Shape.Faces)
++            if abs(f.CenterOfMass.z - box.Height.Value) < 1e-6
++        ][0]
++        lcs.AttachmentSupport = [(box, "Face%d" % top)]
++        lcs.MapMode = "InertialCS"
++        fd, tmp = tempfile.mkstemp(suffix=".log")
++        saved = os.dup(1), os.dup(2)
++        try:
++            os.dup2(fd, 1)
++            os.dup2(fd, 2)
++            self.Doc.recompute()
++            FreeCAD.Console.PrintMessage("")
++        finally:
++            os.dup2(saved[0], 1)
++            os.dup2(saved[1], 2)
++            os.close(saved[0])
++            os.close(saved[1])
++            os.close(fd)
++        with open(tmp, encoding="utf-8", errors="replace") as f:
++            log = f.read()
++        os.remove(tmp)
++        lines = [l for l in log.splitlines() if "axis of symmetry" in l]
++        if not lines:
++            self.skipTest("console output is not written to stdout/stderr here")
++        self.assertTrue(all("InertialLCS19350" in l for l in lines), lines)
++
+     def test_issue_26815_refine_axis_parallel_spline(self):
+         """Refine must not fail on a cylindrical face bounded by a spline edge parallel to the
+         axis: its projected sample points give a null cross product, and the orientation check
+-- 
+2.43.0
+

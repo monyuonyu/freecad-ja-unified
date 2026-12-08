@@ -1,0 +1,180 @@
+From 926993b82487a1a38595a757987fc7b86dd7a3d8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 18:01:16 +0900
+Subject: [PATCH 498/501] PartDesign: a binder's face of a sketch faces the
+ sketch normal (FreeCAD#19012)
+
+Part Extrude along the normal of a SubShapeBinder of a sketch went the
+other way than Part Extrude of the sketch itself once the sketch was
+tilted by more than 45 degrees about X (46, 60, 120 degrees in the
+test). For a sketch, Extrusion::calculateShapeNormal() takes the
+sketch's Z axis; for the binder it takes the normal of the binder's
+face, and the binder made that face with the face maker alone, which
+chose the side of the plane from the edges.
+
+When a binder binds a single whole sketch (or other Part2DObject) and
+makes a face, it now passes the sketch's plane, in the coordinates of
+its result, to the face maker, so the face faces the sketch's normal,
+relative or not. New binders get _Version 4 for this; binders of
+existing documents keep their faces, so features built on them (an
+extrusion along the normal, a Pad of the binder) do not change. Among
+the local files with binders (20, all _Version 2) nothing changes.
+
+Test: TestPartDesignApp TestSubShapeBinder.testBinderFaceFacesSketchNormal
+(the previous build gives the opposite normal at 46, 60, 120 and 200
+degrees).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/ShapeBinder.cpp        | 38 ++++++++++++++++++-
+ .../PartDesignTests/TestShapeBinder.py        | 37 ++++++++++++++++++
+ 2 files changed, 73 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/PartDesign/App/ShapeBinder.cpp b/src/Mod/PartDesign/App/ShapeBinder.cpp
+index d10daa87a..2eb4d9b71 100644
+--- a/src/Mod/PartDesign/App/ShapeBinder.cpp
++++ b/src/Mod/PartDesign/App/ShapeBinder.cpp
+@@ -25,12 +25,14 @@
+ 
+ #include <gp_Lin.hxx>
+ #include <gp_Pln.hxx>
++#include <Precision.hxx>
+ #include <BRep_Builder.hxx>
+ #include <BRepBuilderAPI_MakeEdge.hxx>
+ #include <BRepBuilderAPI_MakeFace.hxx>
+ #include <BRepBuilderAPI_MakeVertex.hxx>
+ 
+ 
++#include <memory>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <boost/algorithm/string/predicate.hpp>
+@@ -41,6 +43,7 @@
+ #include <App/Link.h>
+ #include <App/Datums.h>
+ #include <App/ElementNamingUtils.h>
++#include <Mod/Part/App/Part2DObject.h>
+ #include <Mod/Part/App/TopoShape.h>
+ 
+ #include "ShapeBinder.h"
+@@ -472,7 +475,9 @@ void SubShapeBinder::setupObject()
+ {
+     // Version 3 marks binders that default to FaceMakerBuildFace when turning
+     // bound wires into faces. Older binders keep the previous face maker.
+-    _Version.setValue(3);
++    // Version 4 marks binders that make the face of a bound sketch on the
++    // sketch's plane, facing its normal (FreeCAD#19012).
++    _Version.setValue(4);
+     checkPropertyStatus();
+ }
+ 
+@@ -598,6 +603,8 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+     std::vector<Part::TopoShape> shapes;
+     std::vector<std::pair<int, int>> shapeOwners;
+     std::vector<const Base::Matrix4D*> shapeMats;
++    // whether each shape is a whole sketch (or other 2D object), see MakeFace below
++    std::vector<bool> shapeIs2D;
+ 
+     bool forced = (Shape.getValue().IsNull() || (options & UpdateForced)) ? true : false;
+     bool init = (!forced && (options & UpdateForced)) ? true : false;
+@@ -799,6 +806,10 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+                     shapes.push_back(shape);
+                     shapeOwners.emplace_back(sidx, subidx);
+                     shapeMats.push_back(&res.first->second);
++                    auto linked = obj->getLinkedObject(true);
++                    shapeIs2D.push_back(
++                        sub.empty() && linked && linked->isDerivedFrom<Part::Part2DObject>()
++                    );
+                 }
+             }
+             catch (Base::Exception& e) {
+@@ -873,6 +884,24 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+             }
+         }
+ 
++        // The plane of a single bound sketch, in the coordinates of the result: its local XY
++        // plane, placed like its shape
++        std::unique_ptr<gp_Pln> sketchPlane;
++        if (shapes.size() == 1 && shapeIs2D.front() && _Version.getValue() >= 4) {
++            Base::Matrix4D mat;
++            if (Relative.getValue()) {
++                mat = *shapeMats.front() * shapes.front().getTransform();
++            }
++            Base::Vector3d pos = mat * Base::Vector3d(0, 0, 0);
++            Base::Vector3d dir = mat * Base::Vector3d(0, 0, 1) - pos;
++            if (dir.Length() > Precision::Confusion()) {
++                sketchPlane = std::make_unique<gp_Pln>(
++                    gp_Pnt(pos.x, pos.y, pos.z),
++                    gp_Dir(dir.x, dir.y, dir.z)
++                );
++            }
++        }
++
+         if (shapes.size() == 1 && !Relative.getValue()) {
+             shapes.back().setPlacement(Base::Placement());
+         }
+@@ -932,7 +961,12 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+                     // silently changing their generated topology on reopen.
+                     const char* faceMaker = _Version.getValue() >= 3 ? "Part::FaceMakerBuildFace"
+                                                                      : nullptr;
+-                    result = result.makeElementFace(nullptr, faceMaker);
++                    // On the plane of a bound sketch, the face faces the sketch's normal, as
++                    // the sketch does (e.g. for Part Extrude along the normal). Without it the
++                    // face maker chose the side, which flipped once the sketch was tilted by
++                    // more than 45 degrees (FreeCAD#19012). Binders from older documents keep
++                    // their faces.
++                    result = result.makeElementFace(nullptr, faceMaker, sketchPlane.get());
+                 }
+                 catch (...) {
+                 }
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+index 051dc8eaa..2e4a1e142 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+@@ -63,6 +63,43 @@ class TestSubShapeBinder(unittest.TestCase):
+     def tearDown(self):
+         FreeCAD.closeDocument("PartDesignTestSubShapeBinder")
+ 
++    def testBinderFaceFacesSketchNormal(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/19012
++        # The face a binder makes of a sketch faces the sketch's normal, so that
++        # Part Extrude along the normal goes the same way for the binder as for
++        # the sketch. It flipped once the sketch was tilted by more than 45 degrees.
++        for angle in (30, 46, 60, 120, 200):
++            sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch%d" % angle)
++            sketch.Placement = FreeCAD.Placement(
++                FreeCAD.Vector(1, 2, 3), FreeCAD.Rotation(FreeCAD.Vector(1, 0, 0), angle)
++            )
++            pts = [Base.Vector(0, 0, 0), Base.Vector(20, 0, 0), Base.Vector(20, 10, 0), Base.Vector(0, 10, 0)]
++            for i in range(4):
++                sketch.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]))
++            normal = sketch.Placement.Rotation.multVec(FreeCAD.Vector(0, 0, 1))
++            for relative in (True, False):
++                binder = self.Doc.addObject("PartDesign::SubShapeBinder", "Binder")
++                binder.Relative = relative
++                binder.Support = [(sketch, ("",))]
++                extrude = self.Doc.addObject("Part::Extrusion", "Extrude")
++                extrude.Base = binder
++                extrude.DirMode = "Normal"
++                extrude.LengthFwd = 5
++                extrude.Solid = True
++                self.Doc.recompute()
++                msg = "angle %d, relative %s" % (angle, relative)
++                # a binder that is not relative holds the sketch in its own coordinates
++                expected = (
++                    normal
++                    if relative
++                    else binder.Placement.Rotation.multVec(FreeCAD.Vector(0, 0, 1))
++                )
++                self.assertEqual(len(binder.Shape.Faces), 1, msg)
++                face = binder.Shape.Faces[0]
++                self.assertAlmostEqual(face.normalAt(0, 0).dot(expected), 1, 6, msg)
++                self.assertAlmostEqual(extrude.Dir.dot(expected), 1, 6, msg)
++                self.assertAlmostEqual(extrude.Shape.Volume, 1000, 6, msg)
++
+     def testOffsetBinder(self):
+         # See PR 7445
+         body = self.Doc.addObject("PartDesign::Body", "Body")
+-- 
+2.43.0
+

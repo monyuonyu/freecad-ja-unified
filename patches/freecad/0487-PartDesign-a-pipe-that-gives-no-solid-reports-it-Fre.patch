@@ -1,0 +1,108 @@
+From df57c07f6a6229ba04b680f0653d0df20b8062ab Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 16:54:17 +0900
+Subject: [PATCH 487/501] PartDesign: a pipe that gives no solid reports it
+ (FreeCAD#21699)
+
+An AdditivePipe of a rounded rectangle along a path of straight lines
+with the Transformed transition left the Body empty, and the pipe
+reported no error. Along such a path the profile is swept through
+itself and OCCT gives a solid without volume (about 1e-11 mm3); fused
+with the Pad it gives an empty compound. getSolid() returns an empty
+compound as is, and execute() only checked for a null shape.
+
+The pipe now also fails with "Resulting shape is not a solid" when the
+result of the boolean has no solid, so the error is shown on the pipe
+instead of an empty Body. The pipe itself is not changed: with the
+Right corner or Round corner transition the same path gives a solid, as
+before.
+
+Test: TestPartDesignApp TestPipe.testPipeWithoutVolumeReportsError (the
+previous build leaves the pipe valid with no solid).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/FeaturePipe.cpp        |  6 ++-
+ .../PartDesign/PartDesignTests/TestPipe.py    | 49 +++++++++++++++++++
+ 2 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/PartDesign/App/FeaturePipe.cpp b/src/Mod/PartDesign/App/FeaturePipe.cpp
+index 3d80eac60..d4e4810e3 100644
+--- a/src/Mod/PartDesign/App/FeaturePipe.cpp
++++ b/src/Mod/PartDesign/App/FeaturePipe.cpp
+@@ -543,8 +543,10 @@ App::DocumentObjectExecReturn* Pipe::execute()
+         }
+ 
+         TopoShape solid = getSolid(boolOp);
+-        // lets check if the result is a solid
+-        if (solid.isNull()) {
++        // lets check if the result is a solid. A pipe that crosses itself can give a solid
++        // without volume, and the boolean then gives an empty compound: not a solid either
++        // (an empty Body with no error otherwise).
++        if (solid.isNull() || !solid.countSubShapes(TopAbs_SOLID)) {
+             return new App::DocumentObjectExecReturn(
+                 QT_TRANSLATE_NOOP("Exception", "Resulting shape is not a solid")
+             );
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestPipe.py b/src/Mod/PartDesign/PartDesignTests/TestPipe.py
+index f6e37168f..b52439adb 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestPipe.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestPipe.py
+@@ -94,6 +94,55 @@ class TestPipe(unittest.TestCase):
+         self.Doc.recompute()
+         self.assertAlmostEqual(self.SubtractivePipe.Shape.Volume, 100 - 3.14159265)
+ 
++    def testPipeWithoutVolumeReportsError(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/21699
++        # A pipe along straight segments with the Transformed transition crosses
++        # itself and gives a solid without volume. Fused with the Pad it gave an
++        # empty Body without any error; it must report that it is not a solid.
++        import math
++
++        V = App.Vector
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        ring = body.newObject("Sketcher::SketchObject", "Ring")
++        ring.addGeometry(Part.Circle(V(), V(0, 0, 1), 42.5))
++        ring.addGeometry(Part.Circle(V(), V(0, 0, 1), 26))
++        pad = body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = ring
++        pad.Length = 0.5
++        prof = body.newObject("Sketcher::SketchObject", "Profile")
++
++        def arc(center, start):
++            circle = Part.Circle(center, V(0, 0, 1), 1)
++            return Part.ArcOfCircle(circle, math.radians(start), math.radians(start + 90))
++
++        prof.addGeometry(Part.LineSegment(V(-40.5, 2, 0), V(-40.5, -2, 0)))
++        prof.addGeometry(arc(V(-39.5, -2, 0), 180))
++        prof.addGeometry(Part.LineSegment(V(-39.5, -3, 0), V(-31, -3, 0)))
++        prof.addGeometry(arc(V(-31, -2, 0), 270))
++        prof.addGeometry(Part.LineSegment(V(-30, -2, 0), V(-30, 2, 0)))
++        prof.addGeometry(arc(V(-31, 2, 0), 0))
++        prof.addGeometry(Part.LineSegment(V(-31, 3, 0), V(-39.5, 3, 0)))
++        prof.addGeometry(arc(V(-39.5, 2, 0), 90))
++        spine = body.newObject("Sketcher::SketchObject", "Spine")
++        spine.Placement = App.Placement(V(), App.Rotation(V(1, 0, 0), 90))
++        pts = [V(-35.25, 0, 0), V(-35.25, 75, 0), V(0, 175, 0), V(35.25, 75, 0), V(35.25, 0, 0)]
++        for i in range(4):
++            spine.addGeometry(Part.LineSegment(pts[i], pts[i + 1]))
++        pipe = body.newObject("PartDesign::AdditivePipe", "Pipe")
++        pipe.Profile = prof
++        pipe.Spine = spine
++        pipe.Transition = "Transformed"
++        self.Doc.recompute()
++        if pipe.Shape.Solids:
++            self.skipTest("this OCCT makes a real solid of the pipe")
++        self.assertFalse(pipe.isValid())
++        self.assertIn("not a solid", pipe.getStatusString())
++        # the corners of the other transitions give a solid
++        pipe.Transition = "Right corner"
++        self.Doc.recompute()
++        self.assertTrue(pipe.isValid())
++        self.assertEqual(len(pipe.Shape.Solids), 1)
++
+     def tearDown(self):
+         # closing doc
+         FreeCAD.closeDocument("PartDesignTestPipe")
+-- 
+2.43.0
+

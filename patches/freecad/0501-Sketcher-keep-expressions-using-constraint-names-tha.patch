@@ -1,0 +1,345 @@
+From 9c1454fada3350270f0f80bf7de032ee08b6406d Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 18:02:54 +0900
+Subject: [PATCH 501/501] Sketcher: keep expressions using constraint names
+ that are not identifiers (FreeCAD#19866)
+
+From AstoCAD e30462ef03d2ef910631e05f29f0e90a150c880e and its fix
+65b90f6dd6c0da9c7ee4492a87a75e93c5a34afb (LGPL-2.1), taken together.
+
+A constraint whose name is not an expression identifier (a unit or
+constant name such as "h", "mm" or "e", or a name with a space or a
+comma) was referenced as '.Constraints.<name>'. The grammar only
+accepts an identifier after '.', so the expressions bound to such a
+constraint, or reading it, failed to parse when the document was
+reopened and were silently dropped (the reported '.Constraints.h').
+
+makeSimplePath() already marked such names as real strings, but
+ObjectIdentifier::Component::toString() ignored that flag. A quoted
+simple component is now written with the map syntax the parser
+understands, '.Constraints[<<Bottom, width>>]', and
+PropertyConstraintList accepts that form when it looks a constraint up
+by name; canonicalPath() and getPaths() use the same component, so
+renaming and removing constraints still find the expressions.
+Identifier names are written as before; only Sketcher creates quoted
+simple components.
+
+The second AstoCAD change keeps the quotes of the first component of a
+path to a missing object by label (<<My Sheet>>.A1), which the first
+change and the code before it wrote without quotes ("My Sheet.A1", no
+longer parseable): the object component is written with the object
+syntax <<My Sheet>>, not the map syntax.
+
+Added here: looking a quoted name up in the Python list of constraints
+while the document is restored (for the dependencies of the expression)
+reported a Python TypeError four times on opening such a file;
+Component::get() now fails on a list quietly, as a missing attribute
+of a simple component already does.
+
+Files already saved with an unparseable path ('.Constraints.Support
+Width') are not recovered. 126 local files with expressions or
+spreadsheets give the same expressions before and after (as loaded,
+after a save and reopen, and as written to Document.xml).
+
+Tests: TestSketcherApp TestSketchExpression.testConstraintNamesThatAreNotIdentifiersSurviveSaveRestore,
+TestSpreadsheet SpreadsheetCases.testReferenceToMissingObjectByLabelKeepsQuotes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/ObjectIdentifier.cpp                  | 49 ++++++++++++++++---
+ .../Sketcher/App/PropertyConstraintList.cpp   | 39 +++++++++++----
+ .../SketcherTests/TestSketchExpression.py     | 28 +++++++++++
+ src/Mod/Spreadsheet/TestSpreadsheet.py        | 39 +++++++++++++++
+ 4 files changed, 138 insertions(+), 17 deletions(-)
+
+diff --git a/src/App/ObjectIdentifier.cpp b/src/App/ObjectIdentifier.cpp
+index 69e87a5b8..0328a36cc 100644
+--- a/src/App/ObjectIdentifier.cpp
++++ b/src/App/ObjectIdentifier.cpp
+@@ -310,15 +310,25 @@ const std::string& ObjectIdentifier::toString() const
+         s << documentObjectName.toString() << '.';
+     }
+     else if (result.propertyIndex > 0) {
+-        components[0].toString(s);
+-        s << '.';
++        // The first component names the object: quote a label that is not an identifier
++        // as <<My Object>>, not with the map syntax of the property components
++        s << components[0].name.toString() << '.';
+     }
+ 
+     if (!subObjectName.getString().empty()) {
+         s << subObjectName.toString() << '.';
+     }
+ 
+-    s << components[result.propertyIndex].getName();
++    const Component& property = components[result.propertyIndex];
++    if (result.propertyIndex == 0 && components.size() > 1 && property.isSimple()
++        && property.name.isRealString()) {
++        // <<My Object>>.Length with no object of that label (e.g. deleted, or not created
++        // yet): keep the label quoted, or the expression no longer parses
++        s << property.name.toString();
++    }
++    else {
++        s << property.getName();
++    }
+     getSubPathStr(s, result);
+     const_cast<ObjectIdentifier*>(this)->_cache = s.str();
+     return _cache;
+@@ -364,8 +374,8 @@ std::string ObjectIdentifier::toPersistentString() const
+         s << documentObjectName.toString() << '.';
+     }
+     else if (result.propertyIndex > 0) {
+-        components[0].toString(s);
+-        s << '.';
++        // See toString()
++        s << components[0].name.toString() << '.';
+     }
+ 
+     if (!subObjectName.getString().empty()) {
+@@ -379,7 +389,15 @@ std::string ObjectIdentifier::toPersistentString() const
+           << '.';
+     }
+ 
+-    s << components[result.propertyIndex].getName();
++    const Component& property = components[result.propertyIndex];
++    if (result.propertyIndex == 0 && components.size() > 1 && property.isSimple()
++        && property.name.isRealString()) {
++        // See toString()
++        s << property.name.toString();
++    }
++    else {
++        s << property.getName();
++    }
+     getSubPathStr(s, result);
+     return s.str();
+ }
+@@ -534,7 +552,8 @@ void ObjectIdentifier::getSubPathStr(std::ostream& s,
+ {
+     std::vector<Component>::const_iterator i = components.begin() + result.propertyIndex + 1;
+     while (i != components.end()) {
+-        if (i->isSimple()) {
++        // a quoted simple component is written with the map syntax, see Component::toString()
++        if (i->isSimple() && !i->name.isRealString()) {
+             s << '.';
+         }
+         i->toString(s, toPython);
+@@ -608,6 +627,12 @@ Py::Object ObjectIdentifier::Component::get(const Py::Object& pyobj) const
+         }
+     }
+     else if (isMap()) {
++        if (PyList_Check(pyobj.ptr()) || PyTuple_Check(pyobj.ptr())) {
++            // A list has no item by name, e.g. a constraint named "Bottom, width" written as
++            // Constraints[<<Bottom, width>>]: fail like a missing attribute of a simple
++            // component does, without reporting a Python TypeError
++            FC_THROWM(Base::TypeError, "No item named '" << getName() << "' in a list");
++        }
+         res = Py::Mapping(pyobj).getItem(getName());
+     }
+     else {
+@@ -754,7 +779,15 @@ void ObjectIdentifier::Component::toString(std::ostream& ss, bool toPython) cons
+ {
+     switch (type) {
+         case Component::SIMPLE:
+-            ss << name.getString();
++            if (name.isRealString()) {
++                // The name is not a valid identifier (e.g. a constraint named
++                // "Bottom width" or "mm"). The grammar only accepts identifiers
++                // after a '.', so write it with the map syntax, which it parses.
++                ss << "[" << name.toString(toPython) << "]";
++            }
++            else {
++                ss << name.getString();
++            }
+             break;
+         case Component::MAP:
+             ss << "[" << name.toString(toPython) << "]";
+diff --git a/src/Mod/Sketcher/App/PropertyConstraintList.cpp b/src/Mod/Sketcher/App/PropertyConstraintList.cpp
+index 9f2925ade..387ca5d45 100644
+--- a/src/Mod/Sketcher/App/PropertyConstraintList.cpp
++++ b/src/Mod/Sketcher/App/PropertyConstraintList.cpp
+@@ -41,6 +41,27 @@ using namespace Base;
+ using namespace std;
+ using namespace Sketcher;
+ 
++namespace
++{
++// Path component for a named constraint. A name that is not an identifier
++// (spaces, punctuation, unit names...) is marked as a real string so that it
++// is written with the quoted map syntax, which the expression parser can read
++// back.
++ObjectIdentifier::Component makeNameComponent(const std::string& name)
++{
++    return ObjectIdentifier::SimpleComponent(
++        ObjectIdentifier::String(name, !ExpressionParser::isTokenAnIndentifier(name))
++    );
++}
++
++// A named constraint is referenced as '.Constraints.Name' or, when restored
++// from a quoted name, as '.Constraints[<<Name>>]'.
++bool isNameComponent(const ObjectIdentifier::Component& component)
++{
++    return component.isSimple() || component.isMap();
++}
++}  // namespace
++
+ //**************************************************************************
+ // PropertyConstraintList
+ //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+@@ -74,9 +95,7 @@ App::ObjectIdentifier PropertyConstraintList::makeArrayPath(int idx)
+ 
+ App::ObjectIdentifier PropertyConstraintList::makeSimplePath(const Constraint* c)
+ {
+-    return App::ObjectIdentifier(*this) << App::ObjectIdentifier::SimpleComponent(
+-               App::ObjectIdentifier::String(c->Name, !ExpressionParser::isTokenAnIndentifier(c->Name))
+-           );
++    return App::ObjectIdentifier(*this) << makeNameComponent(c->Name);
+ }
+ 
+ App::ObjectIdentifier PropertyConstraintList::makePath(int idx, const Constraint* c)
+@@ -275,7 +294,7 @@ bool PropertyConstraintList::getPyPathValue(const App::ObjectIdentifier& path, P
+     if (c1.isArray()) {
+         cstr = _lValueList[c1.getIndex(_lValueList.size())];
+     }
+-    else if (c1.isSimple()) {
++    else if (isNameComponent(c1)) {
+         ObjectIdentifier::Component c1 = path.getPropertyComponent(1);
+         for (auto c : _lValueList) {
+             if (c->Name == c1.getName()) {
+@@ -556,7 +575,7 @@ void PropertyConstraintList::setPathValue(const ObjectIdentifier& path, const bo
+         hasSetValue();
+         return;
+     }
+-    else if (c1.isSimple()) {
++    else if (isNameComponent(c1)) {
+         for (std::vector<Constraint*>::const_iterator it = _lValueList.begin();
+              it != _lValueList.end();
+              ++it) {
+@@ -591,7 +610,7 @@ const Constraint* PropertyConstraintList::getConstraint(const ObjectIdentifier&
+     if (c1.isArray()) {
+         return _lValueList[c1.getIndex(_lValueList.size())];
+     }
+-    else if (c1.isSimple()) {
++    else if (isNameComponent(c1)) {
+         ObjectIdentifier::Component c1 = path.getPropertyComponent(1);
+ 
+         for (std::vector<Constraint*>::const_iterator it = _lValueList.begin();
+@@ -621,14 +640,16 @@ ObjectIdentifier PropertyConstraintList::canonicalPath(const ObjectIdentifier& p
+     if (c1.isArray()) {
+         size_t idx = c1.getIndex();
+         if (idx < _lValueList.size() && !_lValueList[idx]->Name.empty()) {
+-            return ObjectIdentifier(*this)
+-                << ObjectIdentifier::SimpleComponent(_lValueList[idx]->Name);
++            return ObjectIdentifier(*this) << makeNameComponent(_lValueList[idx]->Name);
+         }
+         return p;
+     }
+     else if (c1.isSimple()) {
+         return p;
+     }
++    else if (c1.isMap()) {
++        return ObjectIdentifier(*this) << makeNameComponent(c1.getName());
++    }
+     FC_THROWM(Base::ValueError, "Invalid constraint path " << p.toString());
+ }
+ 
+@@ -637,7 +658,7 @@ void PropertyConstraintList::getPaths(std::vector<ObjectIdentifier>& paths) cons
+     for (std::vector<Constraint*>::const_iterator it = _lValueList.begin(); it != _lValueList.end();
+          ++it) {
+         if (!(*it)->Name.empty()) {
+-            paths.push_back(ObjectIdentifier(*this) << ObjectIdentifier::SimpleComponent((*it)->Name));
++            paths.push_back(ObjectIdentifier(*this) << makeNameComponent((*it)->Name));
+         }
+     }
+ }
+diff --git a/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py b/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py
+index b1b99a742..c3412b7e8 100644
+--- a/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py
++++ b/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py
+@@ -79,6 +79,34 @@ class TestSketchExpression(unittest.TestCase):
+             context.exception
+         )
+ 
++    def testConstraintNamesThatAreNotIdentifiersSurviveSaveRestore(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/6593
++        # https://github.com/FreeCAD/FreeCAD/issues/19866
++        sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch")
++        sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)))
++        sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(0, 4, 0)))
++        base = sketch.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, 10.0))
++        height = sketch.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, 4.0))
++        sketch.renameConstraint(base, "Base")
++        sketch.renameConstraint(height, "Height")
++        sketch.setExpression("Constraints.Height", ".Constraints.Base / 2")
++        # names with a space or a unit name are not identifiers
++        sketch.renameConstraint(base, "Bottom, width")
++        sketch.renameConstraint(height, "mm")
++        self.Doc.recompute()
++        self.assertAlmostEqual(sketch.getDatum("mm").Value, 5.0)
++
++        path = os.path.join(FreeCAD.getUserCachePath(), "TestSketchExprNames.FCStd")
++        self.Doc.saveAs(path)
++        FreeCAD.closeDocument(self.Doc.Name)
++        self.Doc = FreeCAD.openDocument(path)
++        sketch = self.Doc.getObject("Sketch")
++
++        self.assertEqual(len(sketch.ExpressionEngine), 1)
++        sketch.setDatum("Bottom, width", App.Units.Quantity("20 mm"))
++        self.Doc.recompute()
++        self.assertAlmostEqual(sketch.getDatum("mm").Value, 10.0)
++
+     def tearDown(self):
+         # comment out to omit closing document for debugging
+         FreeCAD.closeDocument(self.Doc.Name)
+diff --git a/src/Mod/Spreadsheet/TestSpreadsheet.py b/src/Mod/Spreadsheet/TestSpreadsheet.py
+index 47085c54e..4d8d269c4 100644
+--- a/src/Mod/Spreadsheet/TestSpreadsheet.py
++++ b/src/Mod/Spreadsheet/TestSpreadsheet.py
+@@ -1121,6 +1121,45 @@ class SpreadsheetCases(unittest.TestCase):
+         sheet.insertRows("2", 1)
+         self.assertEqual(sheet.getContents("B4"), "=B3")
+ 
++    def testReferenceToMissingObjectByLabelKeepsQuotes(self):
++        """A reference by a label that is not an identifier (<<My Sheet>>.A1) lost its quotes
++        while no object had that label (not created yet, or deleted): the cell turned into
++        text when the object appeared, and the expression was lost after saving it twice"""
++        sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
++        sheet.set("A1", "=<<Later Sheet>>.A1 * 2")
++        varset = self.doc.addObject("App::VarSet", "VarSet")
++        varset.addProperty("App::PropertyFloat", "Result")
++        varset.setExpression("Result", "<<Later Sheet>>.A1 + 1")
++        self.doc.recompute()
++        self.assertEqual(sheet.getContents("A1"), "=<<Later Sheet>>.A1 * 2")
++        self.assertEqual(varset.ExpressionEngine, [("Result", "<<Later Sheet>>.A1 + 1")])
++
++        later = self.doc.addObject("Spreadsheet::Sheet", "Later")
++        later.Label = "Later Sheet"
++        later.set("A1", "4")
++        # The reference to a missing object gave the sheet no dependency on it, so the document
++        # does not know to recompute it first (as with a reference by name): do it here
++        later.recompute()
++        self.doc.recompute()
++        self.assertEqual(sheet.getContents("A1"), "=<<Later Sheet>>.A1 * 2")
++        self.assertEqual(sheet.A1, 8)
++        self.assertEqual(varset.ExpressionEngine, [("Result", "<<Later Sheet>>.A1 + 1")])
++
++        self.doc.removeObject("Later")
++        self.doc.recompute()
++        with tempfile.TemporaryDirectory() as temp_dir:
++            for name in ("first.FCStd", "second.FCStd"):
++                path = os.path.join(temp_dir, name)
++                self.doc.saveAs(path)
++                FreeCAD.closeDocument(self.doc.Name)
++                self.doc = FreeCAD.openDocument(path)
++                sheet = self.doc.getObject("Spreadsheet")
++                varset = self.doc.getObject("VarSet")
++                self.assertEqual(sheet.getContents("A1"), "=<<Later Sheet>>.A1 * 2", name)
++                self.assertEqual(
++                    varset.ExpressionEngine, [("Result", "<<Later Sheet>>.A1 + 1")], name
++                )
++
+     def testRenameAlias(self):
+         """Test renaming of alias1 to alias2 in a spreadsheet"""
+         sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
+-- 
+2.43.0
+

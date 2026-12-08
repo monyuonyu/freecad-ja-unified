@@ -1,0 +1,214 @@
+From cae44d7d1f152283a4227a65a74943facacb4f57 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 17:56:27 +0900
+Subject: [PATCH 492/501] Gui: select layer objects whose layer container is
+ inside a Std_Part (FreeCAD#19374)
+
+From AstoCAD 8acec2cb5c006f39cdce8c82b73c59427152d23c (LGPL-2.1).
+
+The tree builds the selection subname of an item from its parents.
+Below a geo feature group (Std_Part, Body) a non-group parent is passed
+through, so Part > LayerContainer > Layer > Box gives the subname
+"LayerContainer.Layer.Box." relative to the Part. This relies on every
+object of the chain being in the Part's Group. The Group of a Draft
+Layer is a hidden link list on purpose, so that its objects can belong
+to other containers: adding the layer container to a Std_Part adds the
+layers but not their objects. The path could not be resolved, the
+selection failed with "Sub-object ... not found" and the objects could
+not be selected in the tree.
+
+DocumentObjectItem::getSubName() now checks, only in this pass-through
+case, that the group resolves the child's path. If it does not, the
+child is not in the group's coordinate system and is handled like a top
+level object, as it already is when the layer container is not in a
+Part. Every path that resolves today is unchanged.
+
+Test: TestTreeLayerInPartSelectionGui (GUI; the previous build selects
+nothing). The AstoCAD test walked the tree's QTreeWidgetItems, whose
+Python wrappers were reported deleted here; it now walks model indexes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Tree.cpp                              |  21 ++++
+ src/Mod/Test/CMakeLists.txt                   |   1 +
+ src/Mod/Test/InitGui.py                       |   1 +
+ .../Test/TestTreeLayerInPartSelectionGui.py   | 103 ++++++++++++++++++
+ 4 files changed, 126 insertions(+)
+ create mode 100644 src/Mod/Test/TestTreeLayerInPartSelectionGui.py
+
+diff --git a/src/Gui/Tree.cpp b/src/Gui/Tree.cpp
+index c6d2fd4c4..4560d1b2c 100644
+--- a/src/Gui/Tree.cpp
++++ b/src/Gui/Tree.cpp
+@@ -6878,9 +6878,11 @@ int DocumentObjectItem::getSubName(std::ostringstream& str, App::DocumentObject*
+         return NotGroup;
+     }
+     int ret = parent->getSubName(str, topParent);
++    bool insidePartGroup = false;
+     if (ret != SuperGroup) {
+         int group = parent->isGroup();
+         if (group == NotGroup) {
++            insidePartGroup = (ret == PartGroup);
+             if (ret != PartGroup) {
+                 // Handle this situation,
+                 //
+@@ -6912,6 +6914,25 @@ int DocumentObjectItem::getSubName(std::ostringstream& str, App::DocumentObject*
+     else if (!obj->redirectSubName(str, topParent, object()->getObject())) {
+         str << obj->getNameInDocument() << '.';
+     }
++
++    // A non-group object inside a geo feature group may claim children that are not
++    // part of that group, e.g. the objects of a Draft Layer (hidden Group link) whose
++    // layer container is inside a Std_Part. The group cannot resolve such a path, so
++    // treat the child like a top level object, see
++    // https://github.com/FreeCAD/FreeCAD/issues/19374
++    if (insidePartGroup && topParent) {
++        auto child = object()->getObject();
++        if (child && child->isAttachedToDocument()) {
++            std::string sub = str.str();
++            sub += child->getNameInDocument();
++            sub += '.';
++            if (topParent->getSubObject(sub.c_str()) != child) {
++                topParent = nullptr;
++                str.str("");
++                return NotGroup;
++            }
++        }
++    }
+     return ret;
+ }
+ 
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index fcfe2ee28..1424b092f 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -41,6 +41,7 @@ SET(Test_SRCS
+     TestNavigationPreferenceReloadGui.py
+     TestExpressionVarSetGui.py
+     TestLinkToggleVisibilityGui.py
++    TestTreeLayerInPartSelectionGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index e481c94f8..1df984245 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -106,4 +106,5 @@ FreeCAD.__unit_test__ += [
+     "TestNavigationPreferenceReloadGui",
+     "TestExpressionVarSetGui",
+     "TestLinkToggleVisibilityGui",
++    "TestTreeLayerInPartSelectionGui",
+ ]
+diff --git a/src/Mod/Test/TestTreeLayerInPartSelectionGui.py b/src/Mod/Test/TestTreeLayerInPartSelectionGui.py
+new file mode 100644
+index 000000000..3cfe2783e
+--- /dev/null
++++ b/src/Mod/Test/TestTreeLayerInPartSelectionGui.py
+@@ -0,0 +1,103 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Objects of a Draft layer whose layer container is inside a Std_Part can be
++selected in the tree (issue #19374)."""
++
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++    from PySide import QtCore, QtWidgets
++
++
++@unittest.skipUnless(App.GuiUp, "Requires the document tree")
++class TestTreeLayerInPartSelectionGui(unittest.TestCase):
++    def setUp(self):
++        from draftmake.make_layer import make_layer
++
++        self.doc = App.newDocument("TreeLayerInPart19374")
++        self.addCleanup(self._cleanup)
++        Gui.setActiveDocument(self.doc.Name)
++
++        self.box = self.doc.addObject("Part::Box", "Box")
++        self.layer = make_layer("Layer19374")
++        self.layer.Proxy.addObject(self.layer, self.box)
++        self.container = self.layer.getParentGroup()
++        self.part = self.doc.addObject("App::Part", "Part")
++        self.part.addObject(self.container)
++        self.doc.recompute()
++        self._events(200)
++
++        # The layer content is not part of the Std_Part: the Group link of a
++        # layer is hidden, so the box stays outside the part's coordinate system.
++        self.assertTrue(self.part.hasObject(self.layer))
++        self.assertFalse(self.part.hasObject(self.box))
++
++    def _cleanup(self):
++        Gui.Selection.clearSelection()
++        if self.doc.Name in App.listDocuments():
++            App.closeDocument(self.doc.Name)
++        self._events(200)
++
++    @staticmethod
++    def _events(milliseconds=100):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(milliseconds, loop.quit)
++        loop.exec_()
++
++    def _findBoxIndex(self):
++        """Return (tree, model index) of the box below Part > LayerContainer > Layer.
++
++        Model indexes are used: the Python wrappers of the tree's items do not survive here.
++        """
++        path = [self.doc.Label, self.part.Label, self.container.Label, self.layer.Label]
++        path.append(self.box.Label)
++
++        def walk(model, labels):
++            index = QtCore.QModelIndex()
++            for label in labels:
++                index = next(
++                    (
++                        model.index(row, 0, index)
++                        for row in range(model.rowCount(index))
++                        if model.index(row, 0, index).data() == label
++                    ),
++                    None,
++                )
++                if index is None:
++                    return None
++            return index
++
++        for tree in Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget):
++            if not tree.inherits("Gui::TreeWidget"):
++                continue
++            model = tree.model()
++            for depth in range(1, len(path)):
++                index = walk(model, path[:depth])
++                if index is None:
++                    break
++                tree.expand(index)
++                self._events(50)
++            index = walk(model, path)
++            if index is not None:
++                return tree, index
++        return None, None
++
++    def testSelectLayerObjectInsidePart(self):
++        tree, index = self._findBoxIndex()
++        self.assertIsNotNone(index, "The box has no tree item below the layer in the part")
++
++        tree.clearSelection()
++        Gui.Selection.clearSelection()
++        tree.selectionModel().select(
++            index, QtCore.QItemSelectionModel.Select | QtCore.QItemSelectionModel.Rows
++        )
++        self._events(200)
++
++        selection = Gui.Selection.getSelectionEx("", 0)
++        self.assertEqual(
++            [sel.Object.Name for sel in selection],
++            [self.box.Name],
++            "Selecting the box in the tree did not select it",
++        )
+-- 
+2.43.0
+

@@ -1,0 +1,175 @@
+From 36fd8f18c695726451e4055dd523f17c75bdbc31 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 17:59:13 +0900
+Subject: [PATCH 495/501] Gui: a link to an object in a file that is not found
+ shows its reference (FreeCAD#20046)
+
+After the file a link points to was moved, the Linked Object of the
+link was empty in the property editor, so the user could not see what
+to fix. The link still keeps its reference (the file and the object
+name are saved back unchanged), but PropertyLinkItem::value() gave
+nothing when the object could not be resolved.
+
+For a PropertyXLink with a file path and an object name that are not
+found, the property editor now shows "<file>#<object> (not found)"
+(red, with the file path as tooltip, as before for a broken link).
+Links that resolve, and links to a deleted object of the same document
+(whose reference is cleared on purpose), are shown as before.
+
+Test: TestBrokenXLinkPropertyGui (GUI; the previous build shows an
+empty value).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/propertyeditor/PropertyItem.cpp    | 15 ++++
+ src/Mod/Test/CMakeLists.txt                |  1 +
+ src/Mod/Test/InitGui.py                    |  1 +
+ src/Mod/Test/TestBrokenXLinkPropertyGui.py | 81 ++++++++++++++++++++++
+ 4 files changed, 98 insertions(+)
+ create mode 100644 src/Mod/Test/TestBrokenXLinkPropertyGui.py
+
+diff --git a/src/Gui/propertyeditor/PropertyItem.cpp b/src/Gui/propertyeditor/PropertyItem.cpp
+index b040cf23d..f1b079423 100644
+--- a/src/Gui/propertyeditor/PropertyItem.cpp
++++ b/src/Gui/propertyeditor/PropertyItem.cpp
+@@ -4835,6 +4835,10 @@ QString PropertyLinkItem::toString(const QVariant& prop) const
+     if (propertyItems.empty()) {
+         return {};
+     }
++    if (prop.userType() == QMetaType::QString) {
++        // a link to an object that is not found, see value()
++        return prop.toString();
++    }
+     App::DocumentObjectT owner(propertyItems[0]);
+     return DlgPropertyLink::formatLinks(
+         owner.getDocument(),
+@@ -4873,6 +4877,17 @@ QVariant PropertyLinkItem::value(const App::Property* prop) const
+ 
+     auto links = DlgPropertyLink::getLinksFromProperty(propLink);
+     if (links.empty()) {
++        // A link to an object in another file that is not found (e.g. the file was moved) keeps
++        // its reference: show it, so that the user can see what to fix (FreeCAD#20046)
++        if (auto xlink = freecad_cast<App::PropertyXLink*>(prop)) {
++            const char* objName = xlink->getObjectName();
++            const char* filePath = xlink->getFilePath();
++            if (!Base::Tools::isNullOrEmpty(objName) && !Base::Tools::isNullOrEmpty(filePath)) {
++                return QVariant::fromValue(
++                    tr("%1#%2 (not found)").arg(QString::fromUtf8(filePath), QString::fromUtf8(objName))
++                );
++            }
++        }
+         return {};
+     }
+ 
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index dfc1eb5db..ab245252e 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -44,6 +44,7 @@ SET(Test_SRCS
+     TestTreeLayerInPartSelectionGui.py
+     TestPreferencesSearchPopupGui.py
+     TestMenuBarHiddenShortcutsGui.py
++    TestBrokenXLinkPropertyGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index bc1d8d0e0..2c7da27b1 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -109,4 +109,5 @@ FreeCAD.__unit_test__ += [
+     "TestTreeLayerInPartSelectionGui",
+     "TestPreferencesSearchPopupGui",
+     "TestMenuBarHiddenShortcutsGui",
++    "TestBrokenXLinkPropertyGui",
+ ]
+diff --git a/src/Mod/Test/TestBrokenXLinkPropertyGui.py b/src/Mod/Test/TestBrokenXLinkPropertyGui.py
+new file mode 100644
+index 000000000..3c4cb69af
+--- /dev/null
++++ b/src/Mod/Test/TestBrokenXLinkPropertyGui.py
+@@ -0,0 +1,81 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The property editor shows the reference of a link to an object in a file that is not found
++(issue #20046)."""
++
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++    from PySide import QtCore, QtWidgets
++
++
++@unittest.skipIf(not App.GuiUp, "GUI tests require FreeCAD GUI mode")
++class TestBrokenXLinkPropertyGui(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.docs = set(App.listDocuments())
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        for name in set(App.listDocuments()) - self.docs:
++            App.closeDocument(name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    @staticmethod
++    def events(milliseconds=100):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(milliseconds, loop.quit)
++        loop.exec_()
++
++    @classmethod
++    def propertyIndex(cls, model, name, parent=QtCore.QModelIndex()):
++        for row in range(model.rowCount(parent)):
++            label = model.index(row, 0, parent)
++            if model.data(label, QtCore.Qt.DisplayRole) == name:
++                return model.index(row, 1, parent)
++            index = cls.propertyIndex(model, name, label)
++            if index.isValid():
++                return index
++        return QtCore.QModelIndex()
++
++    def shownValue(self, obj, name):
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(obj)
++        for _ in range(40):
++            self.events(50)
++            for tree in Gui.getMainWindow().findChildren(QtWidgets.QTreeView, "propertyEditorData"):
++                tree.expandAll()
++                index = self.propertyIndex(tree.model(), name)
++                if index.isValid():
++                    return tree.model().data(index, QtCore.Qt.DisplayRole)
++        self.fail("no row %s in the property editor" % name)
++
++    def testLinkToMovedFileShowsItsReference(self):
++        target = App.newDocument("XLinkTarget20046")
++        target.addObject("App::FeaturePython", "Target")
++        target.saveAs(os.path.join(self.tmp, "target20046.FCStd"))
++        main = App.newDocument("XLinkMain20046")
++        main.saveAs(os.path.join(self.tmp, "main20046.FCStd"))
++        link = main.addObject("App::Link", "Link")
++        link.LinkedObject = target.Target
++        main.save()
++        App.closeDocument(main.Name)
++        App.closeDocument(target.Name)
++
++        os.mkdir(os.path.join(self.tmp, "moved"))
++        shutil.move(
++            os.path.join(self.tmp, "target20046.FCStd"),
++            os.path.join(self.tmp, "moved", "target20046.FCStd"),
++        )
++        main = App.openDocument(os.path.join(self.tmp, "main20046.FCStd"))
++        self.events(200)
++        link = main.getObject("Link")
++        self.assertIsNone(link.LinkedObject)
++        shown = self.shownValue(link, "Linked Object")
++        self.assertIn("target20046.FCStd", shown)
++        self.assertIn("Target", shown)
+-- 
+2.43.0
+

@@ -1,0 +1,154 @@
+From 03ef55dad14b88c421a97408beb1211b046a4689 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 17:59:29 +0900
+Subject: [PATCH 496/501] Import: DXF splines lose a span of zero length at
+ their ends (FreeCAD#21205)
+
+Of two slot-shaped splines in the reported DXF, the one whose first four
+poles are at the same point (a span of zero length at its start) was
+drawn with a straight chord across one end, and Draft_Draft2Sketch
+failed on it ("Tangent not defined at this position"). The curve built
+by getSplineFromPolesAndKnots() follows the DXF exactly; it is the
+degenerate span that has no tangent and that the view's discretization
+does not handle.
+
+Spans of zero length at the start and the end of a non-periodic spline
+are now cut off with Geom_BSplineCurve::Segment(); the shape of the
+curve, its ends and its closedness are unchanged. Spans of zero length
+inside the curve are left as they are (the other slot of the file has
+some and converts to a sketch; such a sketch still reports that it
+cannot make its internal face, as before).
+
+Test: TestDraft DraftDXF.test_read_dxf_spline_with_degenerate_first_span_Issue21205
+(the previous build gives a zero tangent at the start and make_sketch
+fails).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/drafttests/test_dxf.py | 46 ++++++++++++++++++++++++++++
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp | 37 ++++++++++++++++++++++
+ 2 files changed, 83 insertions(+)
+
+diff --git a/src/Mod/Draft/drafttests/test_dxf.py b/src/Mod/Draft/drafttests/test_dxf.py
+index feda114c1..0df24f190 100644
+--- a/src/Mod/Draft/drafttests/test_dxf.py
++++ b/src/Mod/Draft/drafttests/test_dxf.py
+@@ -93,6 +93,52 @@ class DraftDXF(test_base.DraftTestCaseDoc):
+             if doc:
+                 App.closeDocument(doc.Name)
+ 
++    def test_read_dxf_spline_with_degenerate_first_span_Issue21205(self):
++        """A spline that starts with a span of zero length (its first 4 poles at the same
++        point) is imported without that span, so it has a tangent at its start and can be
++        turned into a sketch"""
++        import tempfile
++        import Import
++
++        poles = [(23.168, 15.065)] * 4 + [
++            (23.168, 15.093), (23.145, 15.115), (23.118, 15.115), (23.118, 15.115),
++            (22.962, 15.115), (22.962, 15.115), (22.935, 15.115), (22.912, 15.093),
++            (22.912, 15.065), (22.912, 15.065), (22.912, 15.065), (22.912, 15.065),
++            (22.912, 15.038), (22.935, 15.015), (22.962, 15.015), (22.962, 15.015),
++            (23.118, 15.015), (23.118, 15.015), (23.145, 15.015), (23.168, 15.038),
++            (23.168, 15.065),
++        ]
++        knots = [0] * 4 + [k / 8 for k in range(1, 8) for _ in range(3)] + [1] * 4
++        codes = ["0", "SECTION", "2", "ENTITIES", "0", "SPLINE", "8", "0",
++                 "100", "AcDbEntity", "100", "AcDbSpline", "70", "8", "71", "3",
++                 "72", str(len(knots)), "73", str(len(poles)), "74", "0"]
++        for k in knots:
++            codes += ["40", repr(float(k))]
++        for x, y in poles:
++            codes += ["10", repr(x), "20", repr(y), "30", "0.0"]
++        codes += ["0", "ENDSEC", "0", "EOF"]
++        fd, path = tempfile.mkstemp(suffix=".dxf")
++        with os.fdopen(fd, "w") as f:
++            f.write("\n".join(codes) + "\n")
++        try:
++            Import.readDXF(path, self.doc.Name)
++        finally:
++            os.remove(path)
++        self.doc.recompute()
++        objs = [o for o in self.doc.Objects if hasattr(o, "Shape") and o.Shape.Edges]
++        self.assertEqual(len(objs), 1)
++        edge = objs[0].Shape.Edges[0]
++        curve = edge.Curve
++        start = curve.value(curve.FirstParameter)
++        self.assertAlmostEqual(start.x, 23.168, places=6)
++        self.assertAlmostEqual(start.y, 15.065, places=6)
++        self.assertTrue(edge.isClosed())
++        self.assertGreater(curve.getD1(curve.FirstParameter)[1].Length, 1e-6)
++        sketch = Draft.make_sketch([objs[0]], autoconstraints=False)
++        self.assertTrue(sketch)
++        self.doc.recompute()
++        self.assertAlmostEqual(sketch.Shape.Length, edge.Length, places=6)
++
+     def test_export_dxf(self):
+         """Create some figures and export them to a DXF file."""
+         operation = "importDXF.export"
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index c896ee770..6cacfd18c 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -38,7 +38,9 @@
+ #include <BRepBuilderAPI_GTransform.hxx>
+ #include <BRep_Tool.hxx>
+ #include <BRep_Builder.hxx>
++#include <GCPnts_AbscissaPoint.hxx>
+ #include <GCPnts_UniformAbscissa.hxx>
++#include <GeomAdaptor_Curve.hxx>
+ #include <GeomAPI_Interpolate.hxx>
+ #include <GeomAPI_PointsToBSpline.hxx>
+ #include <Geom_Circle.hxx>
+@@ -1083,6 +1085,38 @@ void ImpExpDxfRead::OnReadCircle(const Base::Vector3d& start, const Base::Vector
+ }
+ 
+ 
++// Some writers start or end a spline with a span of zero length (e.g. the first degree + 1
++// poles at the same point). The curve has no tangent there, so it cannot be turned into a sketch
++// and is drawn badly (FreeCAD#21205). Cut such spans off: the shape of the curve is unchanged.
++static void trimDegenerateEndSpans(Handle(Geom_BSplineCurve)& geom)
++{
++    const int numKnots = geom->NbKnots();
++    if (numKnots < 3) {
++        return;
++    }
++    GeomAdaptor_Curve adaptor(geom);
++    auto isPoint = [&adaptor](double from, double to) {
++        return GCPnts_AbscissaPoint::Length(adaptor, from, to) < Precision::Confusion();
++    };
++    int first = 1;
++    while (first < numKnots - 1 && isPoint(geom->Knot(first), geom->Knot(first + 1))) {
++        ++first;
++    }
++    int last = numKnots;
++    while (last - 1 > first && isPoint(geom->Knot(last - 1), geom->Knot(last))) {
++        --last;
++    }
++    if (first == 1 && last == numKnots) {
++        return;
++    }
++    if (isPoint(geom->Knot(first), geom->Knot(last))) {
++        return;  // nothing but a point, leave it as it is
++    }
++    Handle(Geom_BSplineCurve) trimmed = Handle(Geom_BSplineCurve)::DownCast(geom->Copy());
++    trimmed->Segment(geom->Knot(first), geom->Knot(last));
++    geom = trimmed;
++}
++
+ Handle(Geom_BSplineCurve) getSplineFromPolesAndKnots(struct SplineData& sd)
+ {
+     std::size_t numPoles = sd.control_points;
+@@ -1140,6 +1174,9 @@ Handle(Geom_BSplineCurve) getSplineFromPolesAndKnots(struct SplineData& sd)
+     Standard_Boolean periodic = sd.flag == 2;
+     Handle(Geom_BSplineCurve)
+         geom = new Geom_BSplineCurve(occpoles, occweights, occknots, occmults, sd.degree, periodic);
++    if (!periodic) {
++        trimDegenerateEndSpans(geom);
++    }
+     return geom;
+ }
+ 
+-- 
+2.43.0
+

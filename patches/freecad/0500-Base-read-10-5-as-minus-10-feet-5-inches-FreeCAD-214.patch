@@ -1,0 +1,185 @@
+From f04589c45dc7cf3b92c769f7a20f971208388049 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 18:01:37 +0900
+Subject: [PATCH 500/501] Base: read -10' 5" as minus 10 feet 5 inches
+ (FreeCAD#21495)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+From AstoCAD 2152cf0fa2c76524fd56d9d168892172c7603aa9 (LGPL-2.1).
+
+The quantity grammar added the parts of a compound quantity as
+written, so -10' 5" was -10' + 5" = -9' 7". The Building US schema
+writes negative lengths this way (-8' 4", -1' 2" - 1/4"), so an input
+field showing such a value changed it each time it was entered again,
+and a negative feet-inches value typed by the user was wrong. The
+expression parser already reads -10' 5" as -(10' 5").
+
+A part without a minus sign of its own now counts towards the sign of
+the parts before it. A part with its own sign adds as written, so the
+known workaround -10' -5" and the schema's "-1' 2" - 1/4"" keep their
+value, and positive compounds are unchanged. The change is in the
+grammar actions that combine the parts (Quantity.y and the same action
+code in Quantity.tab.c; no table change). The DMS output of the Civil
+schema writes negative angles with one sign as well (-10°30′, not
+-11°30′), so that they read back. Documents store values, not these
+strings, so they are unchanged.
+
+Tests: UnitTests testNegativeFeetAndInches and
+testNegativeDegreesMinutesSeconds, Base_tests_run
+SchemaTest.imperial_civil_special_function_angle_negative.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Base/Quantity.cpp          | 11 ++++++++++
+ src/Base/Quantity.tab.c        |  4 ++--
+ src/Base/Quantity.y            |  4 ++--
+ src/Base/UnitsSchemasData.h    |  6 ++++--
+ src/Mod/Test/UnitTests.py      | 39 ++++++++++++++++++++++++++++++++++
+ tests/src/Base/SchemaTests.cpp |  8 +++++++
+ 6 files changed, 66 insertions(+), 6 deletions(-)
+
+diff --git a/src/Base/Quantity.cpp b/src/Base/Quantity.cpp
+index 993ef35cc..a87c586cd 100644
+--- a/src/Base/Quantity.cpp
++++ b/src/Base/Quantity.cpp
+@@ -501,6 +501,17 @@ const Quantity Quantity::Gon                    ( 360.0 / 400.0         , Unit::
+ // NOLINTNEXTLINE
+ Quantity QuantResult;
+ 
++// A compound quantity like -10' 5" (feet and inches) has one sign for the whole value, as the
++// Building US schema writes it: a part without a minus sign of its own counts towards the sign
++// of the parts before it. A part with its own sign (-10' -5", -1' 2" - 1/4") adds as written.
++// A written -0 counts as negative (the DMS schema writes -0.01° as -0°0′36″), so the signs are
++// tested, not the values.
++static Quantity addCompoundPart(const Quantity& total, const Quantity& part)
++{
++    return std::signbit(total.getValue()) && !std::signbit(part.getValue()) ? total - part
++                                                                             : total + part;
++}
++
+ /* helper function for tuning number strings with groups in a locale agnostic way... */
+ // NOLINTBEGIN
+ double num_change(char* yytext, char dez_delim, char grp_delim)
+diff --git a/src/Base/Quantity.tab.c b/src/Base/Quantity.tab.c
+index 16fa0d1e8..f75100047 100644
+--- a/src/Base/Quantity.tab.c
++++ b/src/Base/Quantity.tab.c
+@@ -1258,13 +1258,13 @@ yyreduce:
+ 
+   case 6: /* input: quantity quantity  */
+ #line 50 "Quantity.y"
+-                                                { QuantResult = yyvsp[-1] + yyvsp[0];        }
++                                                { QuantResult = addCompoundPart(yyvsp[-1], yyvsp[0]);        }
+ #line 1260 "Quantity.tab.c"
+     break;
+ 
+   case 7: /* input: quantity quantity quantity  */
+ #line 51 "Quantity.y"
+-                                                { QuantResult = yyvsp[-2] + yyvsp[-1] + yyvsp[0];	}
++                                                { QuantResult = addCompoundPart(addCompoundPart(yyvsp[-2], yyvsp[-1]), yyvsp[0]);	}
+ #line 1266 "Quantity.tab.c"
+     break;
+ 
+diff --git a/src/Base/Quantity.y b/src/Base/Quantity.y
+index f1bd907b9..6bfd85795 100644
+--- a/src/Base/Quantity.y
++++ b/src/Base/Quantity.y
+@@ -47,8 +47,8 @@
+             |   num                             { QuantResult = $1;             }
+             |   unit                            { QuantResult = $1;             }
+             |   quantity                        { QuantResult = $1;             }
+-            |   quantity quantity               { QuantResult = $1 + $2;        }
+-            |   quantity quantity quantity      { QuantResult = $1 + $2 + $3;	}
++            |   quantity quantity               { QuantResult = addCompoundPart($1, $2);        }
++            |   quantity quantity quantity      { QuantResult = addCompoundPart(addCompoundPart($1, $2), $3);	}
+ ;
+     num:        NUM                             { $$ = $1; }
+             |   ONE                             { $$ = $1; }
+diff --git a/src/Base/UnitsSchemasData.h b/src/Base/UnitsSchemasData.h
+index 1cad4a75c..55dcdd2ad 100644
+--- a/src/Base/UnitsSchemasData.h
++++ b/src/Base/UnitsSchemasData.h
+@@ -914,8 +914,10 @@ inline std::string toDms(const double value)
+         return {static_cast<int>(whole), dmsRatio * (total - whole)};
+     };
+ 
+-    auto [degrees, totalMinutes] = calc(value);
+-    std::string out = std::format("{}°", degrees);
++    // One sign for the whole angle, as for feet and inches: the quantity parser reads -10°30′
++    // as -(10°30′), so -10.5° must not be written -11°30′ (-11° + 30′).
++    auto [degrees, totalMinutes] = calc(std::fabs(value));
++    std::string out = std::format("{}{}°", value < 0 ? "-" : "", degrees);
+ 
+     if (totalMinutes > 0) {
+         auto [minutes, totalSeconds] = calc(totalMinutes);
+diff --git a/src/Mod/Test/UnitTests.py b/src/Mod/Test/UnitTests.py
+index ea9c9055b..b3111208b 100644
+--- a/src/Mod/Test/UnitTests.py
++++ b/src/Mod/Test/UnitTests.py
+@@ -218,3 +218,42 @@ class UnitBasicCases(unittest.TestCase):
+ 
+     def testIssue6735(self):
+         FreeCAD.Units.Quantity("1400.0 N/mm^2")
++
++    def testNegativeFeetAndInches(self):
++        # -10' 5" means minus (10 feet 5 inches), as the Building US schema writes it,
++        # but was read as -10' + 5"
++        q = FreeCAD.Units.Quantity
++        for text, inches in (
++            ("-10' 5\"", -125),
++            ("-10'5\"", -125),
++            ("-10 ft 5 in", -125),
++            ("-10' -5\"", -125),
++            ("-1' 2\" - 1/4\"", -14.25),
++            ("-2\" - 1/2\"", -2.5),
++            ("10' 5\"", 125),
++            ("1' 2\" + 1/4\"", 14.25),
++            ("2' -4\"", 20),
++        ):
++            with self.subTest(text=text):
++                self.assertAlmostEqual(q(text).getValueAs("in"), inches)
++        # the schema's own output reads back
++        schemas = FreeCAD.Units.listSchemas()
++        building = schemas.index("ImperialBuilding")
++        for mm in (-2540.0, -390.525, -85.725, -317.5, 390.525):
++            with self.subTest(mm=mm):
++                text = FreeCAD.Units.schemaTranslate(q(mm, FreeCAD.Units.Length), building)[0]
++                self.assertAlmostEqual(q(text).Value, mm, msg=text)
++
++    def testNegativeDegreesMinutesSeconds(self):
++        # The same rule for degrees, minutes and seconds: -10°30′ is -(10°30′). The Civil
++        # schema wrote -10.5° as -11°30′ (-11° + 30′), which now read back as -11.5°.
++        q = FreeCAD.Units.Quantity
++        self.assertAlmostEqual(q("-10°30′").Value, -10.5)
++        self.assertAlmostEqual(q("-0°15′").Value, -0.25)
++        self.assertAlmostEqual(q("-0°0′36″").Value, -0.01)
++        civil = FreeCAD.Units.listSchemas().index("ImperialCivil")
++        for degrees in (10.5, -10.5, -0.25, -0.01, -45.11, -30.0, 0.0):
++            with self.subTest(degrees=degrees):
++                angle = q(degrees, FreeCAD.Units.Angle)
++                text = FreeCAD.Units.schemaTranslate(angle, civil)[0]
++                self.assertAlmostEqual(q(text).Value, degrees, msg=text)
+diff --git a/tests/src/Base/SchemaTests.cpp b/tests/src/Base/SchemaTests.cpp
+index 375f27308..5f63a1c67 100644
+--- a/tests/src/Base/SchemaTests.cpp
++++ b/tests/src/Base/SchemaTests.cpp
+@@ -593,6 +593,14 @@ TEST_F(SchemaTest, imperial_civil_special_function_angle_no_degrees)
+     EXPECT_EQ(result, expect);
+ }
+ 
++TEST_F(SchemaTest, imperial_civil_special_function_angle_negative)
++{
++    // one sign for the whole angle, as the quantity parser reads it: -(10°30′), not -11° + 30′
++    EXPECT_EQ(set("ImperialCivil", Unit::Angle, -10.5), "-10°30′");
++    EXPECT_EQ(set("ImperialCivil", Unit::Angle, -0.25), "-0°15′");
++    EXPECT_EQ(set("ImperialCivil", Unit::Angle, -30.0), "-30°");
++}
++
+ TEST_F(SchemaTest, unknown_schema_name_throws)
+ {
+     EXPECT_THROW(UnitsApi::setSchema("Unknown"), RuntimeError);
+-- 
+2.43.0
+

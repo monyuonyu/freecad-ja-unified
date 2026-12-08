@@ -1,0 +1,269 @@
+From 3988132a10cec8a0696127bca6fdc9b2195d4bb2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 17:56:40 +0900
+Subject: [PATCH 494/501] Gui: menu shortcuts keep working while the menu bar
+ is hidden (FreeCAD#19898)
+
+Hiding the main menu bar (for instance with a macro calling
+Gui.getMainWindow().menuBar().hide(), to gain room) disabled the
+shortcuts of the commands that are only in the menus, such as Home
+(Std_ViewHome): Qt does not trigger the shortcut of an action whose
+only widgets are the menus of a hidden menu bar.
+
+MenuManager now installs a small event filter on the menu bar. While
+the menu bar is hidden (isHidden(), not just a window that is not shown
+yet), the actions of its visible menus that have a shortcut are also
+added to the main window, which keeps their shortcuts active; they are
+taken out again when the menu bar is shown, and the set is rebuilt when
+a workbench sets up the menus. The menus of other workbenches (hidden
+menu actions) are left out. The same QAction is used, so there is no
+ambiguous shortcut. UnifiedChrome already does this for the toolbars
+it hides.
+
+Test: TestMenuBarHiddenShortcutsGui (GUI; the previous build does not
+fire Std_ViewHome on Home with the menu bar hidden).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/MenuManager.cpp                       | 97 +++++++++++++++++++
+ src/Mod/Test/CMakeLists.txt                   |  1 +
+ src/Mod/Test/InitGui.py                       |  1 +
+ src/Mod/Test/TestMenuBarHiddenShortcutsGui.py | 80 +++++++++++++++
+ 4 files changed, 179 insertions(+)
+ create mode 100644 src/Mod/Test/TestMenuBarHiddenShortcutsGui.py
+
+diff --git a/src/Gui/MenuManager.cpp b/src/Gui/MenuManager.cpp
+index ba0e5c340..2032d12e2 100644
+--- a/src/Gui/MenuManager.cpp
++++ b/src/Gui/MenuManager.cpp
+@@ -22,8 +22,10 @@
+ 
+ 
+ #include <QApplication>
++#include <QEvent>
+ #include <QMenu>
+ #include <QMenuBar>
++#include <QPointer>
+ 
+ 
+ #include "MenuManager.h"
+@@ -34,6 +36,98 @@
+ 
+ using namespace Gui;
+ 
++namespace
++{
++// Qt does not trigger the shortcut of an action that is only in the menus of a hidden menu bar,
++// so hiding the menu bar (e.g. with a macro, to gain room) disabled most shortcuts
++// (FreeCAD#19898). While the menu bar is hidden, the actions of its menus that have a shortcut
++// are also added to the main window, which keeps them active; they are taken out again when it
++// is shown.
++class HiddenMenuBarShortcuts: public QObject
++{
++public:
++    explicit HiddenMenuBarShortcuts(QMenuBar* menuBar)
++        : QObject(menuBar)
++        , menuBar(menuBar)
++    {
++        setObjectName(name());
++        menuBar->installEventFilter(this);
++    }
++
++    static void update(QMenuBar* menuBar)
++    {
++        // (no Q_OBJECT here, so looked up by its name)
++        auto self = static_cast<HiddenMenuBarShortcuts*>(
++            menuBar->findChild<QObject*>(name(), Qt::FindDirectChildrenOnly)
++        );
++        if (!self) {
++            self = new HiddenMenuBarShortcuts(menuBar);
++        }
++        self->sync();
++    }
++
++    static QString name()
++    {
++        return QStringLiteral("_fc_hiddenMenuBarShortcuts");
++    }
++
++    bool eventFilter(QObject* obj, QEvent* event) override
++    {
++        if (obj == menuBar && (event->type() == QEvent::Hide || event->type() == QEvent::Show)) {
++            sync();
++        }
++        return false;
++    }
++
++private:
++    void sync()
++    {
++        QWidget* window = menuBar->window();
++        if (!window) {
++            return;
++        }
++        for (const auto& action : std::as_const(added)) {
++            if (action) {
++                window->removeAction(action);
++            }
++        }
++        added.clear();
++        // isHidden(): hidden on purpose, not just because the window is not shown yet
++        if (!menuBar->isHidden()) {
++            return;
++        }
++        const QList<QAction*> own = window->actions();
++        QList<QAction*> actions;
++        for (auto action : menuBar->actions()) {
++            if (action->isVisible() && action->menu()) {
++                collect(action->menu(), actions);
++            }
++        }
++        for (auto action : actions) {
++            if (!own.contains(action) && !added.contains(action)) {
++                window->addAction(action);
++                added.append(action);
++            }
++        }
++    }
++
++    static void collect(QMenu* menu, QList<QAction*>& actions)
++    {
++        for (auto action : menu->actions()) {
++            if (action->menu()) {
++                collect(action->menu(), actions);
++            }
++            else if (!action->isSeparator() && !action->shortcuts().isEmpty()) {
++                actions.append(action);
++            }
++        }
++    }
++
++    QMenuBar* menuBar;
++    QList<QPointer<QAction>> added;
++};
++}  // namespace
++
+ 
+ MenuItem::MenuItem() = default;
+ 
+@@ -269,6 +363,9 @@ void MenuManager::setup(MenuItem* menuItems) const
+         action->setVisible(false);
+     }
+ 
++    // keep the shortcuts of the menus working while the menu bar is hidden
++    HiddenMenuBarShortcuts::update(menuBar);
++
+     // enable update again
+     // menuBar->setUpdatesEnabled(true);
+ }
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index 24fbae798..dfc1eb5db 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -43,6 +43,7 @@ SET(Test_SRCS
+     TestLinkToggleVisibilityGui.py
+     TestTreeLayerInPartSelectionGui.py
+     TestPreferencesSearchPopupGui.py
++    TestMenuBarHiddenShortcutsGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index 6feda918c..bc1d8d0e0 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -108,4 +108,5 @@ FreeCAD.__unit_test__ += [
+     "TestLinkToggleVisibilityGui",
+     "TestTreeLayerInPartSelectionGui",
+     "TestPreferencesSearchPopupGui",
++    "TestMenuBarHiddenShortcutsGui",
+ ]
+diff --git a/src/Mod/Test/TestMenuBarHiddenShortcutsGui.py b/src/Mod/Test/TestMenuBarHiddenShortcutsGui.py
+new file mode 100644
+index 000000000..70e3af8e5
+--- /dev/null
++++ b/src/Mod/Test/TestMenuBarHiddenShortcutsGui.py
+@@ -0,0 +1,80 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The shortcuts of the menus keep working while the menu bar is hidden (issue #19898)."""
++
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++    from PySide import QtCore, QtGui, QtWidgets
++
++    try:
++        from PySide import QtTest
++    except ImportError:
++        from PySide6 import QtTest
++
++
++@unittest.skipIf(not App.GuiUp, "GUI tests require FreeCAD GUI mode")
++class TestMenuBarHiddenShortcutsGui(unittest.TestCase):
++    def setUp(self):
++        self.mw = Gui.getMainWindow()
++        self.menuBar = self.mw.menuBar()
++        self.wasHidden = self.menuBar.isHidden()
++        self.doc = App.newDocument("MenuBarHidden19898")
++        self.events(300)
++
++    def tearDown(self):
++        self.menuBar.setHidden(self.wasHidden)
++        self.events()
++        App.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def events(milliseconds=100):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(milliseconds, loop.quit)
++        loop.exec_()
++
++    def menuAction(self, name, menu=None):
++        for action in (menu or self.menuBar).actions():
++            if action.objectName() == name:
++                return action
++            if action.menu():
++                found = self.menuAction(name, action.menu())
++                if found:
++                    return found
++        return None
++
++    def testShortcutWithHiddenMenuBar(self):
++        # Home is Std_ViewHome, a command of the View menu (as in the report)
++        action = self.menuAction("Std_ViewHome")
++        if action is None or action.shortcut().toString() != "Home":
++            self.skipTest("Std_ViewHome is not in the menus with the Home shortcut")
++        views = [w for w in self.mw.findChildren(QtWidgets.QGraphicsView) if w.isVisible()]
++        target = views[0] if views else self.mw
++        fired = []
++        action.triggered.connect(lambda *args: fired.append(1))
++
++        def press():
++            count = len(fired)
++            target.setFocus()
++            self.events()
++            QtTest.QTest.keyClick(target, QtCore.Qt.Key_Home)
++            self.events(200)
++            return len(fired) - count
++
++        self.menuBar.show()
++        self.events()
++        if press() != 1:
++            self.skipTest("key presses do not reach the main window here")
++
++        self.menuBar.hide()
++        self.events()
++        self.assertIn(action, self.mw.actions())
++        self.assertEqual(press(), 1)
++
++        # shown again, the action is only in the menu, as before
++        self.menuBar.show()
++        self.events()
++        self.assertNotIn(action, self.mw.actions())
++        self.assertEqual(press(), 1)
+-- 
+2.43.0
+
