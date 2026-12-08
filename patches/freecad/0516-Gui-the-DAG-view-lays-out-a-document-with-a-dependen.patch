@@ -1,0 +1,302 @@
+From 6a0680464713f55c3039063aa7d047b870b70129 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 22:43:40 +0900
+Subject: [PATCH 516/519] Gui: the DAG view lays out a document with a
+ dependency cycle (FreeCAD#16525)
+
+When the dependencies of a document had a cycle, the DAG view drew
+every object on top of each other in one row and reported "not a dag
+exception". Model::updateSlot() gave up the whole layout when
+boost::topological_sort() found the cycle, which is just when the view
+would help to find it.
+
+On a cycle the objects are now ordered by the finishing order of a
+depth first search, which is the topological order with the edges that
+close a cycle ignored. Those edges do not decide the rows and columns
+and their connectors are drawn once both ends are placed. A warning
+says that the document has a cyclic dependency. Documents without a
+cycle are laid out as before.
+
+Test: TestDAGViewCycleGui (fails on 0.9.14).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/DAGView/DAGModel.cpp        | 129 +++++++++++++++++-----------
+ src/Mod/Test/CMakeLists.txt         |   1 +
+ src/Mod/Test/InitGui.py             |   1 +
+ src/Mod/Test/TestDAGViewCycleGui.py |  70 +++++++++++++++
+ 4 files changed, 153 insertions(+), 48 deletions(-)
+ create mode 100644 src/Mod/Test/TestDAGViewCycleGui.py
+
+diff --git a/src/Gui/DAGView/DAGModel.cpp b/src/Gui/DAGView/DAGModel.cpp
+index 4575d8f5b..01a9a3e30 100644
+--- a/src/Gui/DAGView/DAGModel.cpp
++++ b/src/Gui/DAGView/DAGModel.cpp
+@@ -507,10 +507,23 @@ void Model::updateSlot()
+         boost::topological_sort(*theGraph, std::back_inserter(sorted));
+     }
+     catch (const boost::not_a_dag&) {
+-        Base::Console().error("not a dag exception in DAGView::Model::updateSlot()\n");
+-        // do not continuously report an error for cyclic graphs
+-        graphDirty = false;
+-        return;
++        // A cyclic dependency: lay the graph out anyway, in the finishing order of a
++        // depth first search that ignores the edges closing a cycle, so that the cycle
++        // can be seen and found (#16525). Those edges are drawn after the others.
++        Base::Console().warning("DAGView: the document has a cyclic dependency\n");
++        sorted.clear();
++        struct FinishOrder: public boost::default_dfs_visitor
++        {
++            explicit FinishOrder(Path& path)
++                : path(path)
++            {}
++            void finish_vertex(Vertex vertex, const Graph&)
++            {
++                path.push_back(vertex);
++            }
++            Path& path;
++        };
++        boost::depth_first_search(*theGraph, boost::visitor(FinishOrder(sorted)));
+     }
+     // index the vertices in sort order.
+     int tempIndex = 0;
+@@ -519,6 +532,57 @@ void Model::updateSlot()
+         tempIndex++;
+     }
+ 
++    // connector from a vertex to one it depends on, both placed
++    std::vector<Edge> cycleEdges;
++    auto drawConnector = [&](const Edge& edge) {
++        Vertex source = boost::source(edge, *theGraph);
++        Vertex target = boost::target(edge, *theGraph);
++        int currentColumn = static_cast<int>(columnFromMask((*theGraph)[source].column));
++        qreal currentX = pointSpacing * currentColumn + pointSize / 2.0;
++        qreal currentY = rowHeight * (*theGraph)[source].row + rowHeight / 2.0;
++        qreal dependentX = pointSpacing
++                * static_cast<int>(columnFromMask((*theGraph)[target].column))
++            + pointSize / 2.0;  // on center.
++        columnFromMask((*theGraph)[target].column);
++        qreal dependentY = rowHeight * (*theGraph)[target].row + rowHeight / 2.0;
++
++        QGraphicsPathItem* pathItem = (*theGraph)[edge].connector.get();
++        pathItem->setBrush(Qt::NoBrush);
++        QPainterPath path;
++        path.moveTo(currentX, currentY);
++        if (currentColumn == static_cast<int>(columnFromMask((*theGraph)[target].column))) {
++            path.lineTo(currentX, dependentY);  // straight connector in y.
++        }
++        else {
++            // connector with bend.
++            qreal radius = pointSpacing / 1.9;  // no zero length line.
++
++            path.lineTo(currentX, dependentY + radius * direction);
++
++            qreal yPosition;
++            if (direction == -1.0) {
++                yPosition = dependentY - 2.0 * radius;
++            }
++            else {
++                yPosition = dependentY;
++            }
++            qreal width = 2.0 * radius;
++            qreal height = width;
++            if (dependentX > currentX)  // radius to the right.
++            {
++                QRectF arcRect(currentX, yPosition, width, height);
++                path.arcTo(arcRect, 180.0, 90.0 * -direction);
++            }
++            else  // radius to the left.
++            {
++                QRectF arcRect(currentX - 2.0 * radius, yPosition, width, height);
++                path.arcTo(arcRect, 0.0, 90.0 * direction);
++            }
++            path.lineTo(dependentX, dependentY);
++        }
++        pathItem->setPath(path);
++    };
++
+     // draw graph(nodes and connectors).
+     int currentRow = 0;
+     int currentColumn = -1;  // we know first column is going to be root so will be kicked up to 0.
+@@ -540,8 +604,11 @@ void Model::updateSlot()
+                 //         *graphLink).DObject->Label.getValue() << std::endl;
+ 
+                 Vertex target = boost::target(*it, *theGraph);
+-                parentVertices.push_back(target);
+                 int currentParentIndex = (*theGraph)[target].topoSortIndex;
++                if (currentParentIndex >= (*theGraph)[currentVertex].topoSortIndex) {
++                    continue;  // an edge closing a cycle, the parent is not placed yet
++                }
++                parentVertices.push_back(target);
+                 if (currentParentIndex < farthestParentIndex) {
+                     Path::const_iterator start = sorted.begin() + currentParentIndex + 1;  // 1 after
+                     Path::const_iterator end = sorted.begin()
+@@ -650,58 +717,24 @@ void Model::updateSlot()
+ 
+         // our list is topo sorted so all dependents should be located, so we can build the
+         // connectors. will have some more logic for connector path, simple for now.
+-        qreal currentX = pointSpacing * currentColumn + pointSize / 2.0;
+-        qreal currentY = rowHeight * currentRow + rowHeight / 2.0;
+         OutEdgeIterator it, itEnd;
+         boost::tie(it, itEnd) = boost::out_edges(currentVertex, *theGraph);
+         for (; it != itEnd; ++it) {
+-            Vertex target = boost::target(*it, *theGraph);
+-            qreal dependentX = pointSpacing
+-                    * static_cast<int>(columnFromMask((*theGraph)[target].column))
+-                + pointSize / 2.0;  // on center.
+-            columnFromMask((*theGraph)[target].column);
+-            qreal dependentY = rowHeight * (*theGraph)[target].row + rowHeight / 2.0;
+-
+-            QGraphicsPathItem* pathItem = (*theGraph)[*it].connector.get();
+-            pathItem->setBrush(Qt::NoBrush);
+-            QPainterPath path;
+-            path.moveTo(currentX, currentY);
+-            if (currentColumn == static_cast<int>(columnFromMask((*theGraph)[target].column))) {
+-                path.lineTo(currentX, dependentY);  // straight connector in y.
+-            }
+-            else {
+-                // connector with bend.
+-                qreal radius = pointSpacing / 1.9;  // no zero length line.
+-
+-                path.lineTo(currentX, dependentY + radius * direction);
+-
+-                qreal yPosition;
+-                if (direction == -1.0) {
+-                    yPosition = dependentY - 2.0 * radius;
+-                }
+-                else {
+-                    yPosition = dependentY;
+-                }
+-                qreal width = 2.0 * radius;
+-                qreal height = width;
+-                if (dependentX > currentX)  // radius to the right.
+-                {
+-                    QRectF arcRect(currentX, yPosition, width, height);
+-                    path.arcTo(arcRect, 180.0, 90.0 * -direction);
+-                }
+-                else  // radius to the left.
+-                {
+-                    QRectF arcRect(currentX - 2.0 * radius, yPosition, width, height);
+-                    path.arcTo(arcRect, 0.0, 90.0 * direction);
+-                }
+-                path.lineTo(dependentX, dependentY);
++            if ((*theGraph)[boost::target(*it, *theGraph)].topoSortIndex
++                >= (*theGraph)[currentVertex].topoSortIndex) {
++                cycleEdges.push_back(*it);  // drawn once its target is placed
++                continue;
+             }
+-            pathItem->setPath(path);
++            drawConnector(*it);
+         }
+ 
+         currentRow++;
+     }
+ 
++    for (const auto& edge : cycleEdges) {
++        drawConnector(edge);
++    }
++
+     // now that we have the graph drawn we know where to place icons and text.
+     qreal columnSpacing = (maxColumn * pointSpacing);
+     for (const auto& currentVertex : sorted) {
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index 687d4cbcd..9c909333e 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -48,6 +48,7 @@ SET(Test_SRCS
+     TestTreeEditBackgroundGui.py
+     TestTreeLinkActiveObjectGui.py
+     TestTreeIconSizePreferenceGui.py
++    TestDAGViewCycleGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index ad57a9c0f..9a04c8e78 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -113,4 +113,5 @@ FreeCAD.__unit_test__ += [
+     "TestTreeEditBackgroundGui",
+     "TestTreeLinkActiveObjectGui",
+     "TestTreeIconSizePreferenceGui",
++    "TestDAGViewCycleGui",
+ ]
+diff --git a/src/Mod/Test/TestDAGViewCycleGui.py b/src/Mod/Test/TestDAGViewCycleGui.py
+new file mode 100644
+index 000000000..c8ce48829
+--- /dev/null
++++ b/src/Mod/Test/TestDAGViewCycleGui.py
+@@ -0,0 +1,70 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The DAG view lays out a document whose dependencies have a cycle (issue #16525)."""
++
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++    from PySide import QtCore, QtWidgets
++
++
++@unittest.skipUnless(App.GuiUp, "Requires the DAG view")
++class TestDAGViewCycleGui(unittest.TestCase):
++    PARAM = "User parameter:BaseApp/Preferences/DockWindows/DAGView"
++
++    def setUp(self):
++        self.param = App.ParamGet(self.PARAM)
++        self.wasEnabled = self.param.GetBool("Enabled", False)
++        self.param.SetBool("Enabled", True)
++        self._events(200)
++        self.docs = []
++
++    def tearDown(self):
++        for name in self.docs:
++            if name in App.listDocuments():
++                App.closeDocument(name)
++        self.param.SetBool("Enabled", self.wasEnabled)
++        self._events(200)
++
++    @staticmethod
++    def _events(milliseconds=100):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(milliseconds, loop.quit)
++        loop.exec_()
++
++    def _rows(self):
++        """Rows (scene y) of the icons shown in the DAG view"""
++        dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "DAG View")
++        self.assertIsNotNone(dock, "DAG view not found")
++        view = dock.findChild(QtWidgets.QGraphicsView)
++        self.assertIsNotNone(view)
++        self.assertIsNotNone(view.scene())
++        return {
++            round(item.sceneBoundingRect().center().y(), 1)
++            for item in view.scene().items()
++            if isinstance(item, QtWidgets.QGraphicsPixmapItem)
++        }
++
++    def _chain(self, name, cyclic):
++        doc = App.newDocument(name)
++        self.docs.append(doc.Name)
++        objs = []
++        for i in range(5):
++            obj = doc.addObject("App::FeaturePython", "F%d" % i)
++            obj.addProperty("App::PropertyLink", "L")
++            objs.append(obj)
++        for i in range(4):
++            objs[i].L = objs[i + 1]
++        if cyclic:
++            objs[4].L = objs[0]
++        self._events(200)
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(objs[0])
++        self._events(400)
++        return self._rows()
++
++    def testCyclicDocumentGetsOneRowPerObject(self):
++        self.assertEqual(len(self._chain("DAGAcyclic16525", False)), 5)
++        self.assertEqual(len(self._chain("DAGCyclic16525", True)), 5)
+-- 
+2.43.0
+

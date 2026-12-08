@@ -1,0 +1,433 @@
+From ed1ebf6f28e6b8f0fddccb751d986a2c277d3df5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 21:09:02 +0900
+Subject: [PATCH 518/519] Part: read the SAB of the ACDSDATA section of R2013+
+ DXF files
+
+AutoCAD 2013 and later keep the ACIS data of 3DSOLID, REGION and BODY
+entities as binary SAB in the ACDSDATA section (an ACDSRECORD per entity:
+320 its handle, 2 ASM_Data, 94 the size, 310 the hex data), not in the
+entity, so every solid of a modern DXF (and of an R2013+ DWG converted
+to DXF) was lost.
+
+AcisSat.sab_to_sat converts SAB ("ACIS BinaryFile", "ASM BinaryFile4")
+to SAT text, which the existing reader takes. The logicals get their
+words from the record (forward/reversed, single/double, forward_v ...,
+interval bounds I or F and the double), the enums of B-splines their
+closure and singularity, and the literal SAT text of tag 18 (the
+ODA's transform) is kept as is. read_sab reads SAB data; read_dxf
+collects the ACDSDATA records and uses them for the entities without
+SAT, and reads the lines split at newlines only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/AcisSat.py | 324 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 317 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Part/AcisSat.py b/src/Mod/Part/AcisSat.py
+index 1b097095c..29d8f6e43 100644
+--- a/src/Mod/Part/AcisSat.py
++++ b/src/Mod/Part/AcisSat.py
+@@ -20,13 +20,18 @@ the approximation stored with procedural surfaces); straight, ellipse and
+ intcurve curves (the B-spline of the subtype). Everything else is reported,
+ never raised.
+ 
++SAB, the binary ACIS that R2013+ DXF files keep in the ACDSDATA section
++(and DWG files in their AcDs data), is converted to SAT text first
++(sab_to_sat); read_dxf takes it for the entities without SAT.
++
+     import AcisSat
+-    for shape, problems in AcisSat.read(sat_text):
++    for shape, problems in AcisSat.read(sat_text):  # or read_sab(sab_bytes)
+         ...
+ """
+ 
+ import math
+ import re
++import struct
+ 
+ import FreeCAD
+ import Part
+@@ -34,6 +39,8 @@ import Part
+ __all__ = [
+     "read",
+     "decode_dxf_text",
++    "sab_to_sat",
++    "read_sab",
+     "shapes_from_dxf_entity",
+     "read_dxf",
+     "AcisError",
+@@ -82,6 +89,239 @@ def decode_dxf_text(code_values):
+     return text
+ 
+ 
++# --------------------------------------------------------------------------
++# SAB: binary ACIS, as R2013+ DXF and DWG files keep it (ACDSDATA section)
++# --------------------------------------------------------------------------
++
++_SAB_MAGIC = (b"ACIS BinaryFile", b"ASM BinaryFile4")
++# tag: struct format of the value (the counted strings: format of the count)
++_SAB_FIXED = {
++    2: "<b",  # char
++    3: "<h",  # short
++    4: "<i",  # long
++    5: "<f",  # float
++    6: "<d",  # double
++    12: "<i",  # pointer
++    19: "<3d",  # position
++    20: "<3d",  # vector
++    21: "<i",  # enum
++    22: "<2d",  # parameter position
++    23: "<q",  # 64-bit integer (as LibreDWG reads it)
++}
++_SAB_COUNTED = {7: "<B", 8: "<H", 9: "<I", 18: "<I", 13: "<B", 14: "<B"}
++_SAB_STRINGS = (7, 8, 9)  # 18: literal SAT text
++_SAB_TRUE, _SAB_FALSE, _SAB_IDENT, _SAB_SUBIDENT = 10, 11, 13, 14
++_SAB_SUB_START, _SAB_SUB_END, _SAB_REC_END, _SAB_ENUM = 15, 16, 17, 21
++_SAB_NO_VALUE = (_SAB_TRUE, _SAB_FALSE, _SAB_SUB_START, _SAB_SUB_END, _SAB_REC_END)
++_SAB_INTEGERS = (2, 3, 4, 23)
++
++# The words of the logicals (false, true) of a record or a surface in a
++# subtype, in their order; None and all logicals after them: an interval
++# bound, I (infinite) or F (finite, its double follows). As in LibreDWG's
++# grammar of the records (dwg.c), checked with the SAT and SAB AutoCAD
++# writes of the same solids.
++_SAB_SENSE = ("forward", "reversed")
++_SAB_SENSE_V = ("forward_v", "reverse_v")
++_SAB_LOGICALS = {
++    "face": (_SAB_SENSE, ("single", "double"), ("out", "in")),
++    "coedge": (_SAB_SENSE,),
++    "edge": (_SAB_SENSE,),
++    "intcurve-curve": (_SAB_SENSE,),
++    "spline-surface": (_SAB_SENSE,),
++    "plane-surface": (_SAB_SENSE_V,),
++    "sphere-surface": (_SAB_SENSE_V,),
++    "torus-surface": (_SAB_SENSE_V,),
++    "cone-surface": (None, None, _SAB_SENSE),
++    "transform": (("no_rotate", "rotate"), ("no_reflect", "reflect"), ("no_shear", "shear")),
++    # surfaces in subtypes (e.g. the support of an intcurve)
++    "plane": (_SAB_SENSE_V,),
++    "sphere": (_SAB_SENSE_V,),
++    "torus": (_SAB_SENSE_V,),
++    "cone": (None, None, _SAB_SENSE),
++}
++# the enums of the B-splines of subtypes: after nubs/nurbs and the
++# degree(s), the closure per direction, then the singularity of surfaces;
++# the save level after the name of a subtype (and the version the ODA writes
++# before it, e.g. exact_int_cur 21500 full)
++_SAB_CLOSURE = ("open", "closed", "periodic")
++_SAB_SINGULARITY = ("none", "start", "end", "both")
++_SAB_LEVEL = ("full",)
++
++
++def _sab_values(data, p):
++    """Yields the (tag, value) of the tagged values of SAB data from p"""
++    n = len(data)
++    while p < n:
++        tag = data[p]
++        p += 1
++        if tag in _SAB_NO_VALUE:
++            yield tag, None
++            continue
++        fmt = _SAB_FIXED.get(tag) or _SAB_COUNTED.get(tag)
++        if fmt is None:
++            raise AcisError("unknown SAB tag %d at byte %d" % (tag, p - 1))
++        size = struct.calcsize(fmt)
++        if p + size > n:
++            raise AcisError("SAB data ends inside a value")
++        value = struct.unpack_from(fmt, data, p)
++        p += size
++        if tag in _SAB_COUNTED:
++            count = value[0]
++            if p + count > n:
++                raise AcisError("SAB data ends inside a string")
++            value = data[p : p + count].decode("latin-1")
++            p += count
++        elif len(value) == 1:
++            value = value[0]
++        yield tag, value
++
++
++def _sat_double(d):
++    s = repr(float(d))
++    return s if any(c in s for c in ".eEn") else s + ".0"
++
++
++class _SabRecord:
++    """Writes the values of one SAB record as SAT tokens"""
++
++    def __init__(self, name, version):
++        self.out = []
++        # ACIS 1.x writes the logicals as 0 and 1 (but in faces)
++        self.numeric = version < 200 and name != "face"
++        self.ident = ""
++        # per subtype depth: [logical words, logicals taken]
++        self.logicals = [[_SAB_LOGICALS.get(name, ()), 0]]
++        self.subname = False  # the name of a subtype comes next
++        self.level = 0  # its save level (an enum) may come: in 1 or 2 values
++        self.bs = None  # B-spline enums: [degrees, enums taken] or None
++
++    def logical(self, value):
++        cur = self.logicals[-1]
++        words, k = cur
++        cur[1] += 1
++        pair = words[k] if k < len(words) else None
++        if pair is None:
++            pair = ("I", "F")  # an interval bound
++        elif self.numeric:
++            pair = ("0", "1")
++        return pair[1] if value else pair[0]
++
++    def enum(self, value):
++        words = ()
++        if self.level:
++            words = _SAB_LEVEL
++        elif self.bs is not None and self.bs[0]:
++            degrees, taken = self.bs
++            words = _SAB_CLOSURE if taken < degrees else _SAB_SINGULARITY
++            self.bs[1] += 1
++            if self.bs[1] >= 2 * degrees:
++                self.bs = None
++        return words[value] if 0 <= value < len(words) else str(value)
++
++    def put(self, tag, value):
++        out = self.out
++        if tag in (_SAB_IDENT, _SAB_SUBIDENT):
++            self.ident += value
++            if tag == _SAB_SUBIDENT:
++                self.ident += "-"
++                return
++            ident, self.ident = self.ident, ""
++            out.append(ident)
++            self.level = 0
++            if len(self.logicals) > 1:
++                if self.subname:
++                    self.subname = False
++                    self.level = 2
++                elif ident in _SAB_LOGICALS:  # a surface in the subtype
++                    self.logicals[-1] = [_SAB_LOGICALS[ident], 0]
++                elif ident in ("nubs", "nurbs"):
++                    self.bs = [0, 0]
++            return
++        level, self.level = self.level, 0
++        bs, self.bs = self.bs, None
++        if tag == _SAB_ENUM:
++            self.level, self.bs = level, bs
++            out.append(self.enum(value))
++            self.level = 0
++            return
++        if tag in _SAB_INTEGERS and level == 2:
++            self.level = 1
++        if tag in _SAB_INTEGERS and bs is not None and not bs[1] and bs[0] < 2:
++            bs[0] += 1  # a degree
++            self.bs = bs
++        if tag == 12:
++            out.append("$%d" % value)
++        elif tag in _SAB_INTEGERS:
++            out.append("%d" % value)
++        elif tag in (5, 6):
++            out.append(_sat_double(value))
++        elif tag in (19, 20, 22):
++            out.extend(_sat_double(v) for v in value)
++        elif tag == 18:
++            # SAT text as is: the transform of the ODA's SAB, its matrix and flags
++            if value.strip():
++                out.append(value.strip())
++        elif tag in _SAB_STRINGS:
++            out.append("@%d %s" % (len(value), value))
++        elif tag in (_SAB_TRUE, _SAB_FALSE):
++            out.append(self.logical(tag == _SAB_TRUE))
++        elif tag == _SAB_SUB_START:
++            out.append("{")
++            self.logicals.append([(), 0])
++            self.subname = True
++        elif tag == _SAB_SUB_END:
++            out.append("}")
++            if len(self.logicals) > 1:
++                self.logicals.pop()
++            self.subname = False
++
++
++
++def sab_to_sat(data):
++    """The SAT text of SAB data (binary ACIS: "ACIS BinaryFile" or "ASM
++    BinaryFile4"), one record per line. Raises AcisError."""
++    data = bytes(data)
++    if len(data) < 31 or not data.startswith(_SAB_MAGIC):
++        raise AcisError("not ACIS SAB data")
++    version, nrecords, nentities, flags = struct.unpack_from("<4i", data, 15)
++    lines = ["%d %d %d %d" % (version, nrecords, nentities, flags)]
++    values = _sab_values(data, 31)
++    if version >= 200:
++        # product, ACIS version, date; units, resabs, resnor
++        head = [next(values, (None, None)) for _ in range(6)]
++        if [t for t, _ in head[:3]] != [7, 7, 7] or [t for t, _ in head[3:]] != [6, 6, 6]:
++            raise AcisError("bad SAB header")
++        lines.append(" ".join("%d %s" % (len(v), v) for _, v in head[:3]))
++        lines.append(" ".join(_sat_double(v) for _, v in head[3:]))
++    name = ""
++    rec = None
++    ended = False
++    for tag, value in values:
++        if rec is None:
++            if tag not in (_SAB_IDENT, _SAB_SUBIDENT):
++                raise AcisError("SAB record without a name (tag %d)" % tag)
++            name += value
++            if tag == _SAB_SUBIDENT:
++                name += "-"
++                continue
++            if name.startswith(("End-of-", "Begin-of-")):
++                lines.append(name)
++                ended = True
++                break
++            rec = _SabRecord(name, version)
++            continue
++        if tag == _SAB_REC_END:
++            lines.append(" ".join([name] + rec.out + ["#"]))
++            name, rec = "", None
++            continue
++        rec.put(tag, value)
++    if not ended:
++        if rec is not None:
++            raise AcisError("SAB data ends inside record '%s'" % name)
++        lines.append("End-of-ACIS-data")
++    return "\n".join(lines) + "\n"
++
++
+ # --------------------------------------------------------------------------
+ # SAT text: header, records, subtypes
+ # --------------------------------------------------------------------------
+@@ -1089,16 +1329,48 @@ def shapes_from_dxf_entity(code_values, apply_units=False):
+     return _read_entity_text(decode_dxf_text(code_values), apply_units)
+ 
+ 
++def read_sab(data, apply_units=False):
++    """read() of SAB data (binary ACIS, e.g. of the ACDSDATA section)"""
++    try:
++        text = sab_to_sat(data)
++    except AcisError as e:
++        return [(None, ["SAB: %s" % e])]
++    return read(text, apply_units)
++
++
+ def _read_entity_text(text, apply_units=False):
+     if not text.strip():
+         return [(None, ["no ACIS data in the entity (R2013+ keeps it in the ACDSDATA section)"])]
+     return read(text, apply_units)
+ 
+ 
++class _AcdsRecord:
++    __slots__ = ("handle", "name", "size", "hex")
++
++    def __init__(self):
++        self.handle = None
++        self.name = None
++        self.size = None
++        self.hex = []
++
++
++def _acds_add(acds, rec):
++    if rec is None or rec.handle is None or not rec.hex:
++        return
++    try:
++        data = bytes.fromhex("".join(rec.hex))
++    except ValueError:
++        data = b""
++    if rec.size is not None and 0 < rec.size <= len(data):
++        data = data[: rec.size]
++    acds[rec.handle.upper()] = data
++
++
+ def read_dxf(filename, types=("3DSOLID", "REGION", "BODY")):
+     """The ACIS entities of the ENTITIES section of a DXF file: a list of
+-    dicts with type, handle, layer, color, paperspace, shapes (the result
+-    of read())"""
++    dicts with type, handle, layer, color, paperspace, sat (the SAT text),
++    sab (True when it came from the binary ACIS of the ACDSDATA section, as
++    R2013+ writes it), shapes (the result of read())"""
+     out = []
+     with open(filename, "rb") as fh:
+         data = fh.read()
+@@ -1108,21 +1380,24 @@ def read_dxf(filename, types=("3DSOLID", "REGION", "BODY")):
+             break
+         except UnicodeDecodeError:
+             continue
+-    lines = text.splitlines()
++    # not splitlines(): it also breaks at characters such as U+0085 in texts
++    lines = text.split("\n") if "\n" in text else text.splitlines()
+     section = None
+     cur = None
++    acds = {}  # entity handle: the SAB of its ASM_Data record
++    rec = None
+     i = 0
+     n = len(lines) - 1
+     while i < n:
+         code = lines[i].strip()
+-        value = lines[i + 1]
++        value = lines[i + 1].rstrip("\r")
+         i += 2
+         if code == "0":
+             if cur is not None:
+-                cur["sat"] = decode_dxf_text(cur.pop("codes"))
+-                cur["shapes"] = _read_entity_text(cur["sat"])
+                 out.append(cur)
+                 cur = None
++            _acds_add(acds, rec)
++            rec = None
+             v = value.strip()
+             if v == "SECTION":
+                 section = "?"
+@@ -1130,10 +1405,26 @@ def read_dxf(filename, types=("3DSOLID", "REGION", "BODY")):
+                 section = None
+             elif section == "ENTITIES" and v in types:
+                 cur = {"type": v, "handle": "", "layer": "0", "color": 256, "paperspace": False, "codes": []}
++            elif section == "ACDSDATA" and v == "ACDSRECORD":
++                rec = _AcdsRecord()
+             continue
+         if section == "?" and code == "2":
+             section = value.strip()
+             continue
++        if rec is not None:
++            if code == "320" and rec.handle is None:
++                rec.handle = value.strip()
++            elif code == "2":
++                rec.name = value.strip()
++            elif rec.name == "ASM_Data":
++                if code == "94":
++                    try:
++                        rec.size = int(value.strip())
++                    except ValueError:
++                        pass
++                elif code == "310":
++                    rec.hex.append(value.strip())
++            continue
+         if cur is None:
+             continue
+         if code in ("1", "3"):
+@@ -1146,4 +1437,23 @@ def read_dxf(filename, types=("3DSOLID", "REGION", "BODY")):
+             cur["color"] = int(value.strip() or 256)
+         elif code == "67":
+             cur["paperspace"] = value.strip() == "1"
++    if cur is not None:
++        out.append(cur)
++    _acds_add(acds, rec)
++    for ent in out:
++        sat = decode_dxf_text(ent.pop("codes"))
++        sab = acds.get(ent["handle"].upper()) if not sat.strip() else None
++        ent["sab"] = sab is not None
++        if sab is not None:
++            try:
++                sat = sab_to_sat(sab)
++            except AcisError as e:
++                ent["sat"] = ""
++                ent["shapes"] = [(None, ["SAB of the ACDSDATA section: %s" % e])]
++                continue
++        ent["sat"] = sat
++        if not sat.strip() and acds:
++            ent["shapes"] = [(None, ["no ACIS data in the entity nor in the ACDSDATA section"])]
++        else:
++            ent["shapes"] = _read_entity_text(sat)
+     return out
+-- 
+2.43.0
+

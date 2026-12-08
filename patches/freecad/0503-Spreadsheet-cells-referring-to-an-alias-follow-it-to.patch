@@ -1,0 +1,187 @@
+From adfcd185b9ae6fb5b7113f6691839e675efde649 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Thu, 29 Oct 2026 21:35:12 +0100
+Subject: [PATCH 503/519] Spreadsheet: cells referring to an alias follow it to
+ another cell (FreeCAD#18207)
+
+From AstoCAD 011f001ada1c4671358378c3035b1686841797b1 (LGPL-2.1).
+
+A cell referring to an alias keeps the address of the aliased cell in
+its dependencies, taken when the dependencies were built. When the
+alias moved to another cell (cut and paste), or was given to a cell
+after the reference was written, those dependencies were not rebuilt:
+changing the aliased cell no longer recomputed the cells using it, and
+they kept a stale value.
+
+Cell::setAlias() now rebuilds the dependencies of the cells referring
+to the old and the new alias, and of the cells recorded against the
+cell that had the alias before
+(PropertySheet::recomputeAliasDependants()). This is skipped while a
+cell is being copied into a sheet.
+
+The AstoCAD change also touches ObjectIdentifier::getDep() to keep the
+alias name next to a canonical property name; this tree has no
+canonical property names and already records the name as written, so
+that part is not needed.
+
+Tests: TestSpreadsheet SpreadsheetCases.testMovedAliasUpdatesDependants,
+testAliasDefinedAfterReferenceUpdatesDependants.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Spreadsheet/App/Cell.cpp          | 18 ++++++++++++
+ src/Mod/Spreadsheet/App/PropertySheet.cpp | 36 +++++++++++++++++++++++
+ src/Mod/Spreadsheet/App/PropertySheet.h   |  5 ++++
+ src/Mod/Spreadsheet/TestSpreadsheet.py    | 32 ++++++++++++++++++++
+ 4 files changed, 91 insertions(+)
+
+diff --git a/src/Mod/Spreadsheet/App/Cell.cpp b/src/Mod/Spreadsheet/App/Cell.cpp
+index 31a835a58..32641ead1 100644
+--- a/src/Mod/Spreadsheet/App/Cell.cpp
++++ b/src/Mod/Spreadsheet/App/Cell.cpp
+@@ -654,6 +654,13 @@ void Cell::setAlias(const std::string& n)
+ 
+         owner->revAliasProp.erase(alias);
+ 
++        // Cell that had the new alias so far, if another one
++        App::CellAddress previousAddress;
++        auto previous = owner->revAliasProp.find(n);
++        if (previous != owner->revAliasProp.end() && previous->second != address) {
++            previousAddress = previous->second;
++        }
++
+         // Update owner
+         if (!n.empty()) {
+             owner->aliasProp[address] = n;
+@@ -669,11 +676,22 @@ void Cell::setAlias(const std::string& n)
+             docObj->removeDynamicProperty(alias.c_str());
+         }
+ 
++        std::string oldAlias = std::move(alias);
+         alias = n;
+ 
+         setUsed(ALIAS_SET, !alias.empty());
+         setDirty();
+ 
++        // Cells referring to these aliases recorded the address of the cell
++        // that had the alias when their dependencies were built. Refresh them
++        // so that they follow the alias to this cell. Skipped while the cell
++        // is being copied into a sheet (e.g. PropertySheet::Copy()).
++        auto it = owner->data.find(address);
++        if (it != owner->data.end() && it->second == this) {
++            owner->recomputeAliasDependants(oldAlias);
++            owner->recomputeAliasDependants(alias, previousAddress);
++        }
++
+         signaller.tryInvoke();
+     }
+ }
+diff --git a/src/Mod/Spreadsheet/App/PropertySheet.cpp b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+index 80392cc42..2e75a005a 100644
+--- a/src/Mod/Spreadsheet/App/PropertySheet.cpp
++++ b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+@@ -1768,6 +1768,42 @@ void PropertySheet::recomputeDependencies(CellAddress key)
+     signaller.tryInvoke();
+ }
+ 
++/**
++ * Rebuild the dependencies of the cells that refer to \a alias, and mark them
++ * dirty. Needed when the alias is moved to another cell, because the
++ * dependencies hold the address of the cell that had the alias before.
++ * Cells whose dependencies were rebuilt while \a previousAddress held the
++ * alias (e.g. by moving cells) are only recorded against that address.
++ */
++
++void PropertySheet::recomputeAliasDependants(const std::string& alias, CellAddress previousAddress)
++{
++    if (alias.empty() || !owner) {
++        return;
++    }
++
++    // Copy, as recomputeDependencies() modifies propertyNameToCellMap
++    std::set<CellAddress> dependants;
++    const std::string prefix = owner->getFullName() + ".";
++    auto it = propertyNameToCellMap.find(prefix + alias);
++    if (it != propertyNameToCellMap.end()) {
++        dependants = it->second;
++    }
++    if (previousAddress.isValid()) {
++        it = propertyNameToCellMap.find(prefix + previousAddress.toString());
++        if (it != propertyNameToCellMap.end()) {
++            dependants.insert(it->second.begin(), it->second.end());
++        }
++    }
++
++    for (const auto& address : dependants) {
++        if (data.count(address)) {
++            recomputeDependencies(address);
++            setDirty(address);
++        }
++    }
++}
++
+ void PropertySheet::hasSetValue()
+ {
+     if (updateCount == 0 || !owner || !owner->isAttachedToDocument() || owner->isRestoring()
+diff --git a/src/Mod/Spreadsheet/App/PropertySheet.h b/src/Mod/Spreadsheet/App/PropertySheet.h
+index f74255ffa..c60652023 100644
+--- a/src/Mod/Spreadsheet/App/PropertySheet.h
++++ b/src/Mod/Spreadsheet/App/PropertySheet.h
+@@ -335,6 +335,11 @@ private:
+ 
+     void removeDependencies(App::CellAddress key);
+ 
++    void recomputeAliasDependants(
++        const std::string& alias,
++        App::CellAddress previousAddress = App::CellAddress()
++    );
++
+     void slotChangedObject(const App::DocumentObject& obj, const App::Property& prop);
+     void recomputeDependants(const App::DocumentObject* obj, const char* propName);
+ 
+diff --git a/src/Mod/Spreadsheet/TestSpreadsheet.py b/src/Mod/Spreadsheet/TestSpreadsheet.py
+index 4d8d269c4..87437e48f 100644
+--- a/src/Mod/Spreadsheet/TestSpreadsheet.py
++++ b/src/Mod/Spreadsheet/TestSpreadsheet.py
+@@ -1226,6 +1226,38 @@ class SpreadsheetCases(unittest.TestCase):
+         sheet.setAlias("A1", "")
+         self.assertEqual(sheet.getAlias("A1"), None)
+ 
++    def testMovedAliasUpdatesDependants(self):
++        """Issue #18207: a cell referring to an alias must follow the alias
++        when it is moved to another cell (cut and paste)"""
++        sheet = self.doc.addObject("Spreadsheet::Sheet", "Calc")
++        sheet.set("A1", "5")
++        sheet.setAlias("A1", "Var1")
++        sheet.set("B4", "=Var1 + 1")
++        self.doc.recompute()
++        self.assertEqual(sheet.B4, 6)
++        # What cut A1 and paste into C10 does
++        sheet.clear("A1")
++        sheet.set("C10", "7")
++        sheet.setAlias("C10", "Var1")
++        self.doc.recompute()
++        self.assertEqual(sheet.B4, 8)
++        sheet.set("C10", "9")
++        self.doc.recompute()
++        self.assertEqual(sheet.B4, 10)
++
++    def testAliasDefinedAfterReferenceUpdatesDependants(self):
++        """Issue #18207: a cell referring to an alias that is defined later
++        must be updated when the aliased cell changes"""
++        sheet = self.doc.addObject("Spreadsheet::Sheet", "Calc")
++        sheet.set("A1", "=Var1 + 1")
++        sheet.set("A5", "5")
++        sheet.setAlias("A5", "Var1")
++        self.doc.recompute()
++        self.assertEqual(sheet.A1, 6)
++        sheet.set("A5", "6")
++        self.doc.recompute()
++        self.assertEqual(sheet.A1, 7)
++
+     def testSetInvalidAlias(self):
+         """Try to use a cell address as alias name"""
+         sheet = self.doc.addObject("Spreadsheet::Sheet", "Calc")
+-- 
+2.43.0
+

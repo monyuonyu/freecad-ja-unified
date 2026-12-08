@@ -1,0 +1,123 @@
+From d499e5469761c3d370648356a7de068bf06a89ad Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 22:44:05 +0900
+Subject: [PATCH 517/519] App: changing the group or documentation of a
+ property can be undone (FreeCAD#18604)
+
+Changing the group (or the tooltip) of a dynamic property, from Python
+with setGroupOfProperty() or from the property editor, was not recorded
+in the document's transaction. Undo then undid the transaction before
+it instead, which for a property just added removed the property.
+
+DynamicProperty::changeDynamicProperty() now tells the container before
+a real change, as a change of the value does (onBeforeChange()), so the
+transaction keeps a copy of the property with its group and
+documentation as they were. When undoing or redoing a change of a
+dynamic property, TransactionObject::applyChn() restores the group and
+documentation as well as the value. Setting the same group records
+nothing.
+
+Test: Document UndoRedoCases.testUndoGroupAndDocumentationOfProperty
+(fails on 0.9.14).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/DynamicProperty.cpp |  8 +++++++
+ src/App/Transactions.cpp    |  8 +++++++
+ src/Mod/Test/Document.py    | 42 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 58 insertions(+)
+
+diff --git a/src/App/DynamicProperty.cpp b/src/App/DynamicProperty.cpp
+index e8ce342e4..61de2e814 100644
+--- a/src/App/DynamicProperty.cpp
++++ b/src/App/DynamicProperty.cpp
+@@ -449,6 +449,14 @@ bool DynamicProperty::changeDynamicProperty(const Property* prop,
+     if (it == index.end()) {
+         return false;
+     }
++    if ((group && it->group != group) || (doc && it->doc != doc)) {
++        // Let the container know, as for a change of the value, so that a document
++        // records the group and documentation in its transaction and can undo the
++        // change (#18604).
++        if (auto container = prop->getContainer()) {
++            container->onBeforeChange(prop);
++        }
++    }
+     if (group) {
+         it->group = group;
+     }
+diff --git a/src/App/Transactions.cpp b/src/App/Transactions.cpp
+index 4e8ccdc60..00470f296 100644
+--- a/src/App/Transactions.cpp
++++ b/src/App/Transactions.cpp
+@@ -414,6 +414,14 @@ void TransactionObject::applyChn(Document& /*Doc*/, TransactionalObject* pcObj,
+             }
+             catch (...) {
+             }
++
++            // The group and documentation of a dynamic property (#18604)
++            if (!data.name.empty()) {
++                const auto current = pcObj->getDynamicPropertyData(prop);
++                if (current.property && (current.group != data.group || current.doc != data.doc)) {
++                    pcObj->changeDynamicProperty(prop, data.group.c_str(), data.doc.c_str());
++                }
++            }
+         }
+     }
+ }
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index 4301f4b14..316dd765b 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -1334,6 +1334,48 @@ class UndoRedoCases(unittest.TestCase):
+         self.Doc.getObject("test1").Float = 2.0
+         self.Doc.getObject("test1").Bool = 0
+ 
++    def testUndoGroupAndDocumentationOfProperty(self):
++        # Issue #18604: changing the group of a property was not recorded, so undo
++        # undid the transaction before it (and removed the property)
++        self.Doc.UndoMode = 1
++        obj = self.Doc.addObject("App::FeaturePython", "Transact")
++        self.Doc.openTransaction("make prop")
++        obj.addProperty("App::PropertyInteger", "p", "g1", "doc1")
++        obj.p = 3
++        self.Doc.commitTransaction()
++        self.Doc.openTransaction("change group")
++        obj.setGroupOfProperty("p", "g2")
++        self.Doc.commitTransaction()
++        self.Doc.openTransaction("change doc")
++        obj.setDocumentationOfProperty("p", "doc2")
++        self.Doc.commitTransaction()
++        self.assertEqual(self.Doc.UndoNames, ["change doc", "change group", "make prop"])
++
++        self.Doc.undo()
++        self.assertEqual(obj.getDocumentationOfProperty("p"), "doc1")
++        self.assertEqual(obj.getGroupOfProperty("p"), "g2")
++        self.Doc.undo()
++        self.assertTrue(hasattr(obj, "p"))
++        self.assertEqual(obj.getGroupOfProperty("p"), "g1")
++        self.assertEqual(obj.p, 3)
++        self.Doc.redo()
++        self.assertEqual(obj.getGroupOfProperty("p"), "g2")
++        self.Doc.redo()
++        self.assertEqual(obj.getDocumentationOfProperty("p"), "doc2")
++        self.Doc.undo()
++        self.Doc.undo()
++        self.Doc.undo()
++        self.assertFalse(hasattr(obj, "p"))
++
++        # setting the same group records nothing
++        self.Doc.openTransaction("same group")
++        obj.addProperty("App::PropertyInteger", "q", "g1")
++        self.Doc.commitTransaction()
++        self.Doc.openTransaction("no change")
++        obj.setGroupOfProperty("q", "g1")
++        self.Doc.commitTransaction()
++        self.assertEqual(self.Doc.UndoNames[0], "same group")
++
+     def testUndoClear(self):
+         # switch on the Undo
+         self.assertEqual(self.Doc.UndoNames, [])
+-- 
+2.43.0
+

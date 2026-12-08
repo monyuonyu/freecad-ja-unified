@@ -1,0 +1,182 @@
+From 4d1d0949866467e7fefa848617b03249e8ca2b47 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 22:39:57 +0900
+Subject: [PATCH 514/519] PartDesign: a SubShapeBinder keeps the points of a
+ sketch (FreeCAD#15671)
+
+A SubShapeBinder of a sketch made of one line (or one closed wire) and
+some points dropped the points. The shape was taken with
+NeedSubElement, which "simplifies" a compound holding a single solid,
+face, edge, wire... to that single shape (Feature::simplifyCompound()),
+whatever else is in the compound. With MakeFace, building wires and
+faces dropped the points of a sketch with several lines too.
+
+The binder now takes the shape without that simplification and
+simplifies it itself only when the single shape holds every face, edge
+and vertex of the compound (simplifyCompound(shape, true)); with
+MakeFace, the vertices that are not on an edge are added back to the
+result (not with an offset).
+
+The general simplification used by other features is unchanged: making
+it lossless for everyone changed a real file (InfinityAchse_002a, from
+FreeCAD#18588: a Mirrored of helixes whose sketch has points, 58 -> 57
+faces). Of 54 local files with sketch points, the only change is the
+binder of boolean-recompute-bug, which gets the two points of its
+sketch; what is built on it is unchanged.
+
+Test: TestPartDesignApp TestSubShapeBinder.testBinderKeepsPointsOfSketch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/PartFeature.cpp              | 12 +++++-
+ src/Mod/Part/App/PartFeature.h                |  7 +++-
+ src/Mod/PartDesign/App/ShapeBinder.cpp        | 17 +++++++-
+ .../PartDesignTests/TestShapeBinder.py        | 40 +++++++++++++++++++
+ 4 files changed, 72 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Part/App/PartFeature.cpp b/src/Mod/Part/App/PartFeature.cpp
+index db6c18ca6..8996c10f9 100644
+--- a/src/Mod/Part/App/PartFeature.cpp
++++ b/src/Mod/Part/App/PartFeature.cpp
+@@ -1377,7 +1377,7 @@ TopoShape Feature::getTopoShape(
+ 
+     return shape;
+ }
+-TopoShape Feature::simplifyCompound(TopoShape compoundShape)
++TopoShape Feature::simplifyCompound(TopoShape compoundShape, bool keepAll)
+ {
+     std::initializer_list<TopAbs_ShapeEnum> simplificationOrder = {
+         TopAbs_SOLID,
+@@ -1393,7 +1393,15 @@ TopoShape Feature::simplifyCompound(TopoShape compoundShape)
+         return compoundShape.countSubShapes(topType) == 1;
+     });
+     if (foundSimplification != simplificationOrder.end()) {
+-        return compoundShape.getSubTopoShape(*foundSimplification, 1);
++        TopoShape simplified = compoundShape.getSubTopoShape(*foundSimplification, 1);
++        if (keepAll) {
++            for (auto type : {TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
++                if (simplified.countSubShapes(type) != compoundShape.countSubShapes(type)) {
++                    return compoundShape;
++                }
++            }
++        }
++        return simplified;
+     }
+     return compoundShape;
+ }
+diff --git a/src/Mod/Part/App/PartFeature.h b/src/Mod/Part/App/PartFeature.h
+index 20c4741d8..cd96403a1 100644
+--- a/src/Mod/Part/App/PartFeature.h
++++ b/src/Mod/Part/App/PartFeature.h
+@@ -172,7 +172,12 @@ public:
+         App::DocumentObject** owner = nullptr
+     );
+ 
+-    static TopoShape simplifyCompound(TopoShape compoundShape);
++    /** Return the single solid, face, edge... of a compound that holds only one.
++     * With \a keepAll, only if that shape holds all the faces, edges and vertices
++     * of the compound, so that nothing else in it (e.g. the points of a sketch with
++     * one line) is dropped.
++     */
++    static TopoShape simplifyCompound(TopoShape compoundShape, bool keepAll = false);
+     static void clearShapeCache();
+ 
+     static App::DocumentObject* getShapeOwner(
+diff --git a/src/Mod/PartDesign/App/ShapeBinder.cpp b/src/Mod/PartDesign/App/ShapeBinder.cpp
+index 2eb4d9b71..11d737e66 100644
+--- a/src/Mod/PartDesign/App/ShapeBinder.cpp
++++ b/src/Mod/PartDesign/App/ShapeBinder.cpp
+@@ -799,9 +799,14 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+                 auto shape = Part::Feature::getTopoShape(
+                     obj,
+                     Part::ShapeOption::NeedSubElement | Part::ShapeOption::ResolveLink
+-                        | Part::ShapeOption::Transform,
++                        | Part::ShapeOption::Transform | Part::ShapeOption::DontSimplifyCompound,
+                     sub.c_str()
+                 );
++                // Simplify a compound of one shape only when nothing else is in it: the
++                // points of a sketch with a single line were dropped (#15671).
++                if (!shape.isNull() && shape.shapeType(true) == TopAbs_COMPOUND) {
++                    shape = Part::Feature::simplifyCompound(shape, true);
++                }
+                 if (!shape.isNull()) {
+                     shapes.push_back(shape);
+                     shapeOwners.emplace_back(sidx, subidx);
+@@ -951,6 +956,12 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+ 
+         if (!fused && (MakeFace.getValue() || Offset.getValue() != 0.0)
+             && !result.hasSubShape(TopAbs_FACE) && result.hasSubShape(TopAbs_EDGE)) {
++            // Making wires and faces drops the vertices that are not on an edge (the
++            // points of a sketch); they are added back afterwards (#15671).
++            std::vector<Part::TopoShape> freeVertices;
++            for (const auto& vertex : result.getSubTopoShapes(TopAbs_VERTEX, TopAbs_EDGE)) {
++                freeVertices.push_back(vertex);
++            }
+             result = result.makeElementWires();
+             if (MakeFace.getValue()) {
+                 try {
+@@ -971,6 +982,10 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+                 catch (...) {
+                 }
+             }
++            if (!freeVertices.empty() && Offset.getValue() == 0.0) {
++                freeVertices.insert(freeVertices.begin(), result);
++                result = Part::TopoShape(0, result.Hasher).makeElementCompound(freeVertices);
++            }
+         }
+ 
+         if (!fused && result.hasSubShape(TopAbs_WIRE) && Offset.getValue() != 0.0) {
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+index 2e4a1e142..64695a598 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+@@ -100,6 +100,46 @@ class TestSubShapeBinder(unittest.TestCase):
+                 self.assertAlmostEqual(extrude.Dir.dot(expected), 1, 6, msg)
+                 self.assertAlmostEqual(extrude.Shape.Volume, 1000, 6, msg)
+ 
++    def testBinderKeepsPointsOfSketch(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/15671
++        # A sketch of one line and points: the binder dropped the points (the
++        # compound was simplified to its single edge).
++        def free_vertexes(shape):
++            on_edges = {v.hashCode() for e in shape.Edges for v in e.Vertexes}
++            return [v for v in shape.Vertexes if v.hashCode() not in on_edges]
++
++        sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch")
++        sketch.addGeometry(Part.LineSegment(Base.Vector(0, 0, 0), Base.Vector(10, 0, 0)))
++        sketch.addGeometry(Part.Point(Base.Vector(5, 5, 0)))
++        sketch.addGeometry(Part.Point(Base.Vector(7, 5, 0)))
++        closed = self.Doc.addObject("Sketcher::SketchObject", "Closed")
++        pts = [Base.Vector(0, 0, 0), Base.Vector(20, 0, 0), Base.Vector(20, 10, 0), Base.Vector(0, 10, 0)]
++        for i in range(4):
++            closed.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]))
++        closed.addGeometry(Part.Point(Base.Vector(5, 5, 0)))
++        self.Doc.recompute()
++        for source, faces in ((sketch, 0), (closed, 1)):
++            for make_face in (False, True):
++                binder = self.Doc.addObject("PartDesign::SubShapeBinder", "Binder")
++                binder.Support = [(source, ("",))]
++                binder.MakeFace = make_face
++                self.Doc.recompute()
++                msg = "%s, MakeFace %s" % (source.Name, make_face)
++                self.assertTrue(binder.isValid(), msg)
++                self.assertEqual(
++                    len(free_vertexes(binder.Shape)), len(free_vertexes(source.Shape)), msg
++                )
++                self.assertEqual(len(binder.Shape.Faces), faces if make_face else 0, msg)
++        # a single edge alone still gives that edge
++        line = self.Doc.addObject("Sketcher::SketchObject", "Line")
++        line.addGeometry(Part.LineSegment(Base.Vector(0, 0, 0), Base.Vector(10, 0, 0)))
++        self.Doc.recompute()
++        binder = self.Doc.addObject("PartDesign::SubShapeBinder", "Binder")
++        binder.Support = [(line, ("",))]
++        self.Doc.recompute()
++        self.assertEqual(len(binder.Shape.Edges), 1)
++        self.assertEqual(len(binder.Shape.Vertexes), 2)
++
+     def testOffsetBinder(self):
+         # See PR 7445
+         body = self.Doc.addObject("PartDesign::Body", "Body")
+-- 
+2.43.0
+

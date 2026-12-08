@@ -1,0 +1,177 @@
+From c3380dfe9e6b7a7b66f728f68a86131b52379f0e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 22:51:23 +0900
+Subject: [PATCH] DXF 3DSOLID r2013+: the ACDSDATA versions and the entity
+ codes as AutoCAD
+
+The SAB data of the R2013+ ACIS entities was already written to the
+ACDSRECORDs of the ACDSDATA section, byte-identical to AutoCAD's DXF of
+example_2013 (the ASM save date differs where the DWG was saved again).
+What still differed from AutoCAD:
+- ACDSDATA 71 is the version of the AcDs section read: 8 from AutoCAD,
+  2 from ODA, was always 2. 70 likewise. Without one 8, as our encoder.
+- AcDbModelerGeometry 290 is the has_revision_guid flag, and the guid in
+  lowercase.
+- REGION and BODY have no AcDb3dSolid and 350 history handle since r2013,
+  only the 3DSOLID.
+Now the 3DSOLID and REGIONs of example_2013 and example_2018 are as in
+AutoCAD's DXF. R2007/R2010 unchanged. The same in the binary DXF.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dwg_spec_shared.h | 16 +++++++++++++---
+ src/out_dxf.c         | 25 +++++++++++++++++--------
+ src/out_dxfb.c        | 17 +++++++++++------
+ 3 files changed, 41 insertions(+), 17 deletions(-)
+
+diff --git a/src/dwg_spec_shared.h b/src/dwg_spec_shared.h
+index 5fa26de..16f74bf 100644
+--- a/src/dwg_spec_shared.h
++++ b/src/dwg_spec_shared.h
+@@ -875,8 +875,16 @@ free_3dsolid (Dwg_Object *restrict obj, Dwg_Entity_3DSOLID *restrict _obj)
+           LOG_WARN ("empty revision_guid");                                   \
+         }                                                                     \
+       else                                                                    \
+-        {                                                                     \
+-          FIELD_TFF (revision_guid, 38, 2);                                   \
++        { /* lowercase, as AutoCAD */                                         \
++          char _guid[39];                                                     \
++          unsigned _k;                                                        \
++          for (_k = 0; _k < 38 && _obj->revision_guid[_k]; _k++)              \
++            {                                                                 \
++              const char _c = (char)_obj->revision_guid[_k];                  \
++              _guid[_k] = _c >= 'A' && _c <= 'Z' ? _c + 'a' - 'A' : _c;       \
++            }                                                                 \
++          _guid[_k] = '\0';                                                   \
++          VALUE_TFF (_guid, 2)                                                \
+         }                                                                     \
+     }                                                                         \
+     else                                                                      \
+@@ -896,7 +904,9 @@ free_3dsolid (Dwg_Object *restrict obj, Dwg_Entity_3DSOLID *restrict _obj)
+   }                                                                           \
+   DXF {                                                                       \
+     SINCE (R_2007a) {                                                         \
+-      if (!SOLID_SURFACE) {                                             \
++      /* since r2013 only the 3DSOLID, not the REGION and BODY, as AutoCAD */ \
++      if (!SOLID_SURFACE && (dat->version < R_2013b                           \
++                             || obj->fixedtype == DWG_TYPE__3DSOLID)) {       \
+         SUBCLASS (AcDb3dSolid);                                               \
+         FIELD_HANDLE (history_id, 3, 350);                                    \
+       }                                                                       \
+diff --git a/src/out_dxf.c b/src/out_dxf.c
+index ce6728f..b717449 100644
+--- a/src/out_dxf.c
++++ b/src/out_dxf.c
+@@ -2378,9 +2378,13 @@ dxf_3dsolid (Bit_Chain *restrict dat, const Dwg_Object *restrict obj,
+   COMMON_ENTITY_HANDLE_DATA; // dummy
+   if (dwg_obj_get_sab (obj, NULL, NULL))
+     {
+-      // since r2013 the SAB data is in the ACDSDATA section, with this handle
++      // since r2013 the SAB data is in the ACDSDATA section, with this handle.
++      // AutoCAD writes 290 for the revision guid then.
+       if (dat->version >= R_2013)
+-        return error;
++        {
++          FIELD_B (has_revision_guid, 290);
++          return error;
++        }
+     }
+   FIELD_B0 (acis_empty, 290);
+   if (!FIELD_VALUE (acis_empty))
+@@ -4026,16 +4030,14 @@ dxf_objects_write (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+   return error;
+ }
+ 
+-// The constant part of the ACDSDATA section, as AutoCAD writes it: the
+-// versions and the 6 schemas, with the schema indices 0 AcDb_Thumbnail_Schema,
++// The constant part of the ACDSDATA section, as AutoCAD writes it: the 6
++// schemas, with the schema indices 0 AcDb_Thumbnail_Schema,
+ // 1 AcDb3DSolid_ASM_Data and 4 built-in. Pairs of group code and value.
+ static const struct
+ {
+   int code;
+   const char *value;
+ } acds_schema_dxf[] = {
+-  { 70, "2" },
+-  { 71, "2" },
+   { 0, "ACDSSCHEMA" },
+   { 90, "0" },
+   { 1, "AcDb_Thumbnail_Schema" },
+@@ -4140,6 +4142,14 @@ dxf_acds_write (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+   if (!rec)
+     return 0;
+   SECTION (ACDSDATA);
++  // the versions of the AcDs section read, 8 2 from AutoCAD, 2 2 from ODA.
++  // Without one 8 2, as our AcDs section
++  GROUP (70);
++  fprintf (dat->fh, "%u\r\n",
++           dwg->acds.version ? (unsigned)dwg->acds.version : 2U);
++  GROUP (71);
++  fprintf (dat->fh, "%u\r\n",
++           dwg->acds.unknown_1 ? (unsigned)dwg->acds.unknown_1 : 8U);
+   for (i = 0; i < sizeof (acds_schema_dxf) / sizeof (acds_schema_dxf[0]); i++)
+     {
+       GROUP (acds_schema_dxf[i].code);
+@@ -4172,8 +4182,7 @@ dxf_acds_write (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+ }
+ 
+ GCC30_DIAG_IGNORE (-Wformat-nonliteral)
+-// TODO: Beware, there's also a new ACDSDATA section, with ACDSSCHEMA elements
+-// and the Thumbnail_Data (per block?)
++// The r2013+ thumbnail is in the ACDSDATA section, see dxf_acds_write
+ static int
+ dxf_thumbnail_write (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+ {
+diff --git a/src/out_dxfb.c b/src/out_dxfb.c
+index 0c74c0f..419c9f5 100644
+--- a/src/out_dxfb.c
++++ b/src/out_dxfb.c
+@@ -1641,9 +1641,13 @@ dxfb_3dsolid (Bit_Chain *restrict dat, const Dwg_Object *restrict obj,
+ 
+   if (dwg_obj_get_sab (obj, NULL, NULL))
+     {
+-      // since r2013 the SAB data is in the ACDSDATA section, with this handle
++      // since r2013 the SAB data is in the ACDSDATA section, with this handle.
++      // AutoCAD writes 290 for the revision guid then.
+       if (dat->version >= R_2013)
+-        return error;
++        {
++          FIELD_B (has_revision_guid, 290);
++          return error;
++        }
+     }
+   FIELD_B (acis_empty, 0);
+   if (!FIELD_VALUE (acis_empty))
+@@ -2765,8 +2769,8 @@ dxfb_objects_write (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+   return error;
+ }
+ 
+-// The constant part of the ACDSDATA section, as AutoCAD writes it: the
+-// versions and the 6 schemas, with the schema indices 0 AcDb_Thumbnail_Schema,
++// The constant part of the ACDSDATA section, as AutoCAD writes it: the 6
++// schemas, with the schema indices 0 AcDb_Thumbnail_Schema,
+ // 1 AcDb3DSolid_ASM_Data and 4 built-in. Pairs of group code and value.
+ // same as in out_dxf.c
+ static const struct
+@@ -2774,8 +2778,6 @@ static const struct
+   int code;
+   const char *value;
+ } acds_schema_dxf[] = {
+-  { 70, "2" },
+-  { 71, "2" },
+   { 0, "ACDSSCHEMA" },
+   { 90, "0" },
+   { 1, "AcDb_Thumbnail_Schema" },
+@@ -2900,6 +2902,9 @@ dxfb_acds_write (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+   if (!rec)
+     return 0;
+   SECTION (ACDSDATA);
++  // the versions of the AcDs section read, or as our AcDs section
++  VALUE_RS (dwg->acds.version ? dwg->acds.version : 2, 70);
++  VALUE_RS (dwg->acds.unknown_1 ? dwg->acds.unknown_1 : 8, 71);
+   for (i = 0; i < sizeof (acds_schema_dxf) / sizeof (acds_schema_dxf[0]); i++)
+     dxfb_acds_value (dat, acds_schema_dxf[i].code, acds_schema_dxf[i].value);
+   for (i = 0; i < num; i++)
+-- 
+2.43.0
+

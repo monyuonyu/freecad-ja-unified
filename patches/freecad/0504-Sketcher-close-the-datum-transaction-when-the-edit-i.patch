@@ -1,0 +1,134 @@
+From 183f2d9b750e0df44b7066b25ccd5ffeb8b3c813 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 19:29:13 +0900
+Subject: [PATCH 504/519] Sketcher: close the datum transaction when the edit
+ is refused (FreeCAD#17864)
+
+From AstoCAD 8caeb78463c2820aba37d0a5cf40cc4ad5e0f20f (LGPL-2.1).
+
+The callers of EditDatumDialog open a transaction ("Modify sketch
+constraints", or the constraint creation command) and hand it to the
+dialog, which commits it in accepted() and aborts it in rejected(). When
+the sketch has conflicting constraints, exec() refuses to show the
+dialog and returned early, so neither slot ran and the transaction
+stayed open. Later changes were merged into it and Undo no longer
+worked as expected.
+
+The transaction is now committed on these early returns. Committing
+keeps what the caller already did in it (a constraint just created
+stays, as before) and only closes the transaction.
+
+Test: TestSketcherGui TestEditDatumConflictGui.testConflictingSketchClosesTransaction.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Sketcher/CMakeLists.txt               |  1 +
+ src/Mod/Sketcher/Gui/EditDatumDialog.cpp      |  5 +++
+ .../SketcherTests/TestEditDatumConflictGui.py | 40 +++++++++++++++++++
+ src/Mod/Sketcher/TestSketcherGui.py           |  2 +
+ 4 files changed, 48 insertions(+)
+ create mode 100644 src/Mod/Sketcher/SketcherTests/TestEditDatumConflictGui.py
+
+diff --git a/src/Mod/Sketcher/CMakeLists.txt b/src/Mod/Sketcher/CMakeLists.txt
+index 981ab3a75..a45db7b37 100644
+--- a/src/Mod/Sketcher/CMakeLists.txt
++++ b/src/Mod/Sketcher/CMakeLists.txt
+@@ -44,6 +44,7 @@ if(BUILD_GUI)
+           SketcherTests/TestPlacementUpdate.py
+           SketcherTests/TestOnViewParameterGui.py
+           SketcherTests/TestExternalFacePreselection.py
++          SketcherTests/TestEditDatumConflictGui.py
+     )
+ endif(BUILD_GUI)
+ 
+diff --git a/src/Mod/Sketcher/Gui/EditDatumDialog.cpp b/src/Mod/Sketcher/Gui/EditDatumDialog.cpp
+index ebf4b399f..a4b23cc67 100644
+--- a/src/Mod/Sketcher/Gui/EditDatumDialog.cpp
++++ b/src/Mod/Sketcher/Gui/EditDatumDialog.cpp
+@@ -120,6 +120,10 @@ int EditDatumDialog::exec(bool atCursor)
+                     "sketch contains conflicting constraints"
+                 )
+             );
++            // The dialog is not shown, so neither accepted() nor rejected() will close the
++            // transaction. Close it here, keeping whatever the caller already did in it,
++            // otherwise it stays open and breaks Undo.
++            Gui::Command::commitCommand(transactionID);
+             return QDialog::Rejected;
+         }
+ 
+@@ -295,6 +299,7 @@ int EditDatumDialog::exec(bool atCursor)
+         return dlg.exec();
+     }
+ 
++    Gui::Command::commitCommand(transactionID);
+     return QDialog::Rejected;
+ }
+ 
+diff --git a/src/Mod/Sketcher/SketcherTests/TestEditDatumConflictGui.py b/src/Mod/Sketcher/SketcherTests/TestEditDatumConflictGui.py
+new file mode 100644
+index 000000000..6d21ff2e2
+--- /dev/null
++++ b/src/Mod/Sketcher/SketcherTests/TestEditDatumConflictGui.py
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Refusing to edit a datum of a conflicting sketch must not leave a transaction open (#17864)."""
++
++import FreeCAD as App
++import Part
++import Sketcher
++
++from SketcherTests.GuiTestCase import FreeCADGui as Gui, SketcherGuiTestCase
++
++
++class TestEditDatumConflictGui(SketcherGuiTestCase):
++    def setUp(self):
++        super().setUp()
++        Gui.activateWorkbench("SketcherWorkbench")
++        self.doc = App.newDocument("EditDatumConflictTest")
++        self.sketch = self.doc.addObject("Sketcher::SketchObject", "Sketch")
++        self.sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)))
++        self.sketch.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, 10.0))
++        self.sketch.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, 20.0))
++        self.doc.recompute()
++        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(self.sketch.Name))
++        self.flush_gui(200)
++
++    def testConflictingSketchClosesTransaction(self):
++        self.sketch.solve()
++        self.assertTrue(self.sketch.ConflictingConstraints)
++        self.assertIsNone(App.getActiveTransaction())
++
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.doc.Name, self.sketch.Name, "Constraint1")
++        Gui.runCommand("Sketcher_ChangeDimensionConstraint")
++        self.flush_gui(100)
++
++        # The dialog was refused: no transaction may stay open, otherwise the
++        # following changes cannot be undone separately.
++        self.assertIsNone(App.getActiveTransaction())
++        self.assertEqual(self.sketch.Constraints[0].Value, 10.0)
++
++        Gui.ActiveDocument.resetEdit()
++        self.flush_gui(100)
+diff --git a/src/Mod/Sketcher/TestSketcherGui.py b/src/Mod/Sketcher/TestSketcherGui.py
+index 458738169..1bc893f96 100644
+--- a/src/Mod/Sketcher/TestSketcherGui.py
++++ b/src/Mod/Sketcher/TestSketcherGui.py
+@@ -6,6 +6,7 @@ from SketcherTests.TestCoincidentCommandGui import TestCoincidentCommandGui
+ from SketcherTests.TestOnViewParameterGui import TestOnViewParameterGui
+ from SketcherTests.TestPlacementUpdate import TestSketchPlacementUpdate
+ from SketcherTests.TestExternalFacePreselection import TestExternalFacePreselection
++from SketcherTests.TestEditDatumConflictGui import TestEditDatumConflictGui
+ 
+ # Use the module so that code checkers don't complain (flake8)
+ (
+@@ -17,5 +18,6 @@ from SketcherTests.TestExternalFacePreselection import TestExternalFacePreselect
+     and TestSketchPlacementUpdate
+     and TestOnViewParameterGui
+     and TestExternalFacePreselection
++    and TestEditDatumConflictGui
+     else False
+ )
+-- 
+2.43.0
+

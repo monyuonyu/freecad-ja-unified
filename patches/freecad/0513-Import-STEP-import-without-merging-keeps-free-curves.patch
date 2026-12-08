@@ -1,0 +1,114 @@
+From a97ec4008a5c12a7de1b5bda4e30eae048c055a1 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 20:08:38 +0900
+Subject: [PATCH 513/519] Import: STEP import without merging keeps free curves
+ and points (FreeCAD#17807)
+
+Importing a STEP file with "merge compound" off and without link groups
+(the default) dropped everything in a compound that is not a solid or a
+shell: the curves of a GEOMETRIC_CURVE_SET (a circle next to the
+solids), free wires, faces and points. A file holding only curves
+imported nothing. ImportOCAF::createShape() only took the solids and
+shells in its non-merged branch; the merged branch and ImportXCAF
+already keep the rest.
+
+Faces outside shells, wires outside faces, edges outside wires and
+vertices outside edges are now put together in one more object of the
+compound's part (one object, so a wireframe of many curves does not
+make one object per curve). Solids and shells are imported as before.
+
+Among 53 local STEP files, 4 get such objects (the two reported
+files, one with 108 free edges, one with 8 parts holding a free point
+each); the objects
+they had before are unchanged.
+
+Test: TestPartApp RegressionTests.test_issue_17807_step_import_keeps_free_edges
+(fails on 0.9.14).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/ImportOCAF.cpp          | 22 ++++++++++++++
+ src/Mod/Part/parttests/regression_tests.py | 34 ++++++++++++++++++++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/src/Mod/Import/App/ImportOCAF.cpp b/src/Mod/Import/App/ImportOCAF.cpp
+index 00f42f03f..6964abacc 100644
+--- a/src/Mod/Import/App/ImportOCAF.cpp
++++ b/src/Mod/Import/App/ImportOCAF.cpp
+@@ -360,6 +360,28 @@ void ImportOCAF::createShape(
+             for (xp.Init(aShape, TopAbs_SHELL, TopAbs_SOLID); xp.More(); xp.Next(), ctShells++) {
+                 createShape(xp.Current(), loc, name, localValue);
+             }
++
++            // Faces outside shells, wires outside faces, edges outside wires and vertices
++            // outside edges (e.g. the curves of a GEOMETRIC_CURVE_SET) were dropped (#17807).
++            // Keep them together in one object, as the merged import does.
++            BRep_Builder builder;
++            TopoDS_Compound comp;
++            builder.MakeCompound(comp);
++            int ctOthers = 0;
++            const std::pair<TopAbs_ShapeEnum, TopAbs_ShapeEnum> others[] = {
++                {TopAbs_FACE, TopAbs_SHELL},
++                {TopAbs_WIRE, TopAbs_FACE},
++                {TopAbs_EDGE, TopAbs_WIRE},
++                {TopAbs_VERTEX, TopAbs_EDGE},
++            };
++            for (const auto& [type, outside] : others) {
++                for (xp.Init(aShape, type, outside); xp.More(); xp.Next(), ctOthers++) {
++                    builder.Add(comp, xp.Current());
++                }
++            }
++            if (ctOthers > 0) {
++                createShape(comp, loc, name, localValue);
++            }
+         }
+ 
+         if (!localValue.empty() && !mergeShape) {
+diff --git a/src/Mod/Part/parttests/regression_tests.py b/src/Mod/Part/parttests/regression_tests.py
+index d8e160d5d..ca40abeb4 100644
+--- a/src/Mod/Part/parttests/regression_tests.py
++++ b/src/Mod/Part/parttests/regression_tests.py
+@@ -346,6 +346,40 @@ class RegressionTests(unittest.TestCase):
+                 1e-6,
+             )
+ 
++    def test_issue_17807_step_import_keeps_free_edges(self):
++        """Importing a STEP file without merging keeps the curves that are not part of a
++        solid (e.g. a GEOMETRIC_CURVE_SET), next to the solids"""
++        import tempfile
++        import Import
++
++        box = Part.makeBox(10, 10, 10)
++        circle = Part.makeCircle(5, Vector(30, 0, 0))
++        fd, path = tempfile.mkstemp(suffix=".step")
++        os.close(fd)
++        try:
++            Part.Compound([box, circle]).exportStep(path)
++            for merge in (False, True):
++                doc = newDocument("StepFreeEdges")
++                try:
++                    Import.insert(path, doc.Name, merge=merge, useLinkGroup=False)
++                    features = [o for o in doc.Objects if o.TypeId == "Part::Feature"]
++                    solids = sum(len(o.Shape.Solids) for o in features)
++                    edges = sum(
++                        len(o.Shape.Edges)
++                        for o in features
++                        if not o.Shape.Faces and not o.Shape.Solids
++                    ) + sum(
++                        len(o.Shape.Edges) - len(Part.Compound(o.Shape.Faces).Edges)
++                        for o in features
++                        if o.Shape.Faces
++                    )
++                    self.assertEqual(solids, 1, "merge=%s" % merge)
++                    self.assertEqual(edges, 1, "merge=%s" % merge)
++                finally:
++                    closeDocument(doc.Name)
++        finally:
++            os.remove(path)
++
+     def test_getSortedClusters(self):
+         "Part.getSortedClusters() may crash with short edges"
+         poly = self.Doc.addObject("Part::RegularPolygon", "RegularPolygon")
+-- 
+2.43.0
+

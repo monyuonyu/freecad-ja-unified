@@ -1,0 +1,244 @@
+From 874aa9884e939ac56d94f0444e92c298aa49ea32 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 19:40:56 +0900
+Subject: [PATCH 506/519] Gui: show an active object reached through a
+ collapsed link in the tree (FreeCAD#17904)
+
+From AstoCAD 6364fb4beae8e47b81c3cb2510d9798bd1e3ce77 (LGPL-2.1).
+
+Activating an object brought in by an App::Link (a Body inside an
+App::Part of another document, activated in the assembly document's
+view) stored the active object, but the tree neither expanded to it nor
+showed it bold until the link was expanded by hand. The link's children
+are only created when the link item is expanded, and
+DocumentItem::slotExpandObject() / slotHighlightObject() only look at
+the items that already exist for the object.
+
+When a parent and subname are given and the object has no item in the
+tree yet, the items along that path are now populated first
+(findItemByObject() with sync), then expanded / highlighted as before.
+Objects that already have an item, and calls without a parent path,
+are unchanged.
+
+Changed here: the test reads the highlight of each item while walking
+the tree; a Python wrapper of an item kept after the walk was reported
+as already deleted with our PySide.
+
+Test: TestTreeLinkActiveObjectGui (fails on 0.9.14, passes now).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Tree.cpp                            |  27 +++++
+ src/Gui/Tree.h                              |   5 +
+ src/Mod/Test/CMakeLists.txt                 |   1 +
+ src/Mod/Test/InitGui.py                     |   1 +
+ src/Mod/Test/TestTreeLinkActiveObjectGui.py | 107 ++++++++++++++++++++
+ 5 files changed, 141 insertions(+)
+ create mode 100644 src/Mod/Test/TestTreeLinkActiveObjectGui.py
+
+diff --git a/src/Gui/Tree.cpp b/src/Gui/Tree.cpp
+index 0f4555c6f..a2b7ff0ba 100644
+--- a/src/Gui/Tree.cpp
++++ b/src/Gui/Tree.cpp
+@@ -5209,6 +5209,26 @@ void TreeWidget::updateChildren(
+     }
+ }
+ 
++void DocumentItem::populatePathToObject(
++    const Gui::ViewProviderDocumentObject& obj,
++    const App::DocumentObject* parent,
++    const char* subname
++)
++{
++    // The tree item of an object that is reached through a link (e.g. a Body
++    // inside an App::Part from another document) is only created once the link
++    // item has been expanded. If there is no item for the object yet, populate
++    // the items along the given path so that it can be found.
++    if (!parent || !subname || !*subname || !obj.getObject()) {
++        return;
++    }
++    auto it = ObjectMap.find(obj.getObject());
++    if (it != ObjectMap.end() && !it->second->items.empty()) {
++        return;
++    }
++    findItemByObject(true, const_cast<App::DocumentObject*>(parent), subname, false);
++}
++
+ void DocumentItem::slotHighlightObject(
+     const Gui::ViewProviderDocumentObject& obj,
+     const Gui::HighlightMode& high,
+@@ -5227,6 +5247,9 @@ void DocumentItem::slotHighlightObject(
+         }
+         return;
+     }
++    if (set) {
++        populatePathToObject(obj, parent, subname);
++    }
+     FOREACH_ITEM(item, obj)
+     if (parent) {
+         App::DocumentObject* topParent = nullptr;
+@@ -5376,6 +5399,10 @@ void DocumentItem::slotExpandObject(
+         return;
+     }
+ 
++    if (mode == TreeItemMode::ExpandItem || mode == TreeItemMode::ExpandPath) {
++        populatePathToObject(obj, parent, subname);
++    }
++
+     FOREACH_ITEM(item, obj)
+     // All document object items must always have a parent, either another
+     // object item or document item. If not, then there is a bug somewhere
+diff --git a/src/Gui/Tree.h b/src/Gui/Tree.h
+index 079a547a2..a211ed688 100644
+--- a/src/Gui/Tree.h
++++ b/src/Gui/Tree.h
+@@ -416,6 +416,11 @@ protected:
+         const App::DocumentObject* parent,
+         const char* subname
+     );
++    void populatePathToObject(
++        const Gui::ViewProviderDocumentObject&,
++        const App::DocumentObject* parent,
++        const char* subname
++    );
+     void slotScrollToObject(const Gui::ViewProviderDocumentObject&);
+     void slotRecomputed(const App::Document& doc, const std::vector<App::DocumentObject*>& objs);
+     void slotRecomputedObject(const App::DocumentObject&);
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index d45eef277..abb889b51 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -46,6 +46,7 @@ SET(Test_SRCS
+     TestMenuBarHiddenShortcutsGui.py
+     TestBrokenXLinkPropertyGui.py
+     TestTreeEditBackgroundGui.py
++    TestTreeLinkActiveObjectGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index 7706c7ff5..5cacb7087 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -111,4 +111,5 @@ FreeCAD.__unit_test__ += [
+     "TestMenuBarHiddenShortcutsGui",
+     "TestBrokenXLinkPropertyGui",
+     "TestTreeEditBackgroundGui",
++    "TestTreeLinkActiveObjectGui",
+ ]
+diff --git a/src/Mod/Test/TestTreeLinkActiveObjectGui.py b/src/Mod/Test/TestTreeLinkActiveObjectGui.py
+new file mode 100644
+index 000000000..531ef7c19
+--- /dev/null
++++ b/src/Mod/Test/TestTreeLinkActiveObjectGui.py
+@@ -0,0 +1,107 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""An active object reached through a link to another document is shown in the tree (issue #17904)."""
++
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++    from PySide import QtCore, QtWidgets
++
++
++@unittest.skipUnless(App.GuiUp, "Requires the document tree")
++class TestTreeLinkActiveObjectGui(unittest.TestCase):
++    def setUp(self):
++        self.tempdir = tempfile.mkdtemp()
++        self.docs = []
++        self.addCleanup(self._cleanup)
++
++        self.partDoc = self._newDocument("TreeLinkActivePart17904")
++        self.part = self.partDoc.addObject("App::Part", "Part")
++        self.body = self.partDoc.addObject("PartDesign::Body", "Body")
++        self.part.addObject(self.body)
++        self.partDoc.recompute()
++        self.partDoc.saveAs(os.path.join(self.tempdir, "TreeLinkActivePart17904.FCStd"))
++
++        self.asmDoc = self._newDocument("TreeLinkActiveAsm17904")
++        self.asmDoc.saveAs(os.path.join(self.tempdir, "TreeLinkActiveAsm17904.FCStd"))
++        self.link = self.asmDoc.addObject("App::Link", "Link")
++        self.link.setLink(self.part)
++        self.asmDoc.recompute()
++        Gui.setActiveDocument(self.asmDoc.Name)
++        self._events(200)
++
++        self.trees = [
++            tree
++            for tree in Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget)
++            if tree.inherits("Gui::TreeWidget")
++        ]
++        self.assertTrue(self.trees)
++
++    def _newDocument(self, name):
++        doc = App.newDocument(name)
++        self.docs.append(doc.Name)
++        return doc
++
++    def _cleanup(self):
++        for name in reversed(self.docs):
++            if name in App.listDocuments():
++                App.closeDocument(name)
++        self._events(200)
++        shutil.rmtree(self.tempdir, ignore_errors=True)
++
++    @staticmethod
++    def _events(milliseconds=100):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(milliseconds, loop.quit)
++        loop.exec_()
++
++    def _bodyItemsUnderLink(self):
++        """Return whether each tree item of the body below the link in the assembly
++        document is highlighted. Read while walking the tree: a Python wrapper of an
++        item kept after the walk may already be invalid."""
++        items = []
++        for tree in self.trees:
++            for i in range(tree.topLevelItemCount()):
++                top = tree.topLevelItem(i)
++                if top.text(0) != self.asmDoc.Label:
++                    continue
++                stack = [top]
++                while stack:
++                    item = stack.pop()
++                    for j in range(item.childCount()):
++                        child = item.child(j)
++                        if child.text(0) == self.body.Label:
++                            items.append(self._isHighlighted(child))
++                        stack.append(child)
++        return items
++
++    @staticmethod
++    def _isHighlighted(item):
++        return item.font(0).bold() or item.background(0).style() != QtCore.Qt.NoBrush
++
++    def testActiveBodyThroughCollapsedLinkIsHighlighted(self):
++        # The link item has never been expanded, so the body has no tree item
++        # in the assembly document yet.
++        self.assertEqual(self._bodyItemsUnderLink(), [])
++
++        view = Gui.getDocument(self.asmDoc.Name).ActiveView
++        view.setActiveObject("pdbody", self.body)
++        self._events(200)
++        try:
++            self.assertEqual(view.getActiveObject("pdbody"), self.body)
++            items = self._bodyItemsUnderLink()
++            self.assertTrue(items, "The active body has no item below the link")
++            self.assertTrue(
++                any(items),
++                "The active body is not highlighted below the link",
++            )
++        finally:
++            view.setActiveObject("pdbody", None)
++            self._events(200)
++
++        self.assertFalse(any(self._bodyItemsUnderLink()))
+-- 
+2.43.0
+

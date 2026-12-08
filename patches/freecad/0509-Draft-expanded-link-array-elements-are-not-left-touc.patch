@@ -1,0 +1,100 @@
+From 11c7cc402e3f1b073c05d5ef712bc9ace28dd67a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 19:56:43 +0900
+Subject: [PATCH 509/519] Draft: expanded link array elements are not left
+ touched (FreeCAD#16368)
+
+An expanded Draft link array with AlwaysSyncPlacement reported every
+element as "still touched after recompute", on every recompute.
+DraftLink.buildShape() set each element's Placement during the array's
+execute, after the elements (which the array depends on) had been
+recomputed; the computed placements differ from the stored ones by
+rounding noise, so each assignment touched the element again.
+
+An element's placement is now only set when it differs (beyond 1e-7)
+from the computed one. When it is set, the element is purged (its
+placement is all that changed) and the objects that depend on the
+element itself, other than the array, are touched so that they still
+follow it.
+
+Test: TestDraft DraftArray.test_expanded_link_array_elements_not_left_touched_Issue16368
+(fails on 0.9.14).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/draftobjects/draftlink.py | 10 ++++++++
+ src/Mod/Draft/drafttests/test_array.py  | 31 +++++++++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/src/Mod/Draft/draftobjects/draftlink.py b/src/Mod/Draft/draftobjects/draftlink.py
+index f8383a096..17c438170 100644
+--- a/src/Mod/Draft/draftobjects/draftlink.py
++++ b/src/Mod/Draft/draftobjects/draftlink.py
+@@ -194,7 +194,17 @@ class DraftLink(DraftObject):
+                 obj.Count = len(pls)
+             if getattr(obj, "ExpandArray", False) and getattr(obj, "AlwaysSyncPlacement", False):
+                 for pla, child in zip(pls, obj.ElementList):
++                    # The elements were recomputed before the array: setting their
++                    # placement here touches them again and they were reported as
++                    # still touched after the recompute (#16368).
++                    if child.Placement.isSame(pla, 1e-7):
++                        continue
+                     child.Placement = pla
++                    child.purgeTouched()
++                    # what depends on the element itself still has to follow it
++                    for dependent in child.InList:
++                        if dependent != obj:
++                            dependent.touch()
+         else:
+             obj.PlacementList = pls
+             if obj.Count != len(pls):
+diff --git a/src/Mod/Draft/drafttests/test_array.py b/src/Mod/Draft/drafttests/test_array.py
+index 9cbf355ae..385b431d5 100644
+--- a/src/Mod/Draft/drafttests/test_array.py
++++ b/src/Mod/Draft/drafttests/test_array.py
+@@ -32,6 +32,7 @@
+ # @{
+ 
+ import Draft
++import FreeCAD as App
+ from FreeCAD import Vector
+ from drafttests import test_base
+ 
+@@ -73,4 +74,34 @@ class DraftArray(test_base.DraftTestCaseDoc):
+         self.assertEqual(array.Count, array.NumberX)
+ 
+ 
++    def test_expanded_link_array_elements_not_left_touched_Issue16368(self):
++        """The elements of an expanded link array with AlwaysSyncPlacement are not
++        left touched by the recompute of the array, and follow its placements"""
++        circle = Draft.make_circle(5, placement=App.Placement(Vector(10, 0, 0), App.Rotation()))
++        self.doc.recompute()
++        array = Draft.make_polar_array(
++            circle, number=5, angle=360, center=Vector(1, 0, 0), use_link=True
++        )
++        array.ExpandArray = True
++        array.AlwaysSyncPlacement = True
++        self.doc.recompute()
++        self.assertEqual(len(array.ElementList), 5)
++        for _ in range(2):
++            self.doc.recompute()
++            touched = [o.Name for o in self.doc.Objects if "Touched" in o.State]
++            self.assertEqual(touched, [])
++
++        array.Center = Vector(50, 0, 0)
++        self.doc.recompute()
++        touched = [o.Name for o in self.doc.Objects if "Touched" in o.State]
++        self.assertEqual(touched, [])
++        array.ExpandArray = False
++        self.doc.recompute()
++        expected = list(array.PlacementList)
++        array.ExpandArray = True
++        self.doc.recompute()
++        for pla, child in zip(expected, array.ElementList):
++            self.assertTrue(child.Placement.isSame(pla, 1e-7))
++
++
+ ## @}
+-- 
+2.43.0
+

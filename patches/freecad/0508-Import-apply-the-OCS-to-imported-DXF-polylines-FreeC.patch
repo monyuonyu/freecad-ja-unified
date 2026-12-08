@@ -1,0 +1,195 @@
+From e4e79c59601cbbc6ea4ad4698cb28980a4e3433f Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 19:50:11 +0900
+Subject: [PATCH 508/519] Import: apply the OCS to imported DXF polylines
+ (FreeCAD#17046)
+
+From AstoCAD 6cfaa17ad3e36f3e014224f7f2d8a0c903bb686a (LGPL-2.1).
+
+The vertices of 2D LWPOLYLINE and POLYLINE entities are given in the
+entity's Object Coordinate System, derived from its extrusion direction
+(group code 210). The C++ importer computed that transform
+(OCSOrientationTransform) but never applied it to polylines, so
+polylines with the normal (0, 0, -1), which some CAD programs write for
+mirrored geometry, were imported mirrored.
+
+The wire is now transformed from OCS to WCS for 2D polylines. 3D
+polylines and polygon/polyface meshes (flags 8, 16, 64) use world
+coordinates and are left alone.
+
+Also fixes two errors in the arbitrary axis algorithm that builds the
+OCS: the "close to the Z axis" test compares the absolute values of the
+normal's X and Y components (a normal such as (-1, 0, 0) took the wrong
+branch), and the computed X axis is normalized.
+
+The elevation of a LWPOLYLINE (group code 38) is still not read, as
+before; a tilted polyline with an elevation is now turned right but not
+moved along its normal.
+
+Local DXF files with such entities: the polylines of the reported
+Seite.dxf and of LibreDWG's OcsEntities2/OcsEllipses/OcsElevation test
+files move to their WCS place (checked by hand for OcsEntities2); the
+61 objects of example_r12.dxf, whose entities take the other branch of
+the arbitrary axis algorithm now, are unchanged.
+
+Tests (moved to TestDraft's DXF cases, where this tree tests the DXF
+importer): DraftDXF.test_read_dxf_lwpolyline_with_reversed_normal_Issue17046,
+test_read_dxf_lwpolyline_with_negative_x_normal_Issue17046,
+test_read_dxf_polyline_with_reversed_normal_Issue17046 (all three fail
+on 0.9.14), test_read_dxf_lwpolyline_with_default_normal_Issue17046.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/drafttests/test_dxf.py | 77 ++++++++++++++++++++++++++++
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp | 23 +++++++++
+ src/Mod/Import/App/dxf/dxf.cpp       |  5 +-
+ 3 files changed, 103 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Draft/drafttests/test_dxf.py b/src/Mod/Draft/drafttests/test_dxf.py
+index 0df24f190..e8744c22b 100644
+--- a/src/Mod/Draft/drafttests/test_dxf.py
++++ b/src/Mod/Draft/drafttests/test_dxf.py
+@@ -139,6 +139,83 @@ class DraftDXF(test_base.DraftTestCaseDoc):
+         self.doc.recompute()
+         self.assertAlmostEqual(sketch.Shape.Length, edge.Length, places=6)
+ 
++    def _read_dxf_entity_bound_box(self, entity):
++        """Import a DXF file made of the given entity records as individual shapes and
++        return the bounding box of the one shape it gives"""
++        import tempfile
++        import Import
++
++        param_path = "User parameter:BaseApp/Preferences/Mod/Import/TestDxfImportOcs"
++        param = App.ParamGet(param_path)
++        param.SetInt("DxfImportMode", 2)  # individual shapes
++        param.SetBool("dxfUseDraftVisGroups", False)
++        param.SetBool("dxfGetOriginalColors", False)
++        param.SetFloat("dxfScaling", 1.0)
++        records = ["0", "SECTION", "2", "ENTITIES"] + entity + ["0", "ENDSEC", "0", "EOF"]
++        fd, path = tempfile.mkstemp(suffix=".dxf")
++        with os.fdopen(fd, "w") as f:
++            f.write("\n".join(records) + "\n")
++        try:
++            Import.readDXF(path, self.doc.Name, True, param_path)
++        finally:
++            os.remove(path)
++            App.ParamGet("User parameter:BaseApp/Preferences/Mod/Import").RemGroup(
++                "TestDxfImportOcs"
++            )
++        shapes = [o.Shape for o in self.doc.Objects if hasattr(o, "Shape") and not o.Shape.isNull()]
++        self.assertEqual(len(shapes), 1)
++        return shapes[0].BoundBox
++
++    @staticmethod
++    def _lwpolyline_with_normal(normal):
++        # vertices (1, 0), (2, 0), (2, 1) in the OCS
++        return [
++            "0", "LWPOLYLINE", "8", "0", "90", "3", "70", "0",
++            "10", "1.0", "20", "0.0",
++            "10", "2.0", "20", "0.0",
++            "10", "2.0", "20", "1.0",
++            "210", str(normal[0]), "220", str(normal[1]), "230", str(normal[2]),
++        ]  # fmt: skip
++
++    def test_read_dxf_lwpolyline_with_reversed_normal_Issue17046(self):
++        """The vertices of a 2D polyline are in its Object Coordinate System: with the
++        extrusion direction -Z the OCS X axis is the WCS -X axis"""
++        box = self._read_dxf_entity_bound_box(self._lwpolyline_with_normal((0.0, 0.0, -1.0)))
++        self.assertAlmostEqual(box.XMin, -2.0, places=6)
++        self.assertAlmostEqual(box.XMax, -1.0, places=6)
++        self.assertAlmostEqual(box.YMin, 0.0, places=6)
++        self.assertAlmostEqual(box.YMax, 1.0, places=6)
++
++    def test_read_dxf_lwpolyline_with_negative_x_normal_Issue17046(self):
++        """Arbitrary axis algorithm for the normal -X: OCS X = WCS Z x N = -Y,
++        OCS Y = N x OCS X = +Z"""
++        box = self._read_dxf_entity_bound_box(self._lwpolyline_with_normal((-1.0, 0.0, 0.0)))
++        self.assertAlmostEqual(box.XMin, 0.0, places=6)
++        self.assertAlmostEqual(box.XMax, 0.0, places=6)
++        self.assertAlmostEqual(box.YMin, -2.0, places=6)
++        self.assertAlmostEqual(box.YMax, -1.0, places=6)
++        self.assertAlmostEqual(box.ZMin, 0.0, places=6)
++        self.assertAlmostEqual(box.ZMax, 1.0, places=6)
++
++    def test_read_dxf_polyline_with_reversed_normal_Issue17046(self):
++        """Same for an old style POLYLINE with VERTEX records"""
++        entity = ["0", "POLYLINE", "8", "0", "66", "1", "70", "0",
++                  "210", "0.0", "220", "0.0", "230", "-1.0"]  # fmt: skip
++        for x, y in ((1.0, 0.0), (2.0, 0.0), (2.0, 1.0)):
++            entity += ["0", "VERTEX", "8", "0", "10", str(x), "20", str(y), "30", "0.0"]
++        entity += ["0", "SEQEND", "8", "0"]
++        box = self._read_dxf_entity_bound_box(entity)
++        self.assertAlmostEqual(box.XMin, -2.0, places=6)
++        self.assertAlmostEqual(box.XMax, -1.0, places=6)
++
++    def test_read_dxf_lwpolyline_with_default_normal_Issue17046(self):
++        """A polyline with the default extrusion direction keeps its coordinates"""
++        box = self._read_dxf_entity_bound_box(self._lwpolyline_with_normal((0.0, 0.0, 1.0)))
++        self.assertAlmostEqual(box.XMin, 1.0, places=6)
++        self.assertAlmostEqual(box.XMax, 2.0, places=6)
++        self.assertAlmostEqual(box.YMin, 0.0, places=6)
++        self.assertAlmostEqual(box.YMax, 1.0, places=6)
++
+     def test_export_dxf(self):
+         """Create some figures and export them to a DXF file."""
+         operation = "importDXF.export"
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index 6cacfd18c..0eaa4802d 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -1538,6 +1538,29 @@ void ImpExpDxfRead::OnReadPolyline(std::list<VertexInfo>& vertices, int flags)
+         return;
+     }
+ 
++    // The vertices of a 2D polyline are given in the entity's Object Coordinate System, defined
++    // by its extrusion direction (group code 210). 3D polylines (flag 8) and polygon/polyface
++    // meshes (flags 16 and 64) use world coordinates (#17046).
++    if ((flags & (8 | 16 | 64)) == 0 && !OCSOrientationTransform.isUnity()) {
++        const Base::Matrix4D& ocs = OCSOrientationTransform;
++        gp_Trsf ocsToWcs;
++        ocsToWcs.SetValues(
++            ocs[0][0],
++            ocs[0][1],
++            ocs[0][2],
++            ocs[0][3],
++            ocs[1][0],
++            ocs[1][1],
++            ocs[1][2],
++            ocs[1][3],
++            ocs[2][0],
++            ocs[2][1],
++            ocs[2][2],
++            ocs[2][3]
++        );
++        wire = TopoDS::Wire(BRepBuilderAPI_Transform(wire, ocsToWcs, true).Shape());
++    }
++
+     if (m_importMode == ImportMode::EditableDraft) {
+         GeometryBuilder builder(wire);
+         builder.type = GeometryBuilder::PrimitiveType::PolylineFlattened;
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index d89c3a91e..3f97876ef 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -2066,8 +2066,8 @@ void CDxfRead::ResolveEntityAttributes()
+     // means the X and Y components of EntityNormalVector are less than 1/64, a value chosen because
+     // it is exactly representable in all binary floating-point systems.
+     Base::Vector3d xDirection;
+-    if (EntityNormalVector.x < ArbitraryAxisAlgorithmThreshold
+-        && EntityNormalVector.y < ArbitraryAxisAlgorithmThreshold) {
++    if (std::fabs(EntityNormalVector.x) < ArbitraryAxisAlgorithmThreshold
++        && std::fabs(EntityNormalVector.y) < ArbitraryAxisAlgorithmThreshold) {
+         // The Z axis is close to the UCS Z axis, the X direction is UCSY × OCSZ
+         static const Base::Vector3d UCSYAxis(0, 1, 0);
+         xDirection = UCSYAxis % EntityNormalVector;
+@@ -2077,6 +2077,7 @@ void CDxfRead::ResolveEntityAttributes()
+         static const Base::Vector3d UCSZAxis(0, 0, 1);
+         xDirection = UCSZAxis % EntityNormalVector;
+     }
++    xDirection.Normalize();
+     OCSOrientationTransform.setCol(0, xDirection);
+     // In all cases the Y direction is the Zdirection × XDirection which gives a right-hand
+     // orthonormal coordinate system
+-- 
+2.43.0
+

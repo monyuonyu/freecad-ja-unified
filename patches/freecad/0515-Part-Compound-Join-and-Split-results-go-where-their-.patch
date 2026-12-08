@@ -1,0 +1,186 @@
+From aed0aa05af2ec9e9b42ce1c8a69f9e1baf63e64a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 22:41:46 +0900
+Subject: [PATCH 515/519] Part: Compound, Join and Split results go where their
+ inputs were (FreeCAD#17718)
+
+Fusion, Cut, Common and Section put their result into the App::Part
+(or group) that held the inputs, through
+BOPFeatures.move_input_objects(). Part_Compound, the Join commands
+(Connect, Embed, Cutout), Boolean Fragments, XOR and Slice left the
+result at the top of the document, outside that App::Part, and the
+Compound warned that its links were out of scope.
+
+These commands now do the same as the boolean operations, through a
+new BOPFeatures.place_result(): the inputs are taken out of their
+container (unless one is in a PartDesign Body, as before) and the
+result is put there. For Slice only the sliced object is moved; the
+tools, often planes of an origin, stay where they are.
+
+Test: TestPartGui PartResultInInputsPartGuiTestCases.testResultStaysInAppPart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/BOPTools/BOPFeatures.py   |  8 +++++
+ src/Mod/Part/BOPTools/JoinFeatures.py  |  5 +++
+ src/Mod/Part/BOPTools/SplitFeatures.py | 15 +++++++++
+ src/Mod/Part/Gui/Command.cpp           | 10 ++++++
+ src/Mod/Part/TestPartGui.py            | 46 ++++++++++++++++++++++++++
+ 5 files changed, 84 insertions(+)
+
+diff --git a/src/Mod/Part/BOPTools/BOPFeatures.py b/src/Mod/Part/BOPTools/BOPFeatures.py
+index 71e35fc05..71a8438f0 100644
+--- a/src/Mod/Part/BOPTools/BOPFeatures.py
++++ b/src/Mod/Part/BOPTools/BOPFeatures.py
+@@ -92,6 +92,14 @@ class BOPFeatures:
+             target.addObject(obj)
+         return obj
+ 
++    def place_result(self, result, inputs):
++        """Put the result of an operation where its inputs were (e.g. in their
++        App::Part) and hide the inputs, as the boolean operations do."""
++        target = self.move_input_objects([obj for obj in inputs if obj])
++        if target:
++            target.addObject(result)
++        return target
++
+     def move_input_objects(self, objects):
+         targetGroup = None
+         # Never take a feature out of its Body: that breaks the Body, which does
+diff --git a/src/Mod/Part/BOPTools/JoinFeatures.py b/src/Mod/Part/BOPTools/JoinFeatures.py
+index fece129c4..1e7afb8b0 100644
+--- a/src/Mod/Part/BOPTools/JoinFeatures.py
++++ b/src/Mod/Part/BOPTools/JoinFeatures.py
+@@ -107,6 +107,11 @@ def cmdCreateJoinFeature(name, mode):
+     FreeCADGui.doCommand(
+         "for obj in j.ViewObject.Proxy.claimChildren():\n" "    obj.ViewObject.hide()"
+     )
++    FreeCADGui.addModule("BOPTools.BOPFeatures")
++    FreeCADGui.doCommand(
++        "BOPTools.BOPFeatures.BOPFeatures(App.ActiveDocument)"
++        ".place_result(j, j.ViewObject.Proxy.claimChildren())"
++    )
+ 
+     FreeCAD.ActiveDocument.commitTransaction()
+ 
+diff --git a/src/Mod/Part/BOPTools/SplitFeatures.py b/src/Mod/Part/BOPTools/SplitFeatures.py
+index 9360179f0..9024c5a64 100644
+--- a/src/Mod/Part/BOPTools/SplitFeatures.py
++++ b/src/Mod/Part/BOPTools/SplitFeatures.py
+@@ -209,6 +209,11 @@ def cmdCreateBooleanFragmentsFeature(name, mode):
+     FreeCADGui.doCommand(
+         "for obj in j.ViewObject.Proxy.claimChildren():\n" "    obj.ViewObject.hide()"
+     )
++    FreeCADGui.addModule("BOPTools.BOPFeatures")
++    FreeCADGui.doCommand(
++        "BOPTools.BOPFeatures.BOPFeatures(App.ActiveDocument)"
++        ".place_result(j, j.ViewObject.Proxy.claimChildren())"
++    )
+ 
+     FreeCAD.ActiveDocument.commitTransaction()
+ 
+@@ -414,6 +419,11 @@ def cmdCreateSliceFeature(name, mode, transaction=True):
+     FreeCADGui.doCommand(
+         "for obj in f.ViewObject.Proxy.claimChildren():\n" "    obj.ViewObject.hide()"
+     )
++    # the tools (often planes of an origin) stay where they are
++    FreeCADGui.addModule("BOPTools.BOPFeatures")
++    FreeCADGui.doCommand(
++        "BOPTools.BOPFeatures.BOPFeatures(App.ActiveDocument).place_result(f, [f.Base])"
++    )
+ 
+     if transaction:
+         FreeCAD.ActiveDocument.commitTransaction()
+@@ -655,6 +665,11 @@ def cmdCreateXORFeature(name):
+     FreeCADGui.doCommand(
+         "for obj in j.ViewObject.Proxy.claimChildren():\n" "    obj.ViewObject.hide()"
+     )
++    FreeCADGui.addModule("BOPTools.BOPFeatures")
++    FreeCADGui.doCommand(
++        "BOPTools.BOPFeatures.BOPFeatures(App.ActiveDocument)"
++        ".place_result(j, j.ViewObject.Proxy.claimChildren())"
++    )
+ 
+     FreeCAD.ActiveDocument.commitTransaction()
+ 
+diff --git a/src/Mod/Part/Gui/Command.cpp b/src/Mod/Part/Gui/Command.cpp
+index 4cc6b2404..41e890b20 100644
+--- a/src/Mod/Part/Gui/Command.cpp
++++ b/src/Mod/Part/Gui/Command.cpp
+@@ -978,6 +978,16 @@ void CmdPartCompound::activated(int iMsg)
+     openCommand(QT_TRANSLATE_NOOP("Command", "Compound"));
+     doCommand(Doc, "App.activeDocument().addObject(\"Part::Compound\",\"%s\")", FeatName.c_str());
+     runCommand(Doc, str.str().c_str());
++    // Put the compound where its shapes were (e.g. in their App::Part), as the
++    // boolean operations do (#17718)
++    addModule(Doc, "BOPTools.BOPFeatures");
++    doCommand(
++        Doc,
++        "BOPTools.BOPFeatures.BOPFeatures(App.activeDocument()).place_result("
++        "App.activeDocument().%s, App.activeDocument().%s.Links)",
++        FeatName.c_str(),
++        FeatName.c_str()
++    );
+     updateActive();
+     commitCommand();
+ }
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 7e0935bcc..e129fc21c 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -221,6 +221,52 @@ class PartMirrorGuiTestCases(unittest.TestCase):
+         self.assertEqual(f"{label} (Mirror #1)", self.mirrorBoxWithLabel(label))
+ 
+ 
++class PartResultInInputsPartGuiTestCases(unittest.TestCase):
++    """The result of Compound, Join and Split commands goes where its inputs were,
++    as the boolean operations do (issue #17718)"""
++
++    def setUp(self):
++        self.Doc = FreeCAD.newDocument("PartResultInInputsPart")
++
++    def tearDown(self):
++        FreeCADGui.Selection.clearSelection()
++        FreeCAD.closeDocument(self.Doc.Name)
++
++    def testResultStaysInAppPart(self):
++        if not FreeCAD.GuiUp:
++            self.skipTest("This test requires a graphical user interface (GUI).")
++        FreeCADGui.activateWorkbench("PartWorkbench")
++        commands = (
++            "Part_Fuse",
++            "Part_Compound",
++            "Part_JoinConnect",
++            "Part_JoinEmbed",
++            "Part_BooleanFragments",
++            "Part_XOR",
++            "Part_Slice",
++        )
++        for command in commands:
++            part = self.Doc.addObject("App::Part", "Part")
++            a = self.Doc.addObject("Part::Box", "A")
++            b = self.Doc.addObject("Part::Box", "B")
++            b.Placement.Base = FreeCAD.Vector(5, 5, 5)
++            part.addObject(a)
++            part.addObject(b)
++            self.Doc.recompute()
++            before = set(self.Doc.Objects)
++            FreeCADGui.Selection.clearSelection()
++            FreeCADGui.Selection.addSelection(a)
++            FreeCADGui.Selection.addSelection(b)
++            FreeCADGui.runCommand(command, 0)
++            QtWidgets.QApplication.processEvents()
++            self.Doc.recompute()
++            results = [o for o in self.Doc.Objects if o not in before and a in o.OutList]
++            self.assertEqual(len(results), 1, command)
++            self.assertEqual(results[0].getParent(), part, command)
++            self.assertIn(results[0], part.Group, command)
++            self.assertTrue(results[0].isValid(), command)
++
++
+ class SectionCutTestCases(unittest.TestCase):
+     def setUp(self):
+         self.Doc = FreeCAD.newDocument("SectionCut")
+-- 
+2.43.0
+
