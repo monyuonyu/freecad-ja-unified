@@ -2,7 +2,7 @@
 
 > 0.9.15 の時点の調べ。直したあとの表は 0.9.16 で足す。
 
-測定日 2026-12-08。対象は配布版 `~/opt/freecad-ja-0.9.15/squashfs-root/AppRun freecadcmd IN -o OUT`。
+測定日 2026-12-08。対象は配布版 0.9.15 の AppImage（`AppRun freecadcmd IN -o OUT`）。
 ソースは一切変えていない（調べるために読んだだけ）。
 
 - 入力はすべて自作（合成）。会社のファイルは使っていない。Jw_cad は jww-tools の `tests/data` の試験用図面だけ、3D 入りの DWG/DXF は LibreDWG の `test/test-data/example_*`。
