@@ -1,0 +1,162 @@
+From 400682a546bb8ee9c3da4325490fbe4ea2752552 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 13:12:15 +0900
+Subject: [PATCH 480/485] Sketcher: external lines end at the vertices of their
+ edges (FreeCAD#25982)
+
+A Pad of a sketch whose outline was taken from a face as external
+geometry failed with "Wire is not closed". The straight edges of the
+face had 3D curves ending about 7e-6 mm away from their vertices (within
+the vertex tolerance, as in shapes read from STEP or made by booleans);
+projectLine() in SketchObjectExternal.cpp projected curve.Value(first /
+last), while the neighbouring arcs end at the vertices, so the projected
+outline had gaps.
+
+projectLine() now takes the point of the edge's vertex for an end of the
+curve that lies within that vertex's tolerance (the nearer one, so the
+edge orientation does not matter). Infinite lines and edges without
+vertices are projected as before. Ends move by at most the vertex
+tolerance.
+
+Test: TestSketcherApp TestExternalLineEnds (the previous build leaves
+the external line 5e-6 away from the vertex).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Sketcher/App/SketchObjectExternal.cpp | 28 +++++++++
+ src/Mod/Sketcher/CMakeLists.txt               |  1 +
+ .../SketcherTests/TestExternalLineEnds.py     | 58 +++++++++++++++++++
+ src/Mod/Sketcher/TestSketcherApp.py           |  1 +
+ 4 files changed, 88 insertions(+)
+ create mode 100644 src/Mod/Sketcher/SketcherTests/TestExternalLineEnds.py
+
+diff --git a/src/Mod/Sketcher/App/SketchObjectExternal.cpp b/src/Mod/Sketcher/App/SketchObjectExternal.cpp
+index fd80cc8c4..52bbb6269 100644
+--- a/src/Mod/Sketcher/App/SketchObjectExternal.cpp
++++ b/src/Mod/Sketcher/App/SketchObjectExternal.cpp
+@@ -1250,6 +1250,34 @@ Part::Geometry* projectLine(const BRepAdaptor_Curve& curve, const Handle(Geom_Pl
+     gp_Pnt P1 = curve.Value(first);
+     gp_Pnt P2 = curve.Value(last);
+ 
++    // The edge ends at its vertices. Its 3D curve can end a little away from
++    // them (within the vertex tolerance), and the neighbouring edges of a face
++    // end at the vertices: take a vertex when the curve end is within its
++    // tolerance, or the projected outline does not close.
++    TopoDS_Vertex v1, v2;
++    TopExp::Vertices(curve.Edge(), v1, v2);
++    auto toVertex = [&v1, &v2](gp_Pnt& pnt) {
++        double best = -1.0;
++        gp_Pnt found;
++        for (const TopoDS_Vertex& v : {v1, v2}) {
++            if (v.IsNull()) {
++                continue;
++            }
++            gp_Pnt vp = BRep_Tool::Pnt(v);
++            double dist = pnt.Distance(vp);
++            if (dist <= BRep_Tool::Tolerance(v) + Precision::Confusion()
++                && (best < 0.0 || dist < best)) {
++                best = dist;
++                found = vp;
++            }
++        }
++        if (best >= 0.0) {
++            pnt = found;
++        }
++    };
++    toVertex(P1);
++    toVertex(P2);
++
+     GeomAPI_ProjectPointOnSurf proj1(P1, gPlane);
+     P1 = proj1.NearestPoint();
+     GeomAPI_ProjectPointOnSurf proj2(P2, gPlane);
+diff --git a/src/Mod/Sketcher/CMakeLists.txt b/src/Mod/Sketcher/CMakeLists.txt
+index e407ab111..981ab3a75 100644
+--- a/src/Mod/Sketcher/CMakeLists.txt
++++ b/src/Mod/Sketcher/CMakeLists.txt
+@@ -27,6 +27,7 @@ set(Sketcher_TestScripts
+     SketcherTests/TestPerpendicularPlanarProjection.py
+     SketcherTests/TestSketchInternalFaces.py
+     SketcherTests/TestSketcherEllipse.py
++    SketcherTests/TestExternalLineEnds.py
+ )
+ 
+ if(BUILD_GUI)
+diff --git a/src/Mod/Sketcher/SketcherTests/TestExternalLineEnds.py b/src/Mod/Sketcher/SketcherTests/TestExternalLineEnds.py
+new file mode 100644
+index 000000000..ee862221e
+--- /dev/null
++++ b/src/Mod/Sketcher/SketcherTests/TestExternalLineEnds.py
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""External lines end at the vertices of their edges (issue 25982)."""
++
++import unittest
++
++import FreeCAD as App
++import Part
++import Sketcher  # noqa: F401
++
++
++class TestExternalLineEnds(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("ExternalLineEnds25982")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def testLineEndsAtVertexNotCurveEnd(self):
++        """The 3D curve of a line may end a little away from its vertex (within the
++        vertex tolerance), as in faces read from STEP or made by booleans. The external
++        geometry must end at the vertex, where the neighbouring edge ends, or the
++        projected outline is not closed ("Wire is not closed" in a Pad)."""
++        V = App.Vector
++        gap = V(0, 5e-6, 0)
++        pts = [V(0, 0, 0), V(10, 0, 0), V(10, 10, 0), V(0, 10, 0)]
++        last = Part.LineSegment(pts[3], pts[0] + gap).toShape()
++        last.fixTolerance(1e-5)
++        edges = [
++            Part.LineSegment(pts[0], pts[1]).toShape(),
++            Part.LineSegment(pts[1], pts[2]).toShape(),
++            # a reversed edge: its curve runs the other way
++            Part.LineSegment(pts[3], pts[2]).toShape().reversed(),
++            last,
++        ]
++        face = Part.Face(Part.Wire(edges))
++        self.assertTrue(face.isValid())
++        # The first line's curve starts at the origin, its vertex 5e-6 away
++        first = face.Edges[0]
++        self.assertGreater(
++            (first.Curve.value(first.ParameterRange[0]) - first.Vertexes[0].Point).Length, 1e-6
++        )
++
++        source = self.doc.addObject("Part::Feature", "Outline")
++        source.Shape = face
++        sketch = self.doc.addObject("Sketcher::SketchObject", "Sketch")
++        for i in range(len(face.Edges)):
++            sketch.addExternal(source.Name, "Edge%d" % (i + 1))
++        self.doc.recompute()
++        lines = sketch.ExternalGeo[2:]
++        self.assertEqual(len(lines), 4)
++        vertices = [v.Point for v in face.Vertexes]
++        for line in lines:
++            for p in (line.StartPoint, line.EndPoint):
++                self.assertLess(min((p - v).Length for v in vertices), 1e-9, str(p))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Sketcher/TestSketcherApp.py b/src/Mod/Sketcher/TestSketcherApp.py
+index 9c77b8813..b6b497930 100644
+--- a/src/Mod/Sketcher/TestSketcherApp.py
++++ b/src/Mod/Sketcher/TestSketcherApp.py
+@@ -33,6 +33,7 @@ from SketcherTests.TestPerpendicularArcProjection import TestPerpendicularArcPro
+ from SketcherTests.TestPerpendicularPlanarProjection import TestPerpendicularPlanarProjection
+ from SketcherTests.TestSketchInternalFaces import TestSketchInternalFaces
+ from SketcherTests.TestSketcherEllipse import TestSketcherEllipse
++from SketcherTests.TestExternalLineEnds import TestExternalLineEnds
+ 
+ # Path and PartDesign tests use these functions that used to live here
+ # but moved to SketcherTests/TestSketcherSolver.py
+-- 
+2.43.0
+

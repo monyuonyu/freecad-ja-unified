@@ -1,0 +1,151 @@
+From a4bd98dabbbbd1168a9f563bb452114f2845b120 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 13:17:06 +0900
+Subject: [PATCH 481/485] Part: a bounded face left without triangles is not
+ drawn as its whole box (FreeCAD#16257)
+
+A Pad of a narrow notched ring showed a flat square over the ring at
+some Deviation / Angular deflection settings (Deviation 1, 10 degrees in
+the report). BRepMesh left the ring's caps without triangles, and the
+view provider then called Part::Tools::triangulationOfFace(), the
+fallback for infinite faces: it rebuilds a face from the surface over
+the face's whole UV box, ignoring the wires, so the ring became an
+81 x 81 square (2 triangles, area 6561 instead of 485).
+
+The UV-box face is now used only for faces with an infinite parameter
+range or without wires, as intended. For a bounded face the function
+meshes a copy of the face more finely (absolute deflection 1/1000, then
+1/4000 of its size) and returns nothing if that fails too, so the face
+is left empty rather than drawn wrong. Only the view provider of Part
+(two calls in ViewProviderExt.cpp) uses this function.
+
+Test: TestPartGui PartGuiViewProviderTestCases.testBoundedFaceLeftUnmeshedIsNotDrawnAsItsBox
+(GUI; the previous build draws Face7 with area 6561).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/Tools.cpp  | 34 ++++++++++++++++++++++++++++
+ src/Mod/Part/TestPartGui.py | 45 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 79 insertions(+)
+
+diff --git a/src/Mod/Part/App/Tools.cpp b/src/Mod/Part/App/Tools.cpp
+index f35651859..5eceb9447 100644
+--- a/src/Mod/Part/App/Tools.cpp
++++ b/src/Mod/Part/App/Tools.cpp
+@@ -22,16 +22,19 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <BRep_Tool.hxx>
+ #include <BRepAdaptor_Curve.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+ #include <BRepBndLib.hxx>
++#include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepBuilderAPI_MakeEdge.hxx>
+ #include <BRepBuilderAPI_MakeFace.hxx>
+ #include <BRepIntCurveSurface_Inter.hxx>
+ #include <BRepLProp_SLProps.hxx>
+ #include <BRepMesh_IncrementalMesh.hxx>
++#include <Bnd_Box.hxx>
+ #include <CSLib.hxx>
+ #include <Geom_BSplineSurface.hxx>
+ #include <Geom_Line.hxx>
+@@ -672,6 +675,37 @@ Handle(Poly_Triangulation) Part::Tools::triangulationOfFace(const TopoDS_Face& f
+         return nullptr;
+     }
+ 
++    bool infinite = Precision::IsInfinite(u1) || Precision::IsInfinite(u2)
++        || Precision::IsInfinite(v1) || Precision::IsInfinite(v2);
++    if (!infinite && TopExp_Explorer(face, TopAbs_WIRE).More()) {
++        // A bounded face that the mesher left without triangles (it can happen
++        // with coarse deflection settings, e.g. a narrow ring). The face rebuilt
++        // below spans the whole UV box of the surface, ignoring the wires: the
++        // ring would show as a filled square. Mesh a copy of the face itself more
++        // finely instead, and leave the face empty if that fails too.
++        try {
++            Bnd_Box box;
++            BRepBndLib::Add(face, box);
++            if (box.IsVoid()) {
++                return nullptr;
++            }
++            double xMin {}, yMin {}, zMin {}, xMax {}, yMax {}, zMax {};
++            box.Get(xMin, yMin, zMin, xMax, yMax, zMax);
++            double size = std::max({xMax - xMin, yMax - yMin, zMax - zMin});
++            for (double factor : {1e-3, 2.5e-4}) {
++                TopoDS_Face copy = TopoDS::Face(BRepBuilderAPI_Copy(face, true, false).Shape());
++                BRepMesh_IncrementalMesh(copy, size * factor, false, 0.2, false);
++                Handle(Poly_Triangulation) fine = BRep_Tool::Triangulation(copy, loc);
++                if (!fine.IsNull() && fine->NbTriangles() > 0) {
++                    return fine;
++                }
++            }
++        }
++        catch (const Standard_Failure&) {
++        }
++        return nullptr;
++    }
++
+     auto selectRange = [](double& p1, double& p2) {
+         if (Precision::IsInfinite(p1) && Precision::IsInfinite(p2)) {
+             p1 = -50.0;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 78a5d5a81..7e0935bcc 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -82,6 +82,51 @@ class PartGuiViewProviderTestCases(unittest.TestCase):
+         with self.assertRaises(TypeError):
+             box.ViewObject.dropObject(box, 0)
+ 
++    def testBoundedFaceLeftUnmeshedIsNotDrawnAsItsBox(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/16257
++        # At coarse settings BRepMesh leaves the caps of this narrow notched
++        # ring without triangles. The view provider then used the fallback for
++        # infinite faces, which draws the surface over the face's whole UV box:
++        # an 81 x 81 square instead of the ring.
++        from pivy import coin
++
++        V = FreeCAD.Vector
++        outer = Part.Face(Part.Wire(Part.makeCircle(40.5)))
++        inner = Part.Face(Part.Wire(Part.makeCircle(38.5)))
++        notch = Part.Face(Part.Wire(Part.makeCircle(3, V(-40, 0, 0))))
++        notch = notch.common(Part.makeBox(10, 10, 1, V(-40.3903, -5, -0.5)))
++        ring = outer.cut(inner.fuse(notch)).removeSplitter().Faces[0]
++        feature = self.Doc.addObject("Part::Feature", "Ring")
++        feature.Shape = ring.extrude(V(0, 0, 14))
++        feature.ViewObject.Deviation = 1.0
++        feature.ViewObject.AngularDeflection = 10.0
++        self.Doc.recompute()
++        FreeCADGui.updateGui()
++
++        root = feature.ViewObject.RootNode
++        search = coin.SoSearchAction()
++        search.setType(coin.SoType.fromName("SoBrepFaceSet"))
++        search.setInterest(coin.SoSearchAction.FIRST)
++        search.apply(root)
++        faceset = search.getPath().getTail()
++        search = coin.SoSearchAction()
++        search.setType(coin.SoCoordinate3.getClassTypeId())
++        search.setInterest(coin.SoSearchAction.FIRST)
++        search.apply(root)
++        coords = search.getPath().getTail()
++        points = [V(*coords.point[i].getValue()) for i in range(coords.point.getNum())]
++        index = [faceset.coordIndex[i] for i in range(faceset.coordIndex.getNum())]
++        parts = [faceset.partIndex[i] for i in range(faceset.partIndex.getNum())]
++        self.assertEqual(len(parts), len(feature.Shape.Faces))
++        first = 0
++        for i, (face, count) in enumerate(zip(feature.Shape.Faces, parts)):
++            area = 0.0
++            for k in range(first, first + count):
++                a, b, c = [points[index[4 * k + j]] for j in range(3)]
++                area += (b - a).cross(c - a).Length / 2
++            first += count
++            self.assertLess(area, face.Area * 1.1, "Face%d is drawn too large" % (i + 1))
++
+     def tearDown(self):
+         # closing doc
+         FreeCAD.closeDocument("PartGuiTest")
+-- 
+2.43.0
+

@@ -1,0 +1,284 @@
+From 7d3044b2b7bca61eceb0db5e56d1ab2cd47d74c4 Mon Sep 17 00:00:00 2001
+From: Roy-043 <70520633+Roy-043@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:20:07 +0100
+Subject: [PATCH 479/485] BIM: circles and arcs keep their geometry through IFC
+ (FreeCAD#24308)
+
+A Draft circle or arc converted to strict IFC (exported to IFC and read
+back) had no edges, while rectangles kept theirs ("DEBUG: Invalid
+iterator" in the report view). The exporter writes them as an
+IfcCompositeCurve of IfcTrimmedCurve segments, and get2DShape() in
+importIFCHelper read only IfcPolyline and IfcCircle segments of a
+composite curve (the circle branch also used trim values of an earlier
+element).
+
+Trimmed curves are now read by one helper (getArc / getTrimmedCurve /
+getCompositeCurve) used both on their own and inside composite curves;
+an unknown segment is reported instead of giving wrong edges, and
+IfcLine is accepted as a 2D representation.
+
+From FreeCAD PR #31598 (975537f2ff9b, Roy-043, merged 2026-12-07);
+importIFCHelper.py applies as is, the test is registered by hand in
+CMakeLists.txt and TestArch.py (the neighbouring lines differ here).
+
+Test: TestArch TestIfcExportImport2D (from the PR; the previous build
+reads 8 edges instead of 14).
+
+Co-authored-by: pre-commit-ci[bot] <66853113+pre-commit-ci[bot]@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/CMakeLists.txt                    |  1 +
+ src/Mod/BIM/TestArch.py                       |  1 +
+ src/Mod/BIM/bimtests/TestIfcExportImport2D.py | 90 ++++++++++++++++++
+ src/Mod/BIM/importers/importIFCHelper.py      | 93 ++++++++++++-------
+ 4 files changed, 151 insertions(+), 34 deletions(-)
+ create mode 100644 src/Mod/BIM/bimtests/TestIfcExportImport2D.py
+
+diff --git a/src/Mod/BIM/CMakeLists.txt b/src/Mod/BIM/CMakeLists.txt
+index 126b51ecf..7b98f84aa 100644
+--- a/src/Mod/BIM/CMakeLists.txt
++++ b/src/Mod/BIM/CMakeLists.txt
+@@ -272,6 +272,7 @@ SET(bimtests_SRCS
+     bimtests/TestArchStairsGui.py
+     bimtests/TestArchReport.py
+     bimtests/TestArchReportGui.py
++    bimtests/TestIfcExportImport2D.py
+ )
+ 
+ set(bimtests_FIXTURES
+diff --git a/src/Mod/BIM/TestArch.py b/src/Mod/BIM/TestArch.py
+index f5f69407d..f2a0c260a 100644
+--- a/src/Mod/BIM/TestArch.py
++++ b/src/Mod/BIM/TestArch.py
+@@ -50,3 +50,4 @@ from bimtests.TestArchComponent import TestArchComponent
+ from bimtests.TestWebGLExport import TestWebGLExport
+ from bimtests.TestArchReport import TestArchReport
+ from bimtests.TestArchCovering import TestArchCovering
++from bimtests.TestIfcExportImport2D import TestIfcExportImport2D
+diff --git a/src/Mod/BIM/bimtests/TestIfcExportImport2D.py b/src/Mod/BIM/bimtests/TestIfcExportImport2D.py
+new file mode 100644
+index 000000000..e93991603
+--- /dev/null
++++ b/src/Mod/BIM/bimtests/TestIfcExportImport2D.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++# ***************************************************************************
++# *                                                                         *
++# *   Copyright (c) 2026 FreeCAD Developers                                 *
++# *                                                                         *
++# *   This file is part of FreeCAD.                                         *
++# *                                                                         *
++# *   FreeCAD is free software: you can redistribute it and/or modify it    *
++# *   under the terms of the GNU Lesser General Public License as           *
++# *   published by the Free Software Foundation, either version 2.1 of the  *
++# *   License, or (at your option) any later version.                       *
++# *                                                                         *
++# *   FreeCAD is distributed in the hope that it will be useful, but        *
++# *   WITHOUT ANY WARRANTY; without even the implied warranty of            *
++# *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU      *
++# *   Lesser General Public License for more details.                       *
++# *                                                                         *
++# *   You should have received a copy of the GNU Lesser General Public      *
++# *   License along with FreeCAD. If not, see                               *
++# *   <https://www.gnu.org/licenses/>.                                      *
++# *                                                                         *
++# ***************************************************************************
++
++import os
++import shutil
++import tempfile
++
++import Draft
++from bimtests import TestArchBase
++from importers import exportIFC
++from nativeifc import ifc_import
++
++
++class TestIfcExportImport2D(TestArchBase.TestArchBase):
++    """
++    Unit test to check the export and import of 2D geometry.
++    Currently only straight and circular edges are supported.
++    """
++
++    def setUp(self):
++        super().setUp()
++        self.test_dir = tempfile.mkdtemp()
++        self.test_filename = os.path.join(self.test_dir, "TestIFCExportImport2D.ifc")
++
++    def tearDown(self):
++        shutil.rmtree(self.test_dir, ignore_errors=True)
++        super().tearDown()
++
++    def test_export_import(self):
++
++        # Create 4 Draft objects:
++        cir = Draft.make_circle(50)
++        arc = Draft.make_circle(60, startangle=0, endangle=90)
++        rec_1 = Draft.make_rectangle(60, 40)
++        rec_2 = Draft.make_rectangle(80, 60)
++        rec_2.FilletRadius = 10
++        self.document.recompute()
++
++        # Export:
++        exportIFC.export([cir, arc, rec_1, rec_2], self.test_filename)
++
++        # Import:
++        ifc_import.insert(
++            self.test_filename,
++            self.document.Name,
++            strategy=2,  # All individual IFC objects.
++            shapemode=0,  # Load the shape.
++            switchwb=None,  # Document unlocked.
++            silent=True,
++            singledoc=False,
++        )
++
++        # Verify import:
++        # We check the number of edges, not their curve.
++
++        # Expected number of edges for the imported 2D objects:
++        # 1 circle:              1
++        # 1 arc:                 1
++        # 1 rectangle:           4
++        # 1 filleted rectangle:  8 +
++        # --------------------------
++        # TOTAL:                14
++
++        # 2D geometry is exported as "IfcAnnotation". We filter for that
++        # to exclude old objects and the BIM containers (project and building)
++        # created by the exporter:
++        objs = Draft.getObjectsOfType(self.document.Objects, "IfcAnnotation")
++        total_edges = sum(len(obj.Shape.Edges) for obj in objs)
++        self.assertEqual(total_edges, 14)
+diff --git a/src/Mod/BIM/importers/importIFCHelper.py b/src/Mod/BIM/importers/importIFCHelper.py
+index 63a672b01..81e69f5c9 100644
+--- a/src/Mod/BIM/importers/importIFCHelper.py
++++ b/src/Mod/BIM/importers/importIFCHelper.py
+@@ -829,6 +829,46 @@ def get2DShape(representation, scaling=1000, notext=False):
+         r = ent.Radius * scaling
+         return Part.makeCircle(r, c)
+ 
++    def getArc(ent):
++        base = ent.BasisCurve
++        t1 = ent.Trim1[0].wrappedValue
++        t2 = ent.Trim2[0].wrappedValue
++        if not ent.SenseAgreement:
++            t1, t2 = t2, t1
++        bc = getCircle(base)
++        if math.isclose(t1, t2, abs_tol=1e-7):
++            return bc
++        e = Part.ArcOfCircle(bc.Curve, math.radians(t1), math.radians(t2)).toShape()
++        d = base.Position.RefDirection.DirectionRatios
++        v = FreeCAD.Vector(d[0], d[1], d[2] if len(d) > 2 else 0)
++        a = -DraftVecUtils.angle(v)
++        e.rotate(bc.Curve.Center, FreeCAD.Vector(0, 0, 1), math.degrees(a))
++        return e
++
++    def getTrimmedCurve(ent):
++        base = ent.BasisCurve
++        if base.is_a("IfcPolyline"):
++            return getPolyline(base)
++        elif base.is_a("IfcCircle"):
++            return getArc(ent)
++        else:
++            return None
++
++    def getCompositeCurve(ent):
++        result = []
++        for segm in ent.Segments:
++            base = segm.ParentCurve
++            if base.is_a("IfcPolyline"):
++                result.append(getPolyline(base))
++            elif base.is_a("IfcCircle"):
++                result.append(getArc(segm))
++            elif base.is_a("IfcTrimmedCurve"):
++                curve = getTrimmedCurve(base)
++                if curve is None:
++                    return []
++                result.append(curve)
++        return result
++
+     def getCurveSet(ent):
+         result = []
+         if ent.is_a() in ["IfcGeometricCurveSet", "IfcGeometricSet"]:
+@@ -855,35 +895,17 @@ def get2DShape(representation, scaling=1000, notext=False):
+             elif el.is_a("IfcCircle"):
+                 result.append(getCircle(el))
+             elif el.is_a("IfcTrimmedCurve"):
+-                base = el.BasisCurve
+-                t1 = el.Trim1[0].wrappedValue
+-                t2 = el.Trim2[0].wrappedValue
+-                if not el.SenseAgreement:
+-                    t1, t2 = t2, t1
+-                if base.is_a("IfcPolyline"):
+-                    bc = getPolyline(base)
+-                    result.append(bc)
+-                elif base.is_a("IfcCircle"):
+-                    bc = getCircle(base)
+-                    e = Part.ArcOfCircle(bc.Curve, math.radians(t1), math.radians(t2)).toShape()
+-                    d = base.Position.RefDirection.DirectionRatios
+-                    v = FreeCAD.Vector(d[0], d[1], d[2] if len(d) > 2 else 0)
+-                    a = -DraftVecUtils.angle(v)
+-                    e.rotate(bc.Curve.Center, FreeCAD.Vector(0, 0, 1), math.degrees(a))
+-                    result.append(e)
++                curve = getTrimmedCurve(el)
++                if curve is None:
++                    print("getCurveSet: unhandled entity: ", el)
++                    return []
++                result.append(curve)
+             elif el.is_a("IfcCompositeCurve"):
+-                for base in el.Segments:
+-                    if base.ParentCurve.is_a("IfcPolyline"):
+-                        bc = getPolyline(base.ParentCurve)
+-                        result.append(bc)
+-                    elif base.ParentCurve.is_a("IfcCircle"):
+-                        bc = getCircle(base.ParentCurve)
+-                        e = Part.ArcOfCircle(bc.Curve, math.radians(t1), math.radians(t2)).toShape()
+-                        d = base.Position.RefDirection.DirectionRatios
+-                        v = FreeCAD.Vector(d[0], d[1], d[2] if len(d) > 2 else 0)
+-                        a = -DraftVecUtils.angle(v)
+-                        e.rotate(bc.Curve.Center, FreeCAD.Vector(0, 0, 1), math.degrees(a))
+-                        result.append(e)
++                curves = getCompositeCurve(el)
++                if not curves:
++                    print("getCurveSet: unhandled entity: ", el)
++                    return []
++                result.extend(curves)
+             elif el.is_a("IfcIndexedPolyCurve"):
+                 coords = el.Points.CoordList
+ 
+@@ -902,14 +924,16 @@ def get2DShape(representation, scaling=1000, notext=False):
+                     verts = [v.multiply(scaling) for v in verts]
+                     result.append(Part.makePolygon(verts))
+                 else:
+-                    for s in el.Segments:
+-                        if s.is_a("IfcLineIndex"):
+-                            result.append(Part.makePolygon(index2points(s)))
+-                        elif s.is_a("IfcArcIndex"):
+-                            [p1, p2, p3] = index2points(s)
++                    for segm in el.Segments:
++                        if segm.is_a("IfcLineIndex"):
++                            result.append(Part.makePolygon(index2points(segm)))
++                        elif segm.is_a("IfcArcIndex"):
++                            [p1, p2, p3] = index2points(segm)
+                             result.append(Part.Arc(p1, p2, p3))
+                         else:
+-                            raise RuntimeError("Illegal IfcIndexedPolyCurve segment: " + s.is_a())
++                            raise RuntimeError(
++                                "Illegal IfcIndexedPolyCurve segment: " + segm.is_a()
++                            )
+             else:
+                 print("importIFCHelper.getCurveSet: unhandled element: ", el)
+ 
+@@ -944,6 +968,7 @@ def get2DShape(representation, scaling=1000, notext=False):
+                     # do not return because there might be more than one representation
+                     # return []  # TODO dirty hack... Object creation should not be done here
+     elif representation.is_a() in [
++        "IfcLine",
+         "IfcPolyline",
+         "IfcCircle",
+         "IfcTrimmedCurve",
+-- 
+2.43.0
+

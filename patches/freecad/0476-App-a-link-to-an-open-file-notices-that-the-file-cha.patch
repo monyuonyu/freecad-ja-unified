@@ -1,0 +1,117 @@
+From 769c5881b1acf5ccd11a7e52497f5c0c7dc60830 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 13:02:45 +0900
+Subject: [PATCH 476/485] App: a link to an open file notices that the file
+ changed (FreeCAD#25295)
+
+From AstoCAD 11c9c5beab9bf28a0da7e32b75b7ab4a780a4715 (LGPL-2.1).
+
+A SubShapeBinder (or App::Link, or an expression) pointing into another
+file kept the old shape when that file was opened, changed and saved
+before the file using it was opened: the binder was not marked touched
+and a recompute did not update it. PropertyXLink::Restore() set the
+time stamp read from the file and then called setValue(), which, when
+the linked document is already open, overwrote it with that document's
+current LastModifiedDate; checkRestore() then always saw equal stamps.
+When the linked file is opened after the owner, the saved stamp was kept
+and the change was found.
+
+Restore() now puts the saved stamp back after setValue(), so both orders
+behave the same. After a recompute and save the link is up to date again.
+
+Test: Test Document.DocumentXLinkStampCases (the test from AstoCAD, plus
+a check that the owner is not touched again after recompute and save;
+the repro shows the binder at the old volume 1000 on the previous build,
+3000 now).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/PropertyLinks.cpp |  5 ++++
+ src/Mod/Test/Document.py  | 58 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+)
+
+diff --git a/src/App/PropertyLinks.cpp b/src/App/PropertyLinks.cpp
+index 7b7001504..7b4f744fd 100644
+--- a/src/App/PropertyLinks.cpp
++++ b/src/App/PropertyLinks.cpp
+@@ -4428,6 +4428,11 @@ void PropertyXLink::Restore(Base::XMLReader& reader)
+     if (!file.empty() || (!object && !name.empty())) {
+         this->stamp = stampAttr;
+         setValue(std::move(file), std::move(name), std::move(subs), std::move(shadows));
++        // setValue() takes the stamp of an already opened linked document.
++        // Keep the saved one, so that checkRestore() can detect the change.
++        if (!stampAttr.empty()) {
++            this->stamp = stampAttr;
++        }
+     }
+     else {
+         setValue(object, std::move(subs), std::move(shadows));
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index bc7b92a5f..035fea8a9 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -3049,3 +3049,61 @@ class MultiDocumentUndo(unittest.TestCase):
+         # closing doc
+         FreeCAD.closeDocument("Doc1")
+         FreeCAD.closeDocument("Doc2")
++
++
++class DocumentXLinkStampCases(unittest.TestCase):
++    """External links must notice a linked document saved after them."""
++
++    def setUp(self):
++        from pathlib import Path
++
++        self.previous_document = FreeCAD.ActiveDocument.Name if FreeCAD.ActiveDocument else None
++        self.initial_documents = set(FreeCAD.listDocuments())
++        storage = tempfile.TemporaryDirectory()
++        self.addCleanup(storage.cleanup)
++        self.directory = Path(storage.name)
++
++    def tearDown(self):
++        for name in reversed(list(FreeCAD.listDocuments())):
++            if name not in self.initial_documents:
++                FreeCAD.closeDocument(name)
++        if self.previous_document in FreeCAD.listDocuments():
++            FreeCAD.setActiveDocument(self.previous_document)
++
++    def test_link_touched_when_open_linked_document_changed(self):
++        # Issue #25295: when the linked document was opened, changed and saved
++        # before the owner was opened, the link was not marked touched.
++        import time
++
++        source_file = self.directory / "Source.FCStd"
++        owner_file = self.directory / "Owner.FCStd"
++        source = FreeCAD.newDocument("StampLinkSource")
++        target = source.addObject("App::FeaturePython", "Target")
++        source.saveAs(str(source_file))
++        owner = FreeCAD.newDocument("StampLinkOwner")
++        owner.saveAs(str(owner_file))
++        owner.addObject("App::Link", "Link").LinkedObject = target
++        owner.recompute()
++        owner.save()
++        FreeCAD.closeDocument(owner.Name)
++
++        # Unchanged linked document: the link stays up to date
++        owner = FreeCAD.openDocument(str(owner_file))
++        self.assertNotIn("Touched", owner.Link.State)
++        FreeCAD.closeDocument(owner.Name)
++
++        # The saved time stamp has a resolution of one second
++        time.sleep(1.1)
++        source.Target.Label = "ChangedTarget"
++        source.save()
++
++        owner = FreeCAD.openDocument(str(owner_file))
++        self.assertEqual(owner.Link.LinkedObject, source.Target)
++        self.assertIn("Touched", owner.Link.State)
++
++        # Once recomputed and saved, the owner is up to date again
++        owner.recompute()
++        owner.save()
++        FreeCAD.closeDocument(owner.Name)
++        owner = FreeCAD.openDocument(str(owner_file))
++        self.assertNotIn("Touched", owner.Link.State)
+-- 
+2.43.0
+

@@ -1,0 +1,201 @@
+From bb300deef0ba815327e0ff17a5302a20b6e332c9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 13:24:31 +0900
+Subject: [PATCH 483/485] Import: STEP export of a single App::Part keeps its
+ placement (FreeCAD#25150)
+
+Exporting one App::Part (or another assembly container) on its own to
+STEP wrote its contents at the origin, even with "Export single object
+placement" (keepPlacement); a single Box with the same placement was
+written at its place. ExportOCAF2::exportObject() makes such an object
+a root assembly of the file, and a root has no location in STEP, so the
+placement was dropped; with several objects each is a component of a new
+root and keeps it.
+
+With keepPlacement, the components of such a placed root assembly now
+take its placement in their locations (their shapes are read with the
+Transform option), the same result as the "conceal the transformation"
+done for a single non-assembly object. Without keepPlacement, with a
+Part at the origin, and with several objects nothing changes. The legacy
+exporter (ExportOCAF) is not changed.
+
+The class ExportOCAF2 is declared both in ExportOCAF2.h and in
+ImportOCAF2.h (used by AppImportPy.cpp); the two new members are added to
+both so that the declarations stay the same.
+
+Test: TestImportGui StepPlacementTest (GUI module; STEP round trips of a
+single placed Part, with and without keepPlacement, and of two objects;
+the previous build puts the single Part at the origin).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/ExportOCAF2.cpp | 17 ++++++-
+ src/Mod/Import/App/ExportOCAF2.h   |  5 ++
+ src/Mod/Import/App/ImportOCAF2.h   |  5 ++
+ src/Mod/Import/TestImportGui.py    | 77 ++++++++++++++++++++++++++++++
+ 4 files changed, 103 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Import/App/ExportOCAF2.cpp b/src/Mod/Import/App/ExportOCAF2.cpp
+index ba300526f..f9e5d2dd2 100644
+--- a/src/Mod/Import/App/ExportOCAF2.cpp
++++ b/src/Mod/Import/App/ExportOCAF2.cpp
+@@ -390,9 +390,11 @@ TDF_Label ExportOCAF2::exportObject(
+ )
+ {
+     App::DocumentObject* obj;
++    // The components of a placed root assembly take its placement (see below)
++    bool transform = !sub || (parent == placedRootLabel && parentObj == placedRoot);
+     auto shape = Part::Feature::getTopoShape(
+         parentObj,
+-        (sub ? Part::ShapeOption::NoFlag : Part::ShapeOption::Transform),
++        (transform ? Part::ShapeOption::Transform : Part::ShapeOption::NoFlag),
+         sub,
+         nullptr,
+         &obj
+@@ -531,6 +533,17 @@ TDF_Label ExportOCAF2::exportObject(
+     // Create a new assembly
+     label = aShapeTool->NewShape();
+ 
++    // A single assembly exported on its own (no parent) is a root of the
++    // file, and a root has no location in STEP: its placement was lost. With
++    // keepPlacement, put the placement into the locations of its components,
++    // as a single non-assembly object is placed above.
++    App::DocumentObject* prevPlacedRoot = placedRoot;
++    TDF_Label prevPlacedRootLabel = placedRootLabel;
++    if (parent.IsNull() && options.keepPlacement && shape.getPlacement() != Base::Placement()) {
++        placedRoot = obj;
++        placedRootLabel = label;
++    }
++
+     // check for link array
+     auto linkArray = obj->getLinkedObject(true)->getExtensionByType<App::LinkBaseExtension>(true);
+     if (linkArray && (linkArray->getShowElementValue() || !linkArray->getElementCountValue())) {
+@@ -611,6 +624,8 @@ TDF_Label ExportOCAF2::exportObject(
+     if (!groupLinks.empty() && groupLinks.back() == obj) {
+         groupLinks.pop_back();
+     }
++    placedRoot = prevPlacedRoot;
++    placedRootLabel = prevPlacedRootLabel;
+ 
+     // Finished adding components. Now retrieve the computed non-located shape
+     auto baseShape = shape;
+diff --git a/src/Mod/Import/App/ExportOCAF2.h b/src/Mod/Import/App/ExportOCAF2.h
+index 356ad5028..e4bd05bde 100644
+--- a/src/Mod/Import/App/ExportOCAF2.h
++++ b/src/Mod/Import/App/ExportOCAF2.h
+@@ -111,6 +111,11 @@ private:
+ 
+     std::vector<App::DocumentObject*> groupLinks;
+ 
++    // A single assembly exported with keepPlacement: its placement is put
++    // into the locations of its components (a root has no location in STEP)
++    App::DocumentObject* placedRoot = nullptr;
++    TDF_Label placedRootLabel;
++
+     GetShapeColorsFunc getShapeColors;
+ 
+     ExportOCAFOptions options;
+diff --git a/src/Mod/Import/App/ImportOCAF2.h b/src/Mod/Import/App/ImportOCAF2.h
+index a8d5566f7..0f8913417 100644
+--- a/src/Mod/Import/App/ImportOCAF2.h
++++ b/src/Mod/Import/App/ImportOCAF2.h
+@@ -296,6 +296,11 @@ private:
+ 
+     std::vector<App::DocumentObject*> groupLinks;
+ 
++    // A single assembly exported with keepPlacement: its placement is put
++    // into the locations of its components (a root has no location in STEP)
++    App::DocumentObject* placedRoot = nullptr;
++    TDF_Label placedRootLabel;
++
+     GetShapeColorsFunc getShapeColors;
+ 
+     ExportOCAFOptions options;
+diff --git a/src/Mod/Import/TestImportGui.py b/src/Mod/Import/TestImportGui.py
+index 9d0a4a813..f1359aff9 100644
+--- a/src/Mod/Import/TestImportGui.py
++++ b/src/Mod/Import/TestImportGui.py
+@@ -91,3 +91,80 @@ class ExportImportTest(unittest.TestCase):
+ 
+         mat = paths.get(1).getTail()
+         self.assertEqual(mat.diffuseColor.getNum(), 6)
++
++
++class StepPlacementTest(unittest.TestCase):
++    """The placement of a single App::Part exported to STEP (issue #25150)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("StepPlacement")
++        self.dir = tempfile.mkdtemp()
++        part = self.doc.addObject("App::Part", "Part")
++        part.Placement = App.Placement(App.Vector(50, 0, 0), App.Rotation(App.Vector(0, 0, 1), 90))
++        part.newObject("Part::Box", "Cube")
++        inner = part.newObject("App::Part", "Inner")
++        inner.Placement.Base = App.Vector(0, 0, 20)
++        inner.newObject("Part::Cylinder", "Cylinder")
++        other = self.doc.addObject("Part::Box", "Other")
++        other.Placement.Base = App.Vector(-30, 0, 0)
++        self.doc.recompute()
++        self.part = part
++        self.other = other
++
++    def tearDown(self):
++        for name in list(App.listDocuments()):
++            if name.startswith("StepPlacement"):
++                App.closeDocument(name)
++
++    def roundTrip(self, objs, keepPlacement):
++        import Import
++        import Part
++
++        fileName = os.path.join(self.dir, "out.step")
++        Import.export(objs, fileName, legacy=False, keepPlacement=keepPlacement)
++        doc = App.newDocument("StepPlacementRead")
++        Import.insert(fileName, doc.Name)
++        doc.recompute()
++        bounds = App.BoundBox()
++        for obj in doc.RootObjects:
++            shape = Part.getShape(obj)
++            if not shape.isNull():
++                bounds.add(shape.BoundBox)
++        App.closeDocument(doc.Name)
++        return bounds
++
++    def assertSameBounds(self, bounds, expected):
++        for a, b in (
++            (bounds.XMin, expected.XMin),
++            (bounds.YMin, expected.YMin),
++            (bounds.ZMin, expected.ZMin),
++            (bounds.XMax, expected.XMax),
++            (bounds.YMax, expected.YMax),
++            (bounds.ZMax, expected.ZMax),
++        ):
++            self.assertAlmostEqual(a, b, places=4, msg="%s != %s" % (bounds, expected))
++
++    def testSinglePartKeepsPlacement(self):
++        import Part
++
++        bounds = self.roundTrip([self.part], keepPlacement=True)
++        self.assertSameBounds(bounds, Part.getShape(self.part).BoundBox)
++
++    def testSinglePartWithoutKeepPlacement(self):
++        # unchanged: without the option the Part is written at the origin
++        import Part
++
++        bounds = self.roundTrip([self.part], keepPlacement=False)
++        local = Part.getShape(self.part, transform=False).BoundBox
++        self.assertSameBounds(bounds, local)
++
++    def testSeveralObjectsKeepPlacement(self):
++        # unchanged: several objects are components and keep their placement
++        import Part
++
++        expected = Part.getShape(self.part).BoundBox
++        expected.add(self.other.Shape.BoundBox)
++        for keep in (True, False):
++            with self.subTest(keepPlacement=keep):
++                bounds = self.roundTrip([self.part, self.other], keepPlacement=keep)
++                self.assertSameBounds(bounds, expected)
+-- 
+2.43.0
+

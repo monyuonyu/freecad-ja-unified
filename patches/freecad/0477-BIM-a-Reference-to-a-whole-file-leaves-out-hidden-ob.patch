@@ -1,0 +1,138 @@
+From 0223fc004403bc173f9cbf2e18735523079ec277 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 8 Dec 2026 13:03:51 +0900
+Subject: [PATCH 477/485] BIM: a Reference to a whole file leaves out hidden
+ objects (FreeCAD#23142)
+
+From AstoCAD b7ca115d7a22f68722837cdaf01512d9e0a9b3df (LGPL-2.1).
+
+An Arch Reference to a whole FCStd file (no Part chosen) combined the
+stored shape of every object of the file except BuildingParts, so the
+hidden inputs of a boolean (the box and cylinder of a Part Common, the
+structures of a cut) were shown together with the result.
+getPartsListFCSTD() did not read the objects' Visibility.
+
+It now reads Visibility from Document.xml and sets the existing "not in
+the whole object" flag for hidden objects, which execute() and
+getColors() already honour. A Part chosen explicitly is still loaded
+even if it is hidden, and the parts list of the task panel is unchanged.
+(The AstoCAD change also adjusts a comment about PartDesign Body
+features from an earlier AstoCAD change that this build does not have.)
+
+Test: TestArch TestArchReference.test_wholeFileSkipsHiddenObjects (the
+previous build gives 3 solids instead of 1).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/ArchReference.py              | 16 +++++++--
+ src/Mod/BIM/bimtests/TestArchReference.py | 41 +++++++++++++++++++++++
+ 2 files changed, 55 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/BIM/ArchReference.py b/src/Mod/BIM/ArchReference.py
+index dd3076f83..83bc819b6 100644
+--- a/src/Mod/BIM/ArchReference.py
++++ b/src/Mod/BIM/ArchReference.py
+@@ -173,7 +173,8 @@ class ArchReference:
+                             for part in self.parts.values():
+                                 if part[3]:
+                                     # Do not include BuildingParts as their
+-                                    # shape is just a copy of their group:
++                                    # shape is just a copy of their group,
++                                    # nor hidden objects:
+                                     continue
+                                 f = zdoc.open(part[1])
+                                 shapedata = f.read()
+@@ -391,6 +392,8 @@ class ArchReference:
+             materials = {}
+             is_buildingpart = False
+             writemode = False
++            visible = True
++            readvisibility = False
+             for line in docf:
+                 line = line.decode("utf8")
+                 if "<Object name=" in line:
+@@ -422,15 +425,24 @@ class ArchReference:
+                         materials[n[0]] = v[0]
+                 elif writemode and "</Map>" in line:
+                     writemode = False
++                elif '<Property name="Visibility"' in line:
++                    readvisibility = True
++                elif readvisibility and "<Bool value=" in line:
++                    visible = 'value="false"' not in line
++                    readvisibility = False
+                 elif "</Object>" in line:
+                     if name and label and part:
+-                        parts[name] = [label, part, materials, is_buildingpart]
++                        # hidden objects (e.g. the inputs of a boolean operation)
++                        # are not included in the whole object either:
++                        parts[name] = [label, part, materials, is_buildingpart or not visible]
+                     name = None
+                     label = None
+                     part = None
+                     materials = {}
+                     is_buildingpart = False
+                     writemode = False
++                    visible = True
++                    readvisibility = False
+         return parts
+ 
+     def getIfcFile(self, filename):
+diff --git a/src/Mod/BIM/bimtests/TestArchReference.py b/src/Mod/BIM/bimtests/TestArchReference.py
+index ed515d0f8..6e3c02e03 100644
+--- a/src/Mod/BIM/bimtests/TestArchReference.py
++++ b/src/Mod/BIM/bimtests/TestArchReference.py
+@@ -19,6 +19,10 @@
+ #                                                                              #
+ ################################################################################
+ 
++import os
++import tempfile
++
++import FreeCAD
+ import Arch
+ from bimtests import TestArchBase
+ 
+@@ -33,3 +37,40 @@ class TestArchReference(TestArchBase.TestArchBase):
+         obj = Arch.makeReference()
+         self.assertIsNotNone(obj, "makeReference failed to create an object")
+         self.assertEqual(obj.Label, "External Reference", "Incorrect default label for Reference")
++
++    def test_wholeFileSkipsHiddenObjects(self):
++        """A whole-file reference must not include hidden objects such as boolean inputs.
++
++        https://github.com/FreeCAD/FreeCAD/issues/23142
++        """
++        source = FreeCAD.newDocument("TestArchReferenceHidden")
++        try:
++            box = source.addObject("Part::Box", "Box")
++            box.Length = box.Width = box.Height = 10
++            cyl = source.addObject("Part::Cylinder", "Cylinder")
++            cyl.Radius = 3
++            cyl.Height = 20
++            common = source.addObject("Part::MultiCommon", "Common")
++            common.Shapes = [box, cyl]
++            source.recompute()
++            # what the GUI does when it creates the boolean
++            box.Visibility = False
++            cyl.Visibility = False
++            expected = common.Shape.Volume
++            filename = os.path.join(tempfile.mkdtemp(), "TestArchReferenceHidden.FCStd")
++            source.saveAs(filename)
++        finally:
++            FreeCAD.closeDocument(source.Name)
++            FreeCAD.setActiveDocument(self.document.Name)
++
++        try:
++            ref = Arch.makeReference(filename)
++            self.document.recompute()
++            self.assertEqual(len(ref.Shape.Solids), 1)
++            self.assertAlmostEqual(ref.Shape.Volume, expected, places=3)
++        finally:
++            try:
++                os.remove(filename)
++                os.rmdir(os.path.dirname(filename))
++            except OSError:
++                pass
+-- 
+2.43.0
+

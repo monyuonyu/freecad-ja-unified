@@ -1,0 +1,170 @@
+From fa57420d57ca522d5cda9642cd5a22d1afe9f450 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 13:19:37 +0900
+Subject: [PATCH 482/485] Part: a Compound takes the contents of groups among
+ its links (FreeCAD#24400)
+
+A Part Compound made from a group (App::DocumentObjectGroup) and other
+objects selected in the tree left out the objects in the group. Making
+the compound hides its links, hiding a group hides its children, and the
+shape of a group has only its visible children: the group gave nothing.
+
+Compound::execute() now expands a plain group (a group without a
+placement and without a shape property of its own) into its children,
+also nested plain groups, whatever their visibility. Objects are still
+taken once, in order. Containers with a shape of their own, such as BIM
+BuildingParts, and App::Part keep their own shape as before. The
+material is still taken from the first link, or from the first object of
+the group when that link is a plain group.
+
+Files with such a compound get the group's objects back on their next
+recompute; other compounds are unchanged. Same approach as the closed
+upstream PR #30069 (written anew here, with the shape-property check that
+keeps BIM containers out).
+
+Test: TestPartApp TopoShapeTest.testPartCompoundTakesHiddenContentsOfGroups
+(the previous build gives 2 solids instead of 3).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/FeatureCompound.cpp    | 64 +++++++++++++++++++++----
+ src/Mod/Part/parttests/TopoShapeTest.py | 31 ++++++++++++
+ 2 files changed, 86 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/Part/App/FeatureCompound.cpp b/src/Mod/Part/App/FeatureCompound.cpp
+index 19a296408..9d745908a 100644
+--- a/src/Mod/Part/App/FeatureCompound.cpp
++++ b/src/Mod/Part/App/FeatureCompound.cpp
+@@ -28,12 +28,59 @@
+ #include <TopExp.hxx>
+ #include <TopTools_IndexedMapOfShape.hxx>
+ 
++#include <App/GeoFeatureGroupExtension.h>
++#include <App/GroupExtension.h>
+ 
+ #include "FeatureCompound.h"
+ 
+ 
+ using namespace Part;
+ 
++namespace
++{
++
++// A plain group (App::DocumentObjectGroup and the like): a group without a
++// placement and without a shape of its own. Containers with their own shape,
++// such as BIM BuildingParts, are not plain groups.
++bool isPlainGroup(App::DocumentObject* obj)
++{
++    return App::GeoFeatureGroupExtension::isNonGeoGroup(obj)
++        && !obj->getPropertyByName("Shape");
++}
++
++// Adds the shape of obj, or of the children of a plain group, to shapes.
++// Returns the first object that gave a shape (for the material).
++App::DocumentObject* collectShapes(App::DocumentObject* obj,
++                                   std::set<App::DocumentObject*>& done,
++                                   std::vector<TopoShape>& shapes)
++{
++    if (!obj || !done.insert(obj).second) {
++        return nullptr;
++    }
++    if (isPlainGroup(obj)) {
++        // The shape of a group has only its visible children, but making the
++        // compound hides the linked group and with it its children: take
++        // all the children.
++        App::DocumentObject* first = nullptr;
++        auto group = obj->getExtensionByType<App::GroupExtension>(true);
++        for (auto child : group ? group->Group.getValues() : std::vector<App::DocumentObject*>()) {
++            auto found = collectShapes(child, done, shapes);
++            if (!first) {
++                first = found;
++            }
++        }
++        return first;
++    }
++    auto sh = Feature::getTopoShape(obj, ShapeOption::ResolveLink | ShapeOption::Transform);
++    if (sh.isNull()) {
++        return nullptr;
++    }
++    shapes.push_back(sh);
++    return obj;
++}
++
++}  // namespace
++
+ PROPERTY_SOURCE(Part::Compound, Part::Feature)
+ 
+ Compound::Compound()
+@@ -60,19 +107,18 @@ App::DocumentObjectExecReturn* Compound::execute()
+         std::set<DocumentObject*> tempLinks;
+ 
+         std::vector<TopoShape> shapes;
++        App::DocumentObject* materialLink = nullptr;
+         for (auto obj : Links.getValues()) {
+-            if (!tempLinks.insert(obj).second) {
+-                continue;
+-            }
+-            auto sh = Feature::getTopoShape(obj, ShapeOption::ResolveLink | ShapeOption::Transform);
+-            if (!sh.isNull()) {
+-                shapes.push_back(sh);
++            auto found = collectShapes(obj, tempLinks, shapes);
++            if (obj == Links.getValues()[0]) {
++                // as before, the material of the first link, or of the first
++                // child giving a shape if that link is a plain group
++                materialLink = isPlainGroup(obj) ? found : obj;
+             }
+         }
+         this->Shape.setValue(TopoShape().makeElementCompound(shapes));
+-        if (Links.getSize() > 0) {
+-            App::DocumentObject* link = Links.getValues()[0];
+-            copyMaterial(link);
++        if (materialLink) {
++            copyMaterial(materialLink);
+         }
+         return Part::Feature::execute();
+     }
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index 2fc1c61b1..c0ebb3f21 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -438,6 +438,37 @@ class TopoShapeTest(unittest.TestCase, TopoShapeAssertions):
+             self.assertEqual(compound.ElementMapSize, 52)
+             self.assertEqual(new_toposhape.ElementMapSize, 52)
+ 
++    def testPartCompoundTakesHiddenContentsOfGroups(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/24400
++        # Making a compound hides its links, and hiding a group hides its
++        # children; the group's shape has only visible children, so the
++        # compound lost the contents of the group.
++        group = self.doc.addObject("App::DocumentObjectGroup", "CompoundGroup")
++        inner = self.doc.addObject("App::DocumentObjectGroup", "CompoundInnerGroup")
++        group.addObject(self.doc.Box1)
++        group.addObject(inner)
++        inner.addObject(self.doc.Cylinder1)
++        for obj in (group, inner, self.doc.Box1, self.doc.Cylinder1):
++            obj.Visibility = False
++        # A container with a shape of its own (like a BIM BuildingPart) is
++        # not expanded: its own shape is used.
++        container = self.doc.addObject("Part::FeaturePython", "ShapeContainer")
++        container.addExtension("App::GroupExtensionPython")
++        container.Shape = Part.makeBox(5, 5, 5, App.Vector(10, 0, 0))
++        container.addObject(self.doc.Box2)
++        compound = self.doc.addObject("Part::Compound", "CompoundOfGroup")
++        # Box1 also directly: it is taken once
++        compound.Links = [group, self.doc.Box1, container]
++        self.doc.recompute()
++        self.assertTrue(compound.isValid())
++        self.assertEqual(len(compound.Shape.Solids), 3)
++        volumes = sorted(round(s.Volume, 6) for s in compound.Shape.Solids)
++        expected = sorted(
++            round(s.Volume, 6)
++            for s in (self.doc.Box1.Shape, self.doc.Cylinder1.Shape, container.Shape)
++        )
++        self.assertEqual(volumes, expected)
++
+     def testTopoShapeCopy(self):
+         # Arrange
+         self.doc.addObject("Part::Compound", "Compound")
+-- 
+2.43.0
+
