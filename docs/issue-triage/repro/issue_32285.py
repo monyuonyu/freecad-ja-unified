@@ -1,27 +1,27 @@
-# Issue 32285 (PR 32344): a dynamic property added with locked=True inside a transaction is not
-# removed by Undo (TransactionObject::applyChn calls removeDynamicProperty, which refuses
-# properties with LockDynamic), while the other changes of the same transaction are undone.
-# Check (FreeCADCmd): add a locked property and change Length in one transaction, undo once;
-# REPRODUCED if Length went back but the property is still there.
+# Issue 32285: a locked dynamic property added inside a transaction is not removed by undo.
+# Create a box (transaction 1), then add a locked property and change Length (transaction 2), undo once,
+# and check that both the Length change and the added property are gone. An unlocked property is the control.
 import FreeCAD as App
-
-doc = App.newDocument("T")
-doc.UndoMode = 1
-doc.openTransaction("Create Box")
-box = doc.addObject("Part::Box", "TestBox")
-doc.commitTransaction()
-doc.openTransaction("Add and Change Property")
-box.addProperty("App::PropertyLength", "DummyLength", "DummyProperties", locked=True)
-box.DummyLength = 123
-box.Length = 15
-doc.commitTransaction()
-doc.recompute()
-doc.undo()
-has = "DummyLength" in box.PropertiesList
-print("after undo: Length", box.Length.Value, "DummyLength present", has)
-doc.redo()
-print("after redo: Length", box.Length.Value, "DummyLength present", "DummyLength" in box.PropertiesList)
-if has:
-    print("REPRODUCED: undo reverted Length but left the locked property DummyLength")
+res = {}
+for locked in (False, True):
+    doc = App.newDocument("u32285")
+    doc.UndoMode = 1
+    doc.openTransaction("Create Box")
+    box = doc.addObject("Part::Box", "TestBox")
+    doc.commitTransaction()
+    doc.openTransaction("Add and Change Property")
+    box.addProperty("App::PropertyLength", "DummyLength", "DummyProperties", locked=locked)
+    box.DummyLength = 123
+    box.Length = 15
+    doc.commitTransaction()
+    doc.recompute()
+    doc.undo()
+    res[locked] = (box.Length.Value, "DummyLength" in box.PropertiesList)
+    print("locked=%s after undo: Length=%s has DummyLength=%s" % (locked, res[locked][0], res[locked][1]))
+    App.closeDocument(doc.Name)
+if res[True][1] and not res[False][1]:
+    print("REPRODUCED: undo removes an unlocked added property but keeps the locked one")
+elif res[True][1]:
+    print("REPRODUCED: undo keeps the added property (also unlocked)")
 else:
-    print("NOT_REPRODUCED: undo removed the locked property too")
+    print("NOT_REPRODUCED: undo removes the locked property too")
