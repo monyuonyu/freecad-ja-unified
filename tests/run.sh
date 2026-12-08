@@ -58,6 +58,19 @@ if [ -n "$ASM" ]; then
   out=$(timeout 120 "$CMD" -c "import FreeCAD; FreeCAD.openDocument('$ASM'); print('ONLY')" 2>/dev/null)
   [ "$out" = "ONLY" ] && ok "アセンブリを開いても stdout を汚さない" || ng "アセンブリを開いても stdout を汚さない" "stdout: $(head -c 60 <<<"$out" | tr '\n' ' ')"
 fi
+# 0.9.16 で改名: 前の名前（FreeCAD-ja-unified）の設定は初回にコピーし、前の場所は残し、新しい場所は上書きしない
+X=$T/xdg; mkdir -p "$X/c/FreeCAD-ja-unified/v26-3" "$X/d/FreeCAD-ja-unified/Macro"
+printf '<?xml version="1.0" encoding="utf-8"?>\n<FCParameters><FCParamGroup Name="Root"><FCParamGroup Name="Mine"><FCText Name="Was">here</FCText></FCParamGroup></FCParamGroup></FCParameters>\n' > "$X/c/FreeCAD-ja-unified/v26-3/user.cfg"
+echo 'print(1)' > "$X/d/FreeCAD-ja-unified/Macro/mine.FCMacro"
+out=$(XDG_CONFIG_HOME=$X/c XDG_DATA_HOME=$X/d timeout 60 "$CMD" -c "import FreeCAD; print('WAS=' + FreeCAD.ParamGet('User parameter:Mine').GetString('Was'))" 2>&1)
+if grep -q "WAS=here" <<<"$out" && [ -f "$X/d/freecad-plus/Macro/mine.FCMacro" ] && [ -f "$X/c/FreeCAD-ja-unified/v26-3/user.cfg" ]; then
+  ok "前の名前の設定を新しい場所へコピーする"
+else
+  ng "前の名前の設定を新しい場所へコピーする" "$(tail -c 120 <<<"$out")"
+fi
+echo 'print(2)' > "$X/d/freecad-plus/Macro/mine.FCMacro"
+XDG_CONFIG_HOME=$X/c XDG_DATA_HOME=$X/d timeout 60 "$CMD" -c "pass" >/dev/null 2>&1
+grep -q 'print(2)' "$X/d/freecad-plus/Macro/mine.FCMacro" && ok "新しい場所があれば上書きしない" || ng "新しい場所があれば上書きしない" "上書きされた"
 check "-c の例外は 1"                     1 - -                 -- "$CMD" -c "raise ValueError('x')"
 
 # 試用レポート（2026-12-05）の指摘: 英語の設定でも JSON の「mm³」が「?」にならない・拡張子違いを止める・無いファイルは原因だけ

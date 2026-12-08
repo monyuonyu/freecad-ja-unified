@@ -1,0 +1,205 @@
+From 1cb7dfd8c64cc9dfd77af83f7e6c7ad8647191ea Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 23:25:47 +0900
+Subject: [PATCH 523/532] App: -o writes a mesh to STEP, IGES or BREP
+
+STL/OBJ/3MF/PLY/OFF to STEP/IGES/BREP ended in "nothing to export, no
+non-empty shape was given" (exit code 1): the exporters take shapes
+only.
+
+For those formats CliExport makes a Part feature of each mesh for the
+export (removed after it): the triangles as faces (makeShapeFromMesh),
+sewn, a solid when every shell is closed (turned outward), else the
+shell; flat neighbouring triangles are merged (removeSplitter, up to
+50,000 triangles). One line says what was done:
+
+  part.step: the mesh 'part' (240 triangles) is written as a solid of 62
+  flat faces: the triangles, with flat neighbours merged; curved
+  surfaces are not rebuilt
+
+part.stl/obj/ply to STEP and BREP: 1 solid, 45314.6 mm3 (the mesh's
+volume; the model's is 45308.8), bbox 60 x 40 x 20; asm.3mf to STEP:
+3 solids at x 100..200. IGES gets the faces (no solid), as IGES is
+written from any solid.
+
+Test: FreeCADCmd -t TestCliExport (MeshToBrepTest)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliExport.py     | 75 ++++++++++++++++++++++++++++++--
+ src/Mod/Unified/TestCliExport.py | 52 ++++++++++++++++++++++
+ 2 files changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 895096953..7a616fa65 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -17,6 +17,8 @@ objects(doc, path) gives the objects to write to path:
+   layers, sheets), and the hidden objects when there are visible ones.
+ - DXF: the same, but the contents of groups and App::Parts are given one by one (the DXF writer
+   writes no groups; it writes each part where it is, on a layer of its own).
++- A mesh to STEP/IGES/BREP: a solid of flat faces (the triangles, flat neighbours merged) when it
++  is closed, else a shell; one line says so.
+ - Other formats (DWG, SVG, IFC, HTML, FEM...): every object, as before; those exporters choose
+   for themselves (the DWG plan writes the visible objects and the contents of groups).
+ 
+@@ -239,6 +241,66 @@ def from_drawing():
+     return any(os.path.splitext(f)[1].lower().lstrip(".") in DRAWING_SOURCES for f in _sources())
+ 
+ 
++# meshes to STEP/IGES/BREP: the exporters take shapes only ("nothing to export"). A mesh is made
++# into faces, one a triangle (flat ones next to each other merged), sewn, and a solid when closed
++REFINE_LIMIT = 50000  # triangles: above it the flat triangles are not merged (it takes minutes)
++
++
++def mesh_to_shape(mesh, tolerance=0.01):
++    """(shape, closed) of a mesh: a solid of flat faces when the mesh is closed, else a shell"""
++    import Part
++
++    shape = Part.Shape()
++    shape.makeShapeFromMesh(mesh.Topology, tolerance)
++    shape.sewShape()
++    closed = False
++    shells = shape.Shells
++    if shells and all(sh.isClosed() for sh in shells):
++        try:
++            solids = [Part.Solid(sh) for sh in shells]
++            solid = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
++            if all(so.isValid() for so in solids):
++                if any(so.Volume < 0 for so in solids):
++                    solids = [so.reversed() if so.Volume < 0 else so for so in solids]
++                    solid = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
++                shape, closed = solid, True
++        except Part.OCCError:
++            pass
++    if mesh.CountFacets <= REFINE_LIMIT:
++        try:
++            refined = shape.removeSplitter()
++            if refined.isValid():
++                shape = refined
++        except Part.OCCError:
++            pass
++    return shape, closed
++
++
++_temporary = []  # names of the objects made for the export, removed by finish()
++
++
++def _meshes_as_shapes(doc, objs, path):
++    """The meshes among objs replaced by Part features made from them (kept in _temporary)"""
++    out = []
++    for o in objs:
++        if not (o.isDerivedFrom("Mesh::Feature") and o.Mesh.CountFacets):
++            out.append(o)
++            continue
++        mesh = o.Mesh.copy()  # with its placement
++        shape, closed = mesh_to_shape(mesh)
++        feat = doc.addObject("Part::Feature", "CliExportMesh")
++        feat.Label = o.Label
++        feat.Shape = shape
++        _temporary.append(feat.Name)
++        out.append(feat)
++        how = ("a solid" if closed else "an open shell (the mesh is not closed)")
++        App.Console.PrintWarning(
++            "%s: the mesh '%s' (%d triangles) is written as %s of %d flat faces: the triangles, "
++            "with flat neighbours merged; curved surfaces are not rebuilt\n"
++            % (os.path.basename(path), o.Label, mesh.CountFacets, how, len(shape.Faces)))
++    return out
++
++
+ # `-o`: prepare(path) chooses the objects, the exporters are given `selected`, finish(path) ends it
+ selected = []
+ 
+@@ -248,6 +310,8 @@ def prepare(path):
+     global selected
+     doc = App.ActiveDocument
+     selected = objects(doc, path) if doc is not None else []
++    if kind(path) == "brep" and doc is not None:
++        selected = _meshes_as_shapes(doc, selected, path)
+     if kind(path) == "brep" and from_drawing() and App.ConfigGet("ExportWith2d") != "1":
+         selected, left = solids_only(selected)
+         if left:
+@@ -352,9 +416,14 @@ def finish(path, written=True):
+     lost what was given: empty, no shape where shapes were given, no solids where solids were"""
+     global selected
+     given, selected = selected, []
+-    if not written or not os.path.isfile(path):
+-        return
+-    problem = check(path, given)
++    try:
++        problem = check(path, given) if written and os.path.isfile(path) else None
++    finally:
++        doc = App.ActiveDocument
++        while _temporary:
++            name = _temporary.pop()
++            if doc is not None and doc.getObject(name) is not None:
++                doc.removeObject(name)
+     if problem:
+         # not left behind as if it were the result (as the DWG export writes no file then)
+         try:
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 7e854cfd2..8abd7b066 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -302,6 +302,58 @@ class LossTest(unittest.TestCase):
+         self.assertEqual(code, 0, log)
+ 
+ 
++class MeshToBrepTest(unittest.TestCase):
++    """A mesh to STEP/IGES/BREP: it was "nothing to export", exit code 1"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def save(self, mesh, x=0):
++        doc = App.newDocument("CliExportMesh")
++        try:
++            m = doc.addObject("Mesh::Feature", "Mesh")
++            m.Mesh = mesh
++            m.Placement.Base = V(x, 0, 0)
++            doc.recompute()
++            path = os.path.join(self.tmp, "m.FCStd")
++            doc.saveAs(path)
++        finally:
++            App.closeDocument(doc.Name)
++        return path
++
++    def test_a_closed_mesh_is_a_solid(self):
++        import Mesh
++
++        src = self.save(Mesh.createBox(10, 20, 30), x=50)
++        for ext in ("step", "brep"):
++            out = os.path.join(self.tmp, "m." + ext)
++            code, log = convert(src, out)
++            self.assertEqual(code, 0, log)
++            self.assertIn("is written as a solid", log)
++            shape = Part.read(out)
++            self.assertEqual(len(shape.Solids), 1)
++            self.assertEqual(len(shape.Faces), 6)  # the flat triangles merged
++            self.assertAlmostEqual(shape.Volume, 6000, delta=1e-6)
++            self.assertAlmostEqual(shape.BoundBox.XMin, 45, delta=1e-6)  # where the mesh is
++
++    def test_an_open_mesh_is_a_shell(self):
++        import Mesh
++
++        mesh = Mesh.createBox(10, 10, 10)
++        mesh.removeFacets([0, 1])
++        src = self.save(mesh)
++        out = os.path.join(self.tmp, "m.step")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("an open shell", log)
++        shape = Part.read(out)
++        self.assertEqual(len(shape.Solids), 0)
++        self.assertEqual(len(shape.Faces), 5)
++
++
+ class DwgPlanTest(unittest.TestCase):
+     """The DWG plan is given every object; it chooses itself"""
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,128 @@
+From 501dd1fe31749e71122d1ddb3137365991e59428 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 23:51:45 +0900
+Subject: [PATCH 527/532] Draft: a DXF with Japanese texts is written in the
+ codepage it declares
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The DXF writer (Import.writeDXFObject, R14) says $DWGCODEPAGE ANSI_1252
+and writes the texts in UTF-8: FreeCAD and AutoCAD read Japanese as
+mojibake ("æ—¥æœ¬èªž"), or lost it ("Unable to process encoding for
+TEXT/MTEXT"; conversion survey 2026-12-08). The DWG export already wrote
+its DXF again in a codepage that holds the texts (_match_codepage); the
+DXF export now does the same (ANSI_932, Shift_JIS, for Japanese).
+
+A character no codepage holds becomes \U+XXXX as AutoCAD writes it; one
+beyond U+FFFF took its low four digits (𠮷 came back as U+0BB7) and is
+now its UTF-16 pair \U+D842\U+DFB7.
+
+Test: FreeCADCmd -t TestCliExport (DxfTextTest.test_write_japanese)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/importDWG.py       |  9 ++++++-
+ src/Mod/Draft/importDXF.py       |  6 +++++
+ src/Mod/Unified/TestCliExport.py | 42 ++++++++++++++++++++++++++++++++
+ 3 files changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Draft/importDWG.py b/src/Mod/Draft/importDWG.py
+index 871c4cf7a..5b8c57eab 100644
+--- a/src/Mod/Draft/importDWG.py
++++ b/src/Mod/Draft/importDWG.py
+@@ -245,6 +245,13 @@ _CODEPAGES = (("cp1252", "ANSI_1252"), ("cp932", "ANSI_932"), ("cp936", "ANSI_93
+               ("cp950", "ANSI_950"), ("cp1251", "ANSI_1251"), ("cp1250", "ANSI_1250"))  # fmt: skip
+ 
+ 
++def _surrogates(cp):
++    """\\U+XXXX of a character beyond U+FFFF: its UTF-16 pair, as AutoCAD writes it (the low four
++    digits alone made another character: 𠮷 came back as U+0BB7)"""
++    cp -= 0x10000
++    return b"\\U+%04X\\U+%04X" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
++
++
+ def _match_codepage(dxf):
+     """The DXF writer says $DWGCODEPAGE ANSI_1252 and writes the texts in UTF-8: in a DWG before
+     R2007 (R2000, the default) Japanese came out as mojibake, read back here and in AutoCAD. The
+@@ -274,7 +281,7 @@ def _match_codepage(dxf):
+         codec, name = "cp932", "ANSI_932"
+         data = text.encode(codec, errors="backslashreplace")
+         data = re.sub(rb"\\u([0-9a-fA-F]{4})", lambda g: b"\\U+" + g.group(1).upper(), data)
+-        data = re.sub(rb"\\U([0-9a-fA-F]{8})", lambda g: b"\\U+" + g.group(1)[-4:].upper(), data)
++        data = re.sub(rb"\\U([0-9a-fA-F]{8})", lambda g: _surrogates(int(g.group(1), 16)), data)
+     start, end = m.span(1)
+     head = text[:start].encode(codec)
+     data = head + name.encode("ascii") + data[len(head) + len(m.group(1).encode(codec)):]
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index b380ed2f5..26a9c17b1 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -3809,6 +3809,12 @@ def export(objectslist, filename, nospline=False, lwPoly=False):
+         if nospline:
+             version = 12
+         Import.writeDXFObject(objectslist, filename, version, lwPoly)
++        # The writer says $DWGCODEPAGE ANSI_1252 and writes the texts in UTF-8: Japanese came out
++        # as mojibake in FreeCAD and AutoCAD, or was lost (conversion survey 2026-12-08). Written
++        # again in a codepage that holds them (Shift_JIS for Japanese), as for a DWG
++        from importDWG import _match_codepage
++
++        _match_codepage(filename)
+         return
+     getDXFlibs()
+     if dxfLibrary:
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 09b1eb6fd..9378cdcef 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -509,5 +509,47 @@ class DwgPlanTest(unittest.TestCase):
+         self.assertAlmostEqual(max(xs), 130, delta=1e-6)
+ 
+ 
++class DxfTextTest(unittest.TestCase):
++    """Japanese in a DXF before R2007: written in the codepage it declares, \\U+XXXX read"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def texts(self, path):
++        import importDXF
++
++        doc = App.newDocument("CliExportDxfRead")
++        try:
++            importDXF.insert(path, doc.Name)
++            return sorted(t for o in doc.Objects if hasattr(o, "Text") for t in o.Text)
++        finally:
++            App.closeDocument(doc.Name)
++
++    def test_write_japanese(self):
++        # UTF-8 under $DWGCODEPAGE ANSI_1252: read back as mojibake, or lost
++        import Draft
++
++        doc = App.newDocument("CliExportDxfText")
++        try:
++            Draft.make_text(["部品図 テスト"], V(0, 0, 0))
++            Draft.make_text(["𠮷野家"], V(0, 20, 0))  # beyond U+FFFF: no codepage holds it
++            doc.recompute()
++            src = os.path.join(self.tmp, "t.FCStd")
++            doc.saveAs(src)
++        finally:
++            App.closeDocument(doc.Name)
++        out = os.path.join(self.tmp, "t.dxf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, "rb") as f:
++            raw = f.read()
++        self.assertIn(b"ANSI_932", raw)
++        self.assertIn(b"\\U+D842\\U+DFB7", raw)  # the UTF-16 pair, as AutoCAD writes it
++        self.assertEqual(self.texts(out), ["部品図 テスト", "𠮷野家"])
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

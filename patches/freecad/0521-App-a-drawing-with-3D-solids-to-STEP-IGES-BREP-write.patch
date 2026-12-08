@@ -1,0 +1,234 @@
+From df16c2a193bc09c3364074dc2426b3459dbb8164 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 23:19:13 +0900
+Subject: [PATCH 521/532] App: a drawing with 3D solids to STEP/IGES/BREP
+ writes the solids only
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`FreeCADCmd model.dwg -o model.step` of a drawing holding 3D solids (now
+read from R2013+ files too) wrote the solid with every line, arc and
+region of the drawing around it: LibreDWG's example_2018.dwg gave the
+right solid (8 faces, 4243.179 mm3) with 4 region faces and about 3,800
+2D edges, noise for whoever opens the STEP in CATIA.
+
+When an input file is a DWG, DXF or Jw_cad drawing and the objects to
+write hold solids, the objects without a solid that are lines or curves
+or flat (all in one plane: regions, 2D SOLID fills) are left out, and
+one line says how many and how to keep them:
+
+  model.step: the 3D solids only; 40 2D objects of the drawing (lines,
+  curves, flat regions) left out, --with-2d writes them too
+
+--with-2d keeps them. Surfaces that are not flat (3D faces) are kept.
+--help has the recipe "AutoCAD の 3D を CATIA へ: FreeCADCmd model.dwg
+-o model.step".
+
+The DXF reader's "First reference to missing Layer" warning had no
+line end, so the next message was glued to it.
+
+example_2018.dwg, example_2018.dxf, example_2000.dwg to STEP: 1 solid,
+8 faces, 18 edges, 4243.179 mm3, nothing else.
+
+Test: FreeCADCmd -t TestCliExport (DrawingTo3DTest)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp          |  6 ++++
+ src/Mod/Import/App/dxf/dxf.cpp   |  2 +-
+ src/Mod/Unified/CliExport.py     | 51 ++++++++++++++++++++++++++++
+ src/Mod/Unified/TestCliExport.py | 57 ++++++++++++++++++++++++++++++++
+ 4 files changed, 115 insertions(+), 1 deletion(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 0c901d059..7681e392d 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2522,6 +2522,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     boost::program_options::options_description unified_files("Pictures and other files from a model (freecad-ja-unified; the model is the files given)");
+     unified_files.add_options()
+     ("output,o", boost::program_options::value<std::string>(), "Export the active document to this file after processing the input files (format from the extension, e.g. --output part.stl)")
++    ("with-2d", "With -o to STEP, IGES or BREP of a DWG, DXF or Jw_cad drawing that has 3D solids: also write its 2D objects (lines, curves, flat regions); without it only the 3D bodies are written")
+     ("render", boost::program_options::value<std::string>(), "Write a PNG picture of the visible objects after processing the input files; needs no display or OpenGL (e.g. --render out.png)")
+     ("render-list", boost::program_options::value<std::string>(), "Write several PNG pictures from one opened file: a JSON list of {\"name\": \"out.png\", \"view\", \"section\", \"region\", \"focus\", \"size\", \"style\", \"up\", \"section_color\"} (what an entry leaves out comes from the other options; the file is opened once)")
+     ("view", boost::program_options::value<std::vector<std::string>>()->composing(), "View for --render/--export-svg/--export-polygons: iso (default), front, back, right, left, top, bottom (right: seen from the +X side, looking towards -X; left: from -X; front: from -Y; back: from +Y; top: from +Z), iso-{front,back}-{left,right} (also rear, and -bottom- from below, in any order), iso-low, dimetric, trimetric, dx,dy,dz (direction from the eye into the model); several names separated by commas, or --view given more than once, write one picture each")
+@@ -2691,6 +2692,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  " << prog << " < script.py              run a script read from standard input\n"
+                "  " << prog << " -c \"print(1 + 1)\"        run Python code\n"
+                "  " << prog << " part.step -o part.stl    convert a file\n"
++               "  AutoCAD の 3D を CATIA へ: " << prog << " model.dwg -o model.step\n"
++               "      (the 3D solids of the drawing; --with-2d also writes its lines and regions)\n"
+                "  " << prog << " model.FCStd --render a.png --view iso,front          pictures, no screen needed\n"
+                "  " << prog << " model.FCStd --render-list views.json             several pictures, opened once\n"
+                "  " << prog << " model.FCStd --render cut.png --section z=10       a section in each part's colour\n"
+@@ -2896,6 +2899,9 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if ((vm.contains("strict") || vm.contains("design-check-out")) && !mConfig.contains("DesignCheck")) {
+         mConfig["DesignCheck"] = "all";  // options of the check: they ask for it
+     }
++    if (vm.contains("with-2d")) {
++        mConfig["ExportWith2d"] = "1";
++    }
+     if (vm.contains("mjcf-mesh")) {
+         mConfig["MjcfMesh"] = "1";
+     }
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index 3f97876ef..4411bc7f8 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -2849,7 +2849,7 @@ bool CDxfRead::ReadSection()
+ void CDxfRead::ProcessLayerReference(CDxfRead* object, void* target)
+ {
+     if (!object->Layers.contains(object->m_record_data)) {
+-        object->ImportError("First reference to missing Layer '{}'", object->m_record_data);
++        object->ImportError("First reference to missing Layer '{}'\n", object->m_record_data);
+         // Synthesize the Layer so we don't get the same error again.
+         // We need to take copies of the string arguments because MakeLayer uses them as move
+         // inputs.
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index e0fbd2acf..d1e3e57b9 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -19,6 +19,9 @@ objects(doc, path) gives the objects to write to path:
+   writes no groups; it writes each part where it is, on a layer of its own).
+ - Other formats (DWG, SVG, IFC, HTML, FEM...): every object, as before; those exporters choose
+   for themselves (the DWG plan writes the visible objects and the contents of groups).
++
++From a drawing (DWG, DXF, Jw_cad) with 3D solids to STEP/IGES/BREP: the solids only, the 2D objects
++(lines, curves, flat regions) are counted in one line and left out; --with-2d keeps them.
+ """
+ 
+ import os
+@@ -194,6 +197,48 @@ def objects(doc, path):
+     return top_level(doc)
+ 
+ 
++# drawings (DWG, DXF, Jw_cad) read as the input: when they hold 3D solids, a STEP/IGES/BREP gets the
++# solids only. The lines and regions around them (about 3,800 edges in a LibreDWG test drawing next
++# to its one solid) are noise for whoever opens the STEP in a 3D CAD; --with-2d keeps them
++DRAWING_SOURCES = {"dwg", "dxf", "jww", "jws"}
++
++
++def is_2d(o):
++    """Lines, curves or a flat region (faces in one plane, no solid); a mesh is not"""
++    shape = _shape(o)
++    if shape is None or shape.Solids:
++        return False
++    if not shape.Faces:
++        return True
++    try:
++        return shape.findPlane() is not None
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def solids_only(objs):
++    """(the objects without the 2D ones, the 2D ones left out) when some of them have solids"""
++    if not any((_shape(o) is not None and _shape(o).Solids) for o in objs):
++        return objs, []
++    keep, left = [], []
++    for o in objs:
++        (left if is_2d(o) else keep).append(o)
++    return keep, left
++
++
++def _sources():
++    try:
++        n = int(App.ConfigGet("OpenFileCount") or 0)
++    except ValueError:
++        n = 0
++    return [App.ConfigGet("OpenFile%d" % i) for i in range(n)]
++
++
++def from_drawing():
++    """Whether an input file of the command line is a drawing (DWG, DXF, Jw_cad)"""
++    return any(os.path.splitext(f)[1].lower().lstrip(".") in DRAWING_SOURCES for f in _sources())
++
++
+ # `-o`: prepare(path) chooses the objects, the exporters are given `selected`, finish(path) ends it
+ selected = []
+ 
+@@ -203,6 +248,12 @@ def prepare(path):
+     global selected
+     doc = App.ActiveDocument
+     selected = objects(doc, path) if doc is not None else []
++    if kind(path) == "brep" and from_drawing() and App.ConfigGet("ExportWith2d") != "1":
++        selected, left = solids_only(selected)
++        if left:
++            App.Console.PrintWarning(
++                "%s: the 3D solids only; %d 2D object%s of the drawing (lines, curves, flat regions) "
++                "left out, --with-2d writes them too\n" % (os.path.basename(path), len(left), "" if len(left) == 1 else "s"))
+     return selected
+ 
+ 
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 46c4ddeac..932ba5bb3 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -189,6 +189,63 @@ class ConvertTest(unittest.TestCase):
+             self.assertAlmostEqual(shape.BoundBox.XMax, 130, delta=1e-6)
+ 
+ 
++def write_solid_dxf(path, lines=5):
++    """A DXF with one 3DSOLID (a cylinder r 5, h 10, as ACIS SAT) and some lines beside it"""
++    from parttests.TestAcisSat import CYLINDER, _encode
++
++    body = "\n".join("1\n" + _encode(x) for x in CYLINDER.splitlines())
++    seg = "".join("0\nLINE\n8\n0\n10\n%d\n20\n0\n30\n0\n11\n%d\n21\n50\n31\n0\n" % (i * 10, i * 10)
++                  for i in range(lines))  # fmt: skip
++    with open(path, "w", encoding="utf-8") as f:
++        f.write("0\nSECTION\n2\nENTITIES\n0\n3DSOLID\n5\n2A\n8\n0\n70\n1\n%s\n%s0\nENDSEC\n0\nEOF\n" % (body, seg))
++
++
++class DrawingTo3DTest(unittest.TestCase):
++    """A DWG/DXF with 3D solids to STEP: the solids only, unless --with-2d"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.src = os.path.join(self.tmp, "solid.dxf")
++        write_solid_dxf(self.src)
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def test_solids_only_and_with_2d(self):
++        out = os.path.join(self.tmp, "a.step")
++        code, log = convert(self.src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("5 2D objects of the drawing", log)
++        self.assertIn("--with-2d", log)
++        shape = Part.read(out)
++        self.assertEqual(len(shape.Solids), 1)
++        self.assertEqual(len(shape.Edges), len(shape.Solids[0].Edges))  # no loose lines
++        out = os.path.join(self.tmp, "b.step")
++        code, log = convert(self.src, out, "--with-2d")
++        self.assertEqual(code, 0, log)
++        self.assertNotIn("2D objects of the drawing", log)
++        shape = Part.read(out)
++        self.assertEqual(len(shape.Solids), 1)
++        self.assertEqual(len(shape.Edges), len(shape.Solids[0].Edges) + 5)
++
++    def test_is_2d(self):
++        doc = App.newDocument("CliExport2d")
++        try:
++            box = doc.addObject("Part::Box", "Box")
++            line = doc.addObject("Part::Feature", "Line")
++            line.Shape = Part.makeLine(V(0, 0, 0), V(1, 0, 0))
++            region = doc.addObject("Part::Feature", "Region")
++            region.Shape = Part.makePlane(10, 10)
++            shell = doc.addObject("Part::Feature", "Surface")  # faces in 3D: kept
++            shell.Shape = Part.makeBox(1, 1, 1).Shells[0].removeShape([Part.makeBox(1, 1, 1).Faces[0]])
++            doc.recompute()
++            keep, left = CliExport.solids_only(doc.Objects)
++            self.assertEqual([o.Name for o in keep], ["Box", "Surface"])
++            self.assertEqual([o.Name for o in left], ["Line", "Region"])
++        finally:
++            App.closeDocument(doc.Name)
++
++
+ class DwgPlanTest(unittest.TestCase):
+     """The DWG plan is given every object; it chooses itself"""
+ 
+-- 
+2.43.0
+

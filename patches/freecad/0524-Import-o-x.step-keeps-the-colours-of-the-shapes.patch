@@ -1,0 +1,333 @@
+From 031cc8b140f6756ae53a7a9e6855836b2404ca41 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 23:29:15 +0900
+Subject: [PATCH 524/532] Import: -o x.step keeps the colours of the shapes
+
+Without the GUI there are no view providers, and Import.export takes
+colours only from (object, colours) pairs that also export the object.
+Every colour was lost: part.step (red top face, blue hole) to STEP, and
+part.FCStd / asm.FCStd to STEP, wrote no colour (conversion survey
+2026-12-08).
+
+- Import.export takes colors=[(object, colours)]: colours of objects
+  inside those exported (the parts of an App::Part) without exporting
+  them on their own. One colour is the whole shape's (it coloured Face1
+  only).
+- The command line keeps what the importer returns when it opens a file
+  (Import.open returns the colours of the shapes it read) in
+  CliExport.opened().
+- KeepGuiData.shape_colors(doc): the face colours of ShapeAppearance in
+  the GuiDocument.xml of an FCStd opened without the GUI.
+- CliExport gives them to the STEP export (a list that no longer fits
+  the shape's faces is left out).
+
+Read back with Import: part.FCStd, part.step, asm.FCStd to STEP have the
+same colours per face and per part as the STEP the GUI wrote.
+
+Not done: colours of the mesh formats (3MF, OBJ, PLY) and of IGES (Part
+writes IGES without colours).
+
+Test: FreeCADCmd -t TestCliExport (ColorTest)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp            |  6 ++-
+ src/Mod/Import/App/AppImportPy.cpp | 35 +++++++++++++---
+ src/Mod/Unified/CliExport.py       | 47 ++++++++++++++++++++-
+ src/Mod/Unified/KeepGuiData.py     | 49 ++++++++++++++++++++++
+ src/Mod/Unified/TestCliExport.py   | 67 ++++++++++++++++++++++++++++++
+ 5 files changed, 196 insertions(+), 8 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 409c3f7d1..b505e0112 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -3540,8 +3540,10 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+ 
+                     Base::Interpreter().loadModule(mods.front().c_str());
+                     Base::Interpreter().runStringArg("import %s",mods.front().c_str());
+-                    Base::Interpreter().runStringArg("%s.open(u\"%s\")",mods.front().c_str(),
+-                            escapedstr.c_str());
++                    // what the importer returns (Import: the colours of the shapes) is kept for
++                    // -o, which has no view providers to take them from
++                    Base::Interpreter().runStringArg("__import__('CliExport').opened(%s.open(u\"%s\"))",
++                            mods.front().c_str(), escapedstr.c_str());
+                     processed.push_back(it);
+                     Base::Console().log("Command line open: {}.open(u\"{}\")\n",mods.front(),escapedstr);
+                 }
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index fac5e9ebd..0747a47ba 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -289,12 +289,13 @@ private:
+         PyObject* pyexportHidden = Py_None;
+         PyObject* pylegacy = Py_None;
+         PyObject* pykeepPlacement = Py_None;
+-        static const std::array<const char*, 6>
+-            kwd_list {"obj", "name", "exportHidden", "legacy", "keepPlacement", nullptr};
++        PyObject* pycolors = Py_None;
++        static const std::array<const char*, 7>
++            kwd_list {"obj", "name", "exportHidden", "legacy", "keepPlacement", "colors", nullptr};
+         if (!Base::Wrapped_ParseTupleAndKeywords(
+                 args.ptr(),
+                 kwds.ptr(),
+-                "Oet|O!O!O!",
++                "Oet|O!O!O!O",
+                 kwd_list,
+                 &object,
+                 "utf-8",
+@@ -304,7 +305,8 @@ private:
+                 &PyBool_Type,
+                 &pylegacy,
+                 &PyBool_Type,
+-                &pykeepPlacement
++                &pykeepPlacement,
++                &pycolors
+             )) {
+             throw Py::Exception();
+         }
+@@ -351,6 +353,25 @@ private:
+                 }
+             }
+ 
++            // colors=[(obj, colours)]: the colours of objects inside those given (the parts of
++            // an App::Part), without exporting them on their own; the command line gives them
++            if (pycolors != Py_None) {
++                Py::Sequence pairs(pycolors);
++                for (Py::Sequence::iterator it = pairs.begin(); it != pairs.end(); ++it) {
++                    Py::Sequence pair(*it);
++                    if (pair.size() != 2
++                        || !PyObject_TypeCheck(pair[0].ptr(), &(App::DocumentObjectPy::Type))) {
++                        throw Py::TypeError("colors: a list of (object, colours) pairs");
++                    }
++                    auto obj = static_cast<App::DocumentObjectPy*>(pair[0].ptr())->getDocumentObjectPtr();
++                    if (auto part = dynamic_cast<Part::Feature*>(obj)) {
++                        App::PropertyColorList colors;
++                        colors.setPyObject(pair[1].ptr());
++                        partColor[part] = colors.getValues();
++                    }
++                }
++            }
++
+             Handle(XCAFApp_Application) hApp = XCAFApp_Application::GetApplication();
+             Handle(TDocStd_Document) hDoc;
+             hApp->NewDocument(TCollection_ExtendedString("MDTV-CAF"), hDoc);
+@@ -358,7 +379,11 @@ private:
+             auto getShapeColors = [partColor](App::DocumentObject* obj, const char* subname) {
+                 std::map<std::string, Base::Color> cols;
+                 auto it = partColor.find(dynamic_cast<Part::Feature*>(obj));
+-                if (it != partColor.end() && boost::starts_with(subname, "Face")) {
++                if (it != partColor.end() && it->second.size() == 1
++                    && boost::starts_with(subname, "Face")) {
++                    cols["Face"] = it->second.front();  // one colour: the whole shape
++                }
++                else if (it != partColor.end() && boost::starts_with(subname, "Face")) {
+                     const auto& colors = it->second;
+                     std::string face("Face");
+                     for (const auto& element : colors | boost::adaptors::indexed(1)) {
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 7a616fa65..8d221fa7b 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -321,6 +321,50 @@ def prepare(path):
+     return selected
+ 
+ 
++# the colours of the shapes: without the GUI there are no view providers, so the STEP written lost
++# every colour. They come from the file opened: the view data kept of a .FCStd (KeepGuiData), the
++# colours the STEP reader returns (opened())
++_imported_colors = {}  # (document name, object name) -> [(r, g, b, a)]
++
++
++def opened(result):
++    """Keep the colours an importer returned for its shapes ([(object, colours)], Import.open)"""
++    if isinstance(result, list):
++        for item in result:
++            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], App.DocumentObject):
++                try:
++                    _imported_colors[(item[0].Document.Name, item[0].Name)] = [tuple(c) for c in item[1]]
++                except (TypeError, ReferenceError):
++                    pass
++    return result
++
++
++def colors(doc):
++    """[(object, colours of its faces, or one colour)] of the objects of doc whose colours are known"""
++    known = {}
++    try:
++        import KeepGuiData
++
++        known.update(KeepGuiData.shape_colors(doc))
++    except Exception as e:  # noqa: BLE001
++        App.Console.PrintLog("CliExport: no kept view data: %s\n" % e)
++    for (docname, name), cols in _imported_colors.items():
++        if docname == doc.Name:
++            known.setdefault(name, cols)
++    out = []
++    for name, cols in known.items():
++        o = doc.getObject(name)
++        if o is None or not o.isDerivedFrom("Part::Feature") or not cols:
++            continue
++        faces = len(o.Shape.Faces) if not o.Shape.isNull() else 0
++        if len(cols) > 1 and len(cols) != faces:
++            continue  # the shape has changed since: the colours do not fit
++        if len(set(cols)) == 1:
++            cols = cols[:1]
++        out.append((o, [tuple(c[:3]) for c in cols]))
++    return out
++
++
+ def export(module, path):
+     """Write `selected` to path with the exporter of module (a module name)"""
+     import importlib
+@@ -329,7 +373,8 @@ def export(module, path):
+     if module == "Import":
+         # where the objects are in the model: an App::Part exported alone is a root of the STEP
+         # file, and its placement was dropped without keepPlacement (the parts 100 mm off)
+-        return m.export(selected, path, keepPlacement=True)
++        doc = App.ActiveDocument
++        return m.export(selected, path, keepPlacement=True, colors=colors(doc) if doc is not None else None)
+     return m.export(selected, path)
+ 
+ 
+diff --git a/src/Mod/Unified/KeepGuiData.py b/src/Mod/Unified/KeepGuiData.py
+index 38ce21007..aef067fdb 100644
+--- a/src/Mod/Unified/KeepGuiData.py
++++ b/src/Mod/Unified/KeepGuiData.py
+@@ -95,6 +95,55 @@ def _first_diffuse(raw):
+     return _packed_rgb(diffuse)
+ 
+ 
++def _all_diffuse(raw):
++    """The diffuse colours of every material of a PropertyMaterialList file, [(r, g, b)]"""
++    import struct
++
++    if not raw or len(raw) < 4:
++        return []
++    (count,) = struct.unpack_from("<i", raw, 0)
++    pos = 4
++    if count < 0:  # an older file: a negative version first, then the count
++        if len(raw) < 8:
++            return []
++        (count,) = struct.unpack_from("<I", raw, 4)
++        pos = 8
++    out = []
++    for i in range(max(count, 0)):
++        at = pos + 24 * i + 4  # ambient, diffuse, specular, emissive, shininess, transparency
++        if at + 4 > len(raw):
++            break
++        (diffuse,) = struct.unpack_from("<I", raw, at)
++        out.append(_packed_rgb(diffuse))
++    return out
++
++
++def shape_colors(doc):
++    """{object name: [(r, g, b) of each face, or one for the whole shape]} from the kept view data
++    of a document (without the GUI): the diffuse colours of ShapeAppearance"""
++    import xml.etree.ElementTree as ET
++
++    d = _keep(doc)
++    if not d or "GuiDocument.xml" not in d:
++        return {}
++    try:
++        root = ET.fromstring(d["GuiDocument.xml"])
++    except ET.ParseError as e:
++        App.Console.PrintLog("KeepGuiData: GuiDocument.xml: %s\n" % e)
++        return {}
++    out = {}
++    for vp in root.iter("ViewProvider"):
++        name = vp.get("name")
++        for prop in vp.iter("Property"):
++            if prop.get("name") == "ShapeAppearance":
++                ml = prop.find("MaterialList")
++                if name and ml is not None and ml.get("file"):
++                    colors = _all_diffuse(d.get(ml.get("file")))
++                    if colors:
++                        out[name] = colors
++    return out
++
++
+ def view_colors(doc):
+     """{object name: {"ShapeColor": (r, g, b), "LineColor": ..., "PointColor": ..., "Visibility":
+     bool}} from the kept view data of a document (without the GUI), only what the file has. The
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 8abd7b066..f3418cff8 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -354,6 +354,73 @@ class MeshToBrepTest(unittest.TestCase):
+         self.assertEqual(len(shape.Faces), 5)
+ 
+ 
++def step_colors(path):
++    """{label: [(r, g, b) of each face, or one]} of a STEP read back"""
++    import Import
++
++    doc = App.newDocument("CliExportColRead")
++    try:
++        got = Import.insert(path, doc.Name) or []
++        return {o.Label: [tuple(round(x, 2) for x in c[:3]) for c in cols] for o, cols in got}
++    finally:
++        App.closeDocument(doc.Name)
++
++
++class ColorTest(unittest.TestCase):
++    """The colours of the shapes in the STEP written by -o (they were all lost)"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def test_step_to_step(self):
++        import Import
++
++        doc = App.newDocument("CliExportCol")
++        try:
++            box = doc.addObject("Part::Box", "Red")
++            doc.recompute()
++            src = os.path.join(self.tmp, "in.step")
++            faces = [(1.0, 0.0, 0.0)] * 5 + [(0.0, 0.0, 1.0)]
++            Import.export([box], src, colors=[(box, faces)])
++        finally:
++            App.closeDocument(doc.Name)
++        self.assertEqual(step_colors(src), {"Red": faces})
++        out = os.path.join(self.tmp, "out.step")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertEqual(step_colors(out), {"Red": faces})
++
++    def test_fcstd_view_data_to_step(self):
++        # an FCStd saved by the GUI: the colours are in GuiDocument.xml (one colour for the box)
++        import struct
++        import zipfile
++
++        doc = App.newDocument("CliExportColFc")
++        try:
++            doc.addObject("Part::Box", "Green")
++            doc.recompute()
++            src = os.path.join(self.tmp, "m.FCStd")
++            doc.saveAs(src)
++        finally:
++            App.closeDocument(doc.Name)
++        packed = 0x00FF00FF  # RRGGBBAA
++        material = struct.pack("<IIIIff", 0x333333FF, packed, 0, 0, 0.2, 0.0)
++        gui = ('<?xml version="1.0" encoding="utf-8"?><Document SchemaVersion="1"><ViewProviderData Count="1">'
++               '<ViewProvider name="Green"><Properties Count="1"><Property name="ShapeAppearance" '
++               'type="App::PropertyMaterialList"><MaterialList file="ShapeAppearance" version="3"/></Property>'
++               '</Properties></ViewProvider></ViewProviderData></Document>')  # fmt: skip
++        with zipfile.ZipFile(src, "a") as z:
++            z.writestr("GuiDocument.xml", gui)
++            z.writestr("ShapeAppearance", struct.pack("<I", 1) + material)
++        out = os.path.join(self.tmp, "m.step")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertEqual(step_colors(out), {"Green": [(0.0, 1.0, 0.0)]})
++
++
+ class DwgPlanTest(unittest.TestCase):
+     """The DWG plan is given every object; it chooses itself"""
+ 
+-- 
+2.43.0
+

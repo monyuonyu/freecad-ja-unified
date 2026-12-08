@@ -1,0 +1,554 @@
+From ec2f9100ecd75d5b7c791e3a0316dc7cb4470fbd Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 23:34:15 +0900
+Subject: [PATCH 525/532] Import: glTF and GLB are read and written on the
+ command line
+
+glTF was registered for ImportGui only, so FreeCADCmd said "Cannot load
+Gui module in console application" (exit code 1) for every glTF/GLB,
+read or written, although the reader and the writer are in Import (App).
+InitGui.py already moved the export from Import to ImportGui.
+
+- Init.py registers Import for glTF; InitGui.py moves the import to
+  ImportGui as it does the export (the GUI keeps ImportGui).
+- WriterGltf triangulates the faces that have no triangles (0.1 % of the
+  size, 0.5 rad, as the view): the writer takes the triangles the view
+  made, and without the GUI it wrote an empty scene of 264 bytes.
+- A mesh is given to it as a shape (as for STEP), and the file written
+  is checked to hold triangles (CliExport).
+- Import.export: with face colours, the colour of most faces is the
+  shape's and the others are set face by face. A glTF had faces without
+  a material, and the reader then kept only the faces with one (part to
+  GLB read back as 56 of 244 triangles). The STEP read back has the same
+  colours as before.
+
+part.FCStd/part.step to GLB: 244 triangles, read back 45313 mm3;
+asm.FCStd to glTF: x 100..200; part.glb, asm.glb, part.gltf to STL work.
+Not done: the face colours of a PartDesign body in a GLB (the whole
+shape gets one colour; the STEP has them).
+
+Test: FreeCADCmd -t TestCliExport (GltfTest)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/AppImportPy.cpp |  19 +++-
+ src/Mod/Import/App/WriterGltf.cpp  |  49 +++++++++
+ src/Mod/Import/Init.py             |  88 +++++++--------
+ src/Mod/Import/InitGui.py          | 169 +++++++++++++++--------------
+ src/Mod/Unified/CliExport.py       |  42 ++++++-
+ src/Mod/Unified/TestCliExport.py   |  37 +++++++
+ 6 files changed, 271 insertions(+), 133 deletions(-)
+
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index 0747a47ba..9d768e527 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -48,7 +48,9 @@
+ # pragma clang diagnostic pop
+ #endif
+ 
++#include <algorithm>
+ #include <chrono>
++#include <map>
+ #include "dxf/ImpExpDxf.h"
+ #include "SketchExportHelper.h"
+ #include <App/Application.h>
+@@ -385,9 +387,24 @@ private:
+                 }
+                 else if (it != partColor.end() && boost::starts_with(subname, "Face")) {
+                     const auto& colors = it->second;
++                    // the colour of most faces for the whole shape, the others face by face: a
++                    // glTF had faces without a material (some readers then drop them), the STEP
++                    // is the same
++                    std::map<uint32_t, int> uses;
++                    for (const auto& c : colors) {
++                        ++uses[c.getPackedValue()];
++                    }
++                    const auto most = std::max_element(uses.begin(), uses.end(), [](auto& a, auto& b) {
++                        return a.second < b.second;
++                    });
++                    Base::Color common;
++                    common.setPackedValue(most->first);
++                    cols["Face"] = common;
+                     std::string face("Face");
+                     for (const auto& element : colors | boost::adaptors::indexed(1)) {
+-                        cols[face + std::to_string(element.index())] = element.value();
++                        if (element.value().getPackedValue() != most->first) {
++                            cols[face + std::to_string(element.index())] = element.value();
++                        }
+                     }
+                 }
+                 return cols;
+diff --git a/src/Mod/Import/App/WriterGltf.cpp b/src/Mod/Import/App/WriterGltf.cpp
+index d22e17098..d5d6b2158 100644
+--- a/src/Mod/Import/App/WriterGltf.cpp
++++ b/src/Mod/Import/App/WriterGltf.cpp
+@@ -22,11 +22,24 @@
+  **************************************************************************/
+ 
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <boost/core/ignore_unused.hpp>
+ #include <Standard_Version.hxx>
+ #include <TColStd_IndexedDataMapOfStringString.hxx>
+ #include <Message_ProgressRange.hxx>
+ #include <RWGltf_CafWriter.hxx>
++#include <BRepBndLib.hxx>
++#include <BRepMesh_IncrementalMesh.hxx>
++#include <BRep_Tool.hxx>
++#include <Bnd_Box.hxx>
++#include <Poly_Triangulation.hxx>
++#include <TDF_LabelSequence.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <XCAFDoc_DocumentTool.hxx>
++#include <XCAFDoc_ShapeTool.hxx>
+ 
+ #include "WriterGltf.h"
+ #include <Base/Exception.h>
+@@ -38,8 +51,44 @@ WriterGltf::WriterGltf(const Base::FileInfo& file)  // NOLINT
+     : file {file}
+ {}
+ 
++namespace
++{
++// glTF holds triangles: the writer takes those of the faces and writes nothing for a face without
++// them. With the GUI the view has made them; without it (FreeCADCmd -o x.glb) every file was an
++// empty scene of 264 bytes (conversion survey 2026-12-08)
++void triangulate(const Handle(TDocStd_Document) & hDoc)
++{
++    Handle(XCAFDoc_ShapeTool) shapeTool = XCAFDoc_DocumentTool::ShapeTool(hDoc->Main());
++    TDF_LabelSequence labels;
++    shapeTool->GetFreeShapes(labels);
++    for (Standard_Integer i = 1; i <= labels.Length(); ++i) {
++        TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(labels.Value(i));
++        if (shape.IsNull()) {
++            continue;
++        }
++        bool missing = false;
++        for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More() && !missing; xp.Next()) {
++            TopLoc_Location loc;
++            missing = BRep_Tool::Triangulation(TopoDS::Face(xp.Current()), loc).IsNull();
++        }
++        if (!missing) {
++            continue;
++        }
++        Bnd_Box box;
++        BRepBndLib::Add(shape, box);
++        if (box.IsVoid()) {
++            continue;
++        }
++        // as the view does by default: a deviation of 0.1 % of the size, 0.5 rad
++        const double deflection = std::max(1e-3, std::sqrt(box.SquareExtent()) * 0.001);
++        BRepMesh_IncrementalMesh(shape, deflection, Standard_False, 0.5, Standard_True);
++    }
++}
++}  // namespace
++
+ void WriterGltf::write(Handle(TDocStd_Document) hDoc) const  // NOLINT
+ {
++    triangulate(hDoc);
+     std::string utf8Name = file.filePath();
+     std::string name8bit = Part::encodeFilename(utf8Name);
+ 
+diff --git a/src/Mod/Import/Init.py b/src/Mod/Import/Init.py
+index bfd121a8f..e0712a0a0 100644
+--- a/src/Mod/Import/Init.py
++++ b/src/Mod/Import/Init.py
+@@ -1,43 +1,45 @@
+-# SPDX-License-Identifier: LGPL-2.1-or-later
+-
+-# FreeCAD init script of the Import module
+-# (c) 2001 Juergen Riegel
+-
+-# ***************************************************************************
+-# *   Copyright (c) 2002 Juergen Riegel <juergen.riegel@web.de>             *
+-# *                                                                         *
+-# *   This file is part of the FreeCAD CAx development system.              *
+-# *                                                                         *
+-# *   This program is free software; you can redistribute it and/or modify  *
+-# *   it under the terms of the GNU Lesser General Public License (LGPL)    *
+-# *   as published by the Free Software Foundation; either version 2 of     *
+-# *   the License, or (at your option) any later version.                   *
+-# *   for detail see the LICENCE text file.                                 *
+-# *                                                                         *
+-# *   FreeCAD is distributed in the hope that it will be useful,            *
+-# *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+-# *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+-# *   GNU Lesser General Public License for more details.                   *
+-# *                                                                         *
+-# *   You should have received a copy of the GNU Library General Public     *
+-# *   License along with FreeCAD; if not, write to the Free Software        *
+-# *   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  *
+-# *   USA                                                                   *
+-# *                                                                         *
+-# ***************************************************************************/
+-
+-import FreeCAD
+-
+-translate = FreeCAD.Qt.translate
+-
+-# Append the open handler
+-# FreeCAD.addImportType("STEP 214 (*.step *.stp)","ImportGui")
+-# FreeCAD.addExportType("STEP 214 (*.step *.stp)","ImportGui")
+-# FreeCAD.addExportType("IGES files (*.iges *.igs)","ImportGui")
+-FreeCAD.addImportType("PLMXML files (*.plmxml *.PLMXML)", "PlmXmlParser")
+-FreeCAD.addImportType("STEPZ Zip File Type (*.stpZ *.stpz *.STPZ)", "stepZ")
+-FreeCAD.addImportType("glTF (*.gltf *.GLTF *.glb *.GLB)", "ImportGui")
+-FreeCAD.addTranslatableExportType(
+-    translate("FileFormat", "STEPZ (Zipped STEP)"), ["stpZ", "stpz"], "stepZ"
+-)
+-FreeCAD.addExportType("glTF (*.gltf *.glb)", "ImportGui")
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++# FreeCAD init script of the Import module
++# (c) 2001 Juergen Riegel
++
++# ***************************************************************************
++# *   Copyright (c) 2002 Juergen Riegel <juergen.riegel@web.de>             *
++# *                                                                         *
++# *   This file is part of the FreeCAD CAx development system.              *
++# *                                                                         *
++# *   This program is free software; you can redistribute it and/or modify  *
++# *   it under the terms of the GNU Lesser General Public License (LGPL)    *
++# *   as published by the Free Software Foundation; either version 2 of     *
++# *   the License, or (at your option) any later version.                   *
++# *   for detail see the LICENCE text file.                                 *
++# *                                                                         *
++# *   FreeCAD is distributed in the hope that it will be useful,            *
++# *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
++# *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
++# *   GNU Lesser General Public License for more details.                   *
++# *                                                                         *
++# *   You should have received a copy of the GNU Library General Public     *
++# *   License along with FreeCAD; if not, write to the Free Software        *
++# *   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  *
++# *   USA                                                                   *
++# *                                                                         *
++# ***************************************************************************/
++
++import FreeCAD
++
++translate = FreeCAD.Qt.translate
++
++# Append the open handler
++# FreeCAD.addImportType("STEP 214 (*.step *.stp)","ImportGui")
++# FreeCAD.addExportType("STEP 214 (*.step *.stp)","ImportGui")
++# FreeCAD.addExportType("IGES files (*.iges *.igs)","ImportGui")
++FreeCAD.addImportType("PLMXML files (*.plmxml *.PLMXML)", "PlmXmlParser")
++FreeCAD.addImportType("STEPZ Zip File Type (*.stpZ *.stpz *.STPZ)", "stepZ")
++# glTF: the reader and writer are in Import (App), so the command line reads and writes it too;
++# the GUI takes it over with ImportGui (InitGui.py), which keeps the colours of the view
++FreeCAD.addImportType("glTF (*.gltf *.GLTF *.glb *.GLB)", "Import")
++FreeCAD.addTranslatableExportType(
++    translate("FileFormat", "STEPZ (Zipped STEP)"), ["stpZ", "stpz"], "stepZ"
++)
++FreeCAD.addExportType("glTF (*.gltf *.glb)", "Import")
+diff --git a/src/Mod/Import/InitGui.py b/src/Mod/Import/InitGui.py
+index 0a08c5dc9..a65345ed5 100644
+--- a/src/Mod/Import/InitGui.py
++++ b/src/Mod/Import/InitGui.py
+@@ -1,84 +1,85 @@
+-# SPDX-License-Identifier: LGPL-2.1-or-later
+-
+-# -*- coding: utf8 -*-
+-# Import gui init module
+-# (c) 2003 Juergen Riegel
+-#
+-# Gathering all the information to start FreeCAD
+-# This is the second one of three init scripts, the third one
+-# runs when the gui is up
+-
+-# ***************************************************************************
+-# *   Copyright (c) 2002 Juergen Riegel <juergen.riegel@web.de>             *
+-# *                                                                         *
+-# *   This file is part of the FreeCAD CAx development system.              *
+-# *                                                                         *
+-# *   This program is free software; you can redistribute it and/or modify  *
+-# *   it under the terms of the GNU Lesser General Public License (LGPL)    *
+-# *   as published by the Free Software Foundation; either version 2 of     *
+-# *   the License, or (at your option) any later version.                   *
+-# *   for detail see the LICENCE text file.                                 *
+-# *                                                                         *
+-# *   FreeCAD is distributed in the hope that it will be useful,            *
+-# *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+-# *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+-# *   GNU Lesser General Public License for more details.                   *
+-# *                                                                         *
+-# *   You should have received a copy of the GNU Library General Public     *
+-# *   License along with FreeCAD; if not, write to the Free Software        *
+-# *   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  *
+-# *   USA                                                                   *
+-# *                                                                         *
+-# ***************************************************************************/
+-
+-
+-# Registered in Part's Init.py file
+-FreeCAD.changeImportModule("IGES format (*.iges *.IGES *.igs *.IGS)", "Part", "ImportGui")
+-FreeCAD.changeExportModule("IGES format (*.iges *.igs)", "Part", "ImportGui")
+-FreeCAD.changeImportModule("STEP with colors (*.step *.STEP *.stp *.STP)", "Import", "ImportGui")
+-FreeCAD.changeExportModule("STEP with colors (*.step *.stp)", "Import", "ImportGui")
+-FreeCAD.changeExportModule("glTF (*.gltf *.glb)", "Import", "ImportGui")
+-
+-App.__unit_test__ += ["TestImportGui"]
+-
+-"""
+-class ImportWorkbench ( Workbench ):
+-    "Import workbench object"
+-    def Activate(self):
+-        # load the module
+-        try:
+-            Log ('Loading ImportGui module')
+-            import Import
+-            import ImportGui
+-        except ImportError:
+-            Err('Cannot load ImportGui')
+-            raise
+-    def GetIcon(self):
+-        # returns an icon for the workbench
+-        return ["/* XPM */\n"
+-            "static const char *fileopen[] = {\n"
+-            "\"16 13 5 1\",\n"
+-            "\". c #040404\",\n"
+-            "\"# c #808304\",\n"
+-            "\"a c None\",\n"
+-            "\"b c #f3f704\",\n"
+-            "\"c c #f3f7f3\",\n"
+-            "\"aaaaaaaaa...aaaa\",\n"
+-            "\"aaaaaaaa.aaa.a.a\",\n"
+-            "\"aaaaaaaaaaaaa..a\",\n"
+-            "\"a...aaaaaaaa...a\",\n"
+-            "\".bcb.......aaaaa\",\n"
+-            "\".cbcbcbcbc.aaaaa\",\n"
+-            "\".bcbcbcbcb.aaaaa\",\n"
+-            "\".cbcb...........\",\n"
+-            "\".bcb.#########.a\",\n"
+-            "\".cb.#########.aa\",\n"
+-            "\".b.#########.aaa\",\n"
+-            "\"..#########.aaaa\",\n"
+-            "\"...........aaaaa\"};\n"]
+-
+-Gui.addWorkbench("Import",ImportWorkbench())
+-"""
+-# See https://forum.freecad.org/viewtopic.php?f=3&t=26782
+-# import Import_rc
+-# FreeCADGui.addPreferencePage(":/ui/preferences-import.ui","Import-Export")
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++# -*- coding: utf8 -*-
++# Import gui init module
++# (c) 2003 Juergen Riegel
++#
++# Gathering all the information to start FreeCAD
++# This is the second one of three init scripts, the third one
++# runs when the gui is up
++
++# ***************************************************************************
++# *   Copyright (c) 2002 Juergen Riegel <juergen.riegel@web.de>             *
++# *                                                                         *
++# *   This file is part of the FreeCAD CAx development system.              *
++# *                                                                         *
++# *   This program is free software; you can redistribute it and/or modify  *
++# *   it under the terms of the GNU Lesser General Public License (LGPL)    *
++# *   as published by the Free Software Foundation; either version 2 of     *
++# *   the License, or (at your option) any later version.                   *
++# *   for detail see the LICENCE text file.                                 *
++# *                                                                         *
++# *   FreeCAD is distributed in the hope that it will be useful,            *
++# *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
++# *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
++# *   GNU Lesser General Public License for more details.                   *
++# *                                                                         *
++# *   You should have received a copy of the GNU Library General Public     *
++# *   License along with FreeCAD; if not, write to the Free Software        *
++# *   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  *
++# *   USA                                                                   *
++# *                                                                         *
++# ***************************************************************************/
++
++
++# Registered in Part's Init.py file
++FreeCAD.changeImportModule("IGES format (*.iges *.IGES *.igs *.IGS)", "Part", "ImportGui")
++FreeCAD.changeExportModule("IGES format (*.iges *.igs)", "Part", "ImportGui")
++FreeCAD.changeImportModule("STEP with colors (*.step *.STEP *.stp *.STP)", "Import", "ImportGui")
++FreeCAD.changeExportModule("STEP with colors (*.step *.stp)", "Import", "ImportGui")
++FreeCAD.changeImportModule("glTF (*.gltf *.GLTF *.glb *.GLB)", "Import", "ImportGui")
++FreeCAD.changeExportModule("glTF (*.gltf *.glb)", "Import", "ImportGui")
++
++App.__unit_test__ += ["TestImportGui"]
++
++"""
++class ImportWorkbench ( Workbench ):
++    "Import workbench object"
++    def Activate(self):
++        # load the module
++        try:
++            Log ('Loading ImportGui module')
++            import Import
++            import ImportGui
++        except ImportError:
++            Err('Cannot load ImportGui')
++            raise
++    def GetIcon(self):
++        # returns an icon for the workbench
++        return ["/* XPM */\n"
++            "static const char *fileopen[] = {\n"
++            "\"16 13 5 1\",\n"
++            "\". c #040404\",\n"
++            "\"# c #808304\",\n"
++            "\"a c None\",\n"
++            "\"b c #f3f704\",\n"
++            "\"c c #f3f7f3\",\n"
++            "\"aaaaaaaaa...aaaa\",\n"
++            "\"aaaaaaaa.aaa.a.a\",\n"
++            "\"aaaaaaaaaaaaa..a\",\n"
++            "\"a...aaaaaaaa...a\",\n"
++            "\".bcb.......aaaaa\",\n"
++            "\".cbcbcbcbc.aaaaa\",\n"
++            "\".bcbcbcbcb.aaaaa\",\n"
++            "\".cbcb...........\",\n"
++            "\".bcb.#########.a\",\n"
++            "\".cb.#########.aa\",\n"
++            "\".b.#########.aaa\",\n"
++            "\"..#########.aaaa\",\n"
++            "\"...........aaaaa\"};\n"]
++
++Gui.addWorkbench("Import",ImportWorkbench())
++"""
++# See https://forum.freecad.org/viewtopic.php?f=3&t=26782
++# import Import_rc
++# FreeCADGui.addPreferencePage(":/ui/preferences-import.ui","Import-Export")
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 8d221fa7b..aca161c0b 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -279,7 +279,7 @@ def mesh_to_shape(mesh, tolerance=0.01):
+ _temporary = []  # names of the objects made for the export, removed by finish()
+ 
+ 
+-def _meshes_as_shapes(doc, objs, path):
++def _meshes_as_shapes(doc, objs, path, notice=True):
+     """The meshes among objs replaced by Part features made from them (kept in _temporary)"""
+     out = []
+     for o in objs:
+@@ -294,10 +294,11 @@ def _meshes_as_shapes(doc, objs, path):
+         _temporary.append(feat.Name)
+         out.append(feat)
+         how = ("a solid" if closed else "an open shell (the mesh is not closed)")
+-        App.Console.PrintWarning(
+-            "%s: the mesh '%s' (%d triangles) is written as %s of %d flat faces: the triangles, "
+-            "with flat neighbours merged; curved surfaces are not rebuilt\n"
+-            % (os.path.basename(path), o.Label, mesh.CountFacets, how, len(shape.Faces)))
++        if notice:
++            App.Console.PrintWarning(
++                "%s: the mesh '%s' (%d triangles) is written as %s of %d flat faces: the triangles, "
++                "with flat neighbours merged; curved surfaces are not rebuilt\n"
++                % (os.path.basename(path), o.Label, mesh.CountFacets, how, len(shape.Faces)))
+     return out
+ 
+ 
+@@ -312,6 +313,8 @@ def prepare(path):
+     selected = objects(doc, path) if doc is not None else []
+     if kind(path) == "brep" and doc is not None:
+         selected = _meshes_as_shapes(doc, selected, path)
++    elif os.path.splitext(path)[1].lower() in (".glb", ".gltf") and doc is not None:
++        selected = _meshes_as_shapes(doc, selected, path, notice=False)  # the Import writer takes shapes
+     if kind(path) == "brep" and from_drawing() and App.ConfigGet("ExportWith2d") != "1":
+         selected, left = solids_only(selected)
+         if left:
+@@ -413,6 +416,31 @@ def _dxf_entity_count(path):
+ READ_BACK_LIMIT = 100 * 1024 * 1024  # bytes
+ 
+ 
++def _gltf_triangles(path):
++    """The number of triangles a glTF or GLB file indexes, or None when it cannot be read"""
++    import json
++    import struct
++
++    try:
++        with open(path, "rb") as f:
++            data = f.read()
++        if data[:4] == b"glTF":
++            (length,) = struct.unpack_from("<I", data, 12)
++            gltf = json.loads(data[20:20 + length])
++        else:
++            gltf = json.loads(data)
++        n = 0
++        for mesh in gltf.get("meshes", []):
++            for prim in mesh.get("primitives", []):
++                if "indices" in prim:
++                    n += gltf["accessors"][prim["indices"]]["count"] // 3
++                elif "POSITION" in prim.get("attributes", {}):
++                    n += gltf["accessors"][prim["attributes"]["POSITION"]]["count"] // 3
++        return n
++    except (OSError, ValueError, KeyError, IndexError, struct.error):
++        return None
++
++
+ def check(path, given):
+     """What the file written at path lost of the objects given (a sentence), or None"""
+     ext = os.path.splitext(path)[1].lower().lstrip(".")
+@@ -446,6 +474,10 @@ def check(path, given):
+             if faces or tris:
+                 return "it was written without triangles (%d faces were given)" % (faces or tris)
+             return "it was written without triangles: the objects have no faces (lines, texts) to make them from"
++    elif ext in ("glb", "gltf"):
++        n = _gltf_triangles(path)
++        if n == 0 and (faces or tris):
++            return "it was written without triangles (%d faces were given)" % (faces or tris)
+     elif ext == "dxf":
+         if _dxf_entity_count(path) == 0:
+             return "it was written without drawing entities (nothing the DXF writer knows; a mesh is written by -o x.dwg as its outline)"
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index f3418cff8..e63188be7 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -421,6 +421,43 @@ class ColorTest(unittest.TestCase):
+         self.assertEqual(step_colors(out), {"Green": [(0.0, 1.0, 0.0)]})
+ 
+ 
++class GltfTest(unittest.TestCase):
++    """glTF/GLB on the command line: it was "Cannot load Gui module in console application" """
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def test_write_and_read(self):
++        import Mesh
++
++        doc = App.newDocument("CliExportGltf")
++        try:
++            doc.addObject("Part::Box", "Box")
++            m = doc.addObject("Mesh::Feature", "Mesh")
++            m.Mesh = Mesh.createBox(10, 10, 10)
++            m.Placement.Base = V(50, 0, 0)
++            doc.recompute()
++            src = os.path.join(self.tmp, "m.FCStd")
++            doc.saveAs(src)
++        finally:
++            App.closeDocument(doc.Name)
++        for ext in ("glb", "gltf"):
++            out = os.path.join(self.tmp, "m." + ext)
++            code, log = convert(src, out)
++            self.assertEqual(code, 0, log)
++            # the shapes are triangulated without the view: an empty scene of 264 bytes before
++            self.assertGreaterEqual(CliExport._gltf_triangles(out), 24)
++            back = os.path.join(self.tmp, "back_%s.stl" % ext)
++            code, log = convert(out, back)
++            self.assertEqual(code, 0, log)
++            mesh = Mesh.Mesh(back)
++            self.assertAlmostEqual(mesh.Volume, 2000, delta=1e-3)
++            self.assertAlmostEqual(mesh.BoundBox.XMax, 55, delta=1e-3)
++
++
+ class DwgPlanTest(unittest.TestCase):
+     """The DWG plan is given every object; it chooses itself"""
+ 
+-- 
+2.43.0
+

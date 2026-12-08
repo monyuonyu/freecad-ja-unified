@@ -1,0 +1,236 @@
+From 328dc8841dc2cfbf336f2aebcaaf5e7a28ca75af Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 8 Dec 2026 23:23:09 +0900
+Subject: [PATCH 522/532] App: -o fails when the file written lost what was
+ given
+
+The command line checked only that the exporter had written the file.
+Files written empty or without the shapes they were given ended in exit
+code 0 (conversion survey 2026-12-08: lines to STL wrote 84 bytes and no
+triangle, a mesh to DXF a DXF without entities, a mesh to IFC elements
+without geometry).
+
+After the export, CliExport.finish() reads the file back and compares it
+with the objects given:
+- STEP/IGES/BREP (Part.read): no shape where shapes were given, lines
+  only where faces were, no solid where solids were (not for IGES, which
+  is written as faces unless the preferences say otherwise);
+- STL/OBJ/PLY/OFF/3MF (Mesh): no triangle;
+- DXF: no entity in ENTITIES; IFC: no IFCSHAPEREPRESENTATION;
+- any format: a file of 0 bytes.
+A file over 100 MB is checked for its size only (reading it again would
+take as long as writing it).
+
+On a loss the file is removed (as the DWG export writes no file when it
+has nothing to write), one line says why, and the exit code is 1:
+
+  Export failed: line.stl: it was written without triangles: the objects
+  have no faces (lines, texts) to make them from; the file was removed
+
+Test: FreeCADCmd -t TestCliExport (LossTest)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp          |  7 +--
+ src/Mod/Unified/CliExport.py     | 93 +++++++++++++++++++++++++++++++-
+ src/Mod/Unified/TestCliExport.py | 56 +++++++++++++++++++
+ 3 files changed, 151 insertions(+), 5 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 7681e392d..409c3f7d1 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2714,7 +2714,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+         str << "Exit status:\n"
+                "  0   success\n"
+                "  1   a wrong option; a file that could not be opened, read or written (-o with nothing\n"
+-               "      to write too); a script that raised an exception; --design-check found an error\n"
++               "      to write too, or a file written empty or without the shapes or solids given); a script that raised an exception; --design-check found an error\n"
+                "      (with --strict also a warning), --sweep a hit\n"
+                "  n   the value a script passed to sys.exit(n)\n"
+                "  10  --check-update: a newer release is out\n"
+@@ -3801,8 +3801,9 @@ void Application::processCmdLineFiles()
+         }
+         if (chosen) {
+             try {
+-                Base::Interpreter().runString(
+-                    ("CliExport.finish('" + output + "', " + (exported ? "True" : "False") + ")\n").c_str());
++                Base::PyGILStateLocker lock;  // evaluated: the error is said once, below
++                Base::Interpreter().runStringObject(
++                    ("CliExport.finish('" + output + "', " + (exported ? "True" : "False") + ")").c_str());
+             }
+             catch (const Base::PyException& e) {
+                 // the file was written but lost what was given (CliExport says what)
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index d1e3e57b9..895096953 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -269,7 +269,96 @@ def export(module, path):
+     return m.export(selected, path)
+ 
+ 
++def _counts(objs):
++    """(solids, faces, edges, triangles) of the objects given"""
++    solids = faces = edges = tris = 0
++    for o in objs:
++        sh = _shape(o)
++        if sh is not None:
++            solids += len(sh.Solids)
++            faces += len(sh.Faces)
++            edges += len(sh.Edges)
++        lo = o.getLinkedObject(True) if _is_link(o) else o
++        if lo is not None and lo.isDerivedFrom("Mesh::Feature"):
++            tris += lo.Mesh.CountFacets
++    return solids, faces, edges, tris
++
++
++def _dxf_entity_count(path):
++    with open(path, encoding="utf-8", errors="replace") as f:
++        lines = [x.strip() for x in f.read().splitlines()]
++    pairs = list(zip(lines[0::2], lines[1::2]))
++    try:
++        start = pairs.index(("2", "ENTITIES"))
++    except ValueError:
++        return 0
++    n = 0
++    for code, value in pairs[start + 1:]:
++        if code == "0":
++            if value == "ENDSEC":
++                break
++            n += 1
++    return n
++
++
++READ_BACK_LIMIT = 100 * 1024 * 1024  # bytes
++
++
++def check(path, given):
++    """What the file written at path lost of the objects given (a sentence), or None"""
++    ext = os.path.splitext(path)[1].lower().lstrip(".")
++    if os.path.getsize(path) == 0:
++        return "it was written empty"
++    if os.path.getsize(path) > READ_BACK_LIMIT:
++        return None  # reading it again would take as long as writing it: only the size is checked
++    solids, faces, edges, tris = _counts(given)
++    if ext in ("step", "stp", "iges", "igs", "brep", "brp"):
++        import Part
++
++        try:
++            back = Part.read(path)
++        except Exception as e:  # noqa: BLE001
++            return "it was written but cannot be read back (%s)" % e
++        if (solids or faces or edges) and (back.isNull() or not (back.Faces or back.Edges)):
++            return "it was written without any shape (%d solids, %d faces were given)" % (solids, faces)
++        if faces and not back.Faces:
++            return "it was written with lines only (%d faces were given)" % faces
++        # IGES is written as faces (no solids) unless the preferences say otherwise: not a loss
++        if solids and not back.Solids and ext not in ("iges", "igs"):
++            return "it was written without solids (%d were given)" % solids
++    elif ext in ("stl", "obj", "ply", "off", "3mf"):
++        import Mesh
++
++        try:
++            back = Mesh.Mesh(path)
++        except Exception as e:  # noqa: BLE001
++            return "it was written but cannot be read back (%s)" % e
++        if back.CountFacets == 0:
++            if faces or tris:
++                return "it was written without triangles (%d faces were given)" % (faces or tris)
++            return "it was written without triangles: the objects have no faces (lines, texts) to make them from"
++    elif ext == "dxf":
++        if _dxf_entity_count(path) == 0:
++            return "it was written without drawing entities (nothing the DXF writer knows; a mesh is written by -o x.dwg as its outline)"
++    elif ext in ("ifc",):
++        with open(path, "rb") as f:
++            if b"IFCSHAPEREPRESENTATION" not in f.read().upper():
++                return "it was written without shapes (IFC elements without geometry)"
++    return None
++
++
+ def finish(path, written=True):
+-    """After the exporters (written: one of them wrote path)"""
++    """After the exporters (written: one of them wrote path). Raises RuntimeError when the file
++    lost what was given: empty, no shape where shapes were given, no solids where solids were"""
+     global selected
+-    selected = []
++    given, selected = selected, []
++    if not written or not os.path.isfile(path):
++        return
++    problem = check(path, given)
++    if problem:
++        # not left behind as if it were the result (as the DWG export writes no file then)
++        try:
++            os.remove(path)
++        except OSError:
++            pass
++        raise RuntimeError("%s: %s; the file was removed" % (path, problem))
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 932ba5bb3..7e854cfd2 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -246,6 +246,62 @@ class DrawingTo3DTest(unittest.TestCase):
+             App.closeDocument(doc.Name)
+ 
+ 
++class LossTest(unittest.TestCase):
++    """A file written with exit code 0 must hold what was given"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.doc = App.newDocument("CliExportLoss")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp)
++
++    def test_check_a_step_that_lost_the_solid(self):
++        box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        good = os.path.join(self.tmp, "good.step")
++        Part.export([box], good)
++        self.assertIsNone(CliExport.check(good, [box]))
++        bad = os.path.join(self.tmp, "bad.step")
++        Part.export([Part.makeLine(V(0, 0, 0), V(1, 0, 0))], bad)
++        self.assertIn("with lines only", CliExport.check(bad, [box]))
++        shell = os.path.join(self.tmp, "shell.step")
++        Part.export([box.Shape.Shells[0]], shell)
++        self.assertIn("without solids", CliExport.check(shell, [box]))
++        empty = os.path.join(self.tmp, "empty.stl")
++        open(empty, "w").close()
++        self.assertIn("written empty", CliExport.check(empty, [box]))
++
++    def save(self):
++        path = os.path.join(self.tmp, "m.FCStd")
++        self.doc.saveAs(path)
++        return path
++
++    def test_lines_to_stl_and_a_mesh_to_dxf_fail(self):
++        # both were written empty with exit code 0 (conversion survey: 84 bytes, 0 entities)
++        line = self.doc.addObject("Part::Feature", "Line")
++        line.Shape = Part.makeLine(V(0, 0, 0), V(10, 0, 0))
++        self.doc.recompute()
++        src = self.save()
++        code, log = convert(src, os.path.join(self.tmp, "l.stl"))
++        self.assertEqual(code, 1, log)
++        self.assertIn("without triangles", log)
++        self.assertFalse(os.path.exists(os.path.join(self.tmp, "l.stl")))  # not left as a result
++        import Mesh
++
++        self.doc.removeObject("Line")
++        m = self.doc.addObject("Mesh::Feature", "Mesh")
++        m.Mesh = Mesh.createBox(10, 10, 10)
++        self.doc.recompute()
++        src = self.save()
++        code, log = convert(src, os.path.join(self.tmp, "m.dxf"))
++        self.assertEqual(code, 1, log)
++        self.assertIn("without drawing entities", log)
++        code, log = convert(src, os.path.join(self.tmp, "m.stl"))  # what it can write is fine
++        self.assertEqual(code, 0, log)
++
++
+ class DwgPlanTest(unittest.TestCase):
+     """The DWG plan is given every object; it chooses itself"""
+ 
+-- 
+2.43.0
+
