@@ -26,7 +26,7 @@ if mode:
     Import.export([o], out)
     print("CHILD exported", os.path.getsize(out) if os.path.exists(out) else "no file"); sys.stdout.flush()
     os._exit(0)
-exe = sys.executable if "FreeCAD" in os.path.basename(sys.executable) else "/home/shota/freecad-src/build/release/bin/FreeCADCmd"
+exe = sys.executable if "FreeCAD" in os.path.basename(sys.executable) else os.environ.get("FREECADCMD", "FreeCADCmd")
 bad = []
 for name in ("Part__Mirroring", "Body001", "Body"):
     for how in ("loaded", "recompute"):

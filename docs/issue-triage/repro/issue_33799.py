@@ -33,7 +33,7 @@ if mode:
     left = [o.Name for o in doc.Objects if o.TypeId.startswith("TechDraw::")]
     print("CHILD left", left); sys.stdout.flush()
     os._exit(0)
-exe = sys.executable if "FreeCAD" in os.path.basename(sys.executable) else "/home/shota/freecad-src/build/release/bin/FreeCADCmd"
+exe = sys.executable if "FreeCAD" in os.path.basename(sys.executable) else os.environ.get("FREECADCMD", "FreeCADCmd")
 path = os.path.join(tempfile.mkdtemp(), "repro_page_del.FCStd")
 bad = []
 for mode in ("same", "reopen"):
