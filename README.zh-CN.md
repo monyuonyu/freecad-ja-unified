@@ -2,7 +2,13 @@
 
 > 译自 [README.md](README.md)（日文版为原文），对应提交 `513d863`。
 
-# freecad-ja-unified
+# freecad-plus
+
+原名 freecad-ja-unified（2026-12-08 改名，与 KiCad 的改良版 [kicad-plus](https://github.com/monyuonyu/kicad-plus) 统一）。
+
+这是对 [FreeCAD](https://www.freecad.org/)（[源代码](https://github.com/FreeCAD/FreeCAD)）的非官方改良版，与 FreeCAD 项目无关。FreeCAD 的名称和标志归 FreeCAD 项目所有。问题请报告到本仓库，而不是上游。
+
+发布标签仍为 `ja-unified-0.9.x`：已安装版本的更新检查（`--check-update`）只查找这种形式的标签。
 
 把 FreeCAD 整合成“不会迷路的单一界面”，并让它能用日语使用。
 取消了工作台的切换，选中对象后就在旁边给出下一步操作，
@@ -52,7 +58,7 @@
 
 ## 下载
 
-**最新版：[Releases 的 Latest](https://github.com/monyuonyu/freecad-ja-unified/releases/latest)**（已构建好的版本；以前的版本见 [Releases](https://github.com/monyuonyu/freecad-ja-unified/releases) 列表）。
+**最新版：[Releases 的 Latest](https://github.com/monyuonyu/freecad-plus/releases/latest)**（已构建好的版本；以前的版本见 [Releases](https://github.com/monyuonyu/freecad-plus/releases) 列表）。
 
 - Linux：`FreeCAD_<版本>-Linux-x86_64.AppImage`（加上执行权限后直接运行）
 - Windows：`FreeCAD_<版本>-Windows-x86_64-installer.exe`（安装程序）或 `.7z`（解压后运行 `bin/FreeCAD.exe`）

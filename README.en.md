@@ -2,7 +2,13 @@
 
 > Translated from [README.md](README.md) (the Japanese version is the original) at commit `513d863`.
 
-# freecad-ja-unified
+# freecad-plus
+
+Formerly freecad-ja-unified (renamed on 2026-12-08 to match the KiCad build [kicad-plus](https://github.com/monyuonyu/kicad-plus)).
+
+An unofficial, modified build of [FreeCAD](https://www.freecad.org/) ([source](https://github.com/FreeCAD/FreeCAD)), not affiliated with the FreeCAD project. The FreeCAD name and logo belong to the FreeCAD project. Please report problems here, not upstream.
+
+Release tags keep the `ja-unified-0.9.x` form: the update check of installed copies (`--check-update`) looks only for tags of that form, so changing them would stop new versions from reaching current users.
 
 FreeCAD turned into a single screen where you don't get lost, and made usable in Japanese.
 Workbench switching is gone, the next actions appear right where you picked something,
@@ -52,7 +58,7 @@ Command line (no screen)
 
 ## Download
 
-**Latest version: [Releases, Latest](https://github.com/monyuonyu/freecad-ja-unified/releases/latest)** (prebuilt; earlier versions are listed on [Releases](https://github.com/monyuonyu/freecad-ja-unified/releases)).
+**Latest version: [Releases, Latest](https://github.com/monyuonyu/freecad-plus/releases/latest)** (prebuilt; earlier versions are listed on [Releases](https://github.com/monyuonyu/freecad-plus/releases)).
 
 - Linux: `FreeCAD_<version>-Linux-x86_64.AppImage` (make it executable and run it)
 - Windows: `FreeCAD_<version>-Windows-x86_64-installer.exe` (installer) or `.7z` (extract and run `bin/FreeCAD.exe`)

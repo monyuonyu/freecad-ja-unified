@@ -1,6 +1,12 @@
 **日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md)
 
-# freecad-ja-unified
+# freecad-plus
+
+旧名 freecad-ja-unified（2026-12-08 に改名。KiCad の改良版 [kicad-plus](https://github.com/monyuonyu/kicad-plus) と名前をそろえた）。
+
+本家 [FreeCAD](https://www.freecad.org/)（[ソース](https://github.com/FreeCAD/FreeCAD)）に手を加えた非公式の改良版で、FreeCAD プロジェクトとは関係がない。FreeCAD の名前とロゴは FreeCAD プロジェクトのもの。不具合は本家ではなく、このリポジトリの Issues へ。
+
+リリースのタグは前と同じ `ja-unified-0.9.x` のまま。入っている版の更新の確認（`--check-update`）がこの形のタグだけを探すので、タグを変えると今使っている人に新しい版が届かなくなるため。
 
 FreeCAD を「迷わない一つの画面」にまとめ、日本語で使えるようにしたもの。
 作業場（ワークベンチ）の切り替えを無くし、選んだものに応じてその場で次の操作を出し、
@@ -63,7 +69,7 @@ command line and from scripts. Kept as patches on top of FreeCAD; not submitted 
 
 ## ダウンロード
 
-**最新版: [Releases の Latest](https://github.com/monyuonyu/freecad-ja-unified/releases/latest)**（ビルド済み。前の版は [Releases](https://github.com/monyuonyu/freecad-ja-unified/releases) の一覧に）
+**最新版: [Releases の Latest](https://github.com/monyuonyu/freecad-plus/releases/latest)**（ビルド済み。前の版は [Releases](https://github.com/monyuonyu/freecad-plus/releases) の一覧に）
 
 - Linux: `FreeCAD_<版>-Linux-x86_64.AppImage`（実行権限を付けてそのまま起動）
   - FUSE の無い環境（Docker などのコンテナ、WSL の一部）では「fuse: device not found」などで起動しない。

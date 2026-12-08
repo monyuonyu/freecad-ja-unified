@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The ledger of FreeCAD issues examined for freecad-ja-unified: every issue looked at, taken or
+"""The ledger of FreeCAD issues examined for freecad-plus (formerly freecad-ja-unified): every issue looked at, taken or
 not, with the reason (docs/issue-triage/ledger.jsonl, one JSON object a line; the latest line of
 an issue wins). Writes docs/issue-triage/README.md from it.
 
