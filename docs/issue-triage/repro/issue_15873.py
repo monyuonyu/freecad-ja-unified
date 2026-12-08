@@ -27,12 +27,16 @@ def run():
     ho, hn = h(old), h(new)
     out("after IconSize=40: existing box (treeIconSize, pixmap h, available)", ho)
     out("after IconSize=40: new box", hn)
-    if ho and hn and ho[0][1] < 40 <= hn[0][1]:
-        out("REPRODUCED: existing object icon stays %d px while new objects get %d px" % (ho[0][1], hn[0][1]))
-    elif ho and ho[0][1] < 40:
-        out("REPRODUCED: object icons stay small", ho, hn)
+    # The pixmap drawn at 40x40 keeps the icon's aspect ratio, so compare the size the
+    # cached icon was made for (availableSizes) with the one of an object made afterwards.
+    so = ho[0][2] if ho else []
+    sn = hn[0][2] if hn else []
+    if so and sn and max(so) < max(sn):
+        out("REPRODUCED: existing object icon stays %d px while new objects get %d px" % (max(so), max(sn)))
+    elif so and sn:
+        out("NOT_REPRODUCED: existing and new object icons are both %d px" % max(so), ho, hn)
     else:
-        out("NOT_REPRODUCED", ho, hn)
+        out("NOT_REPRODUCED (inconclusive): no tree items found", ho, hn)
 try:
     run()
 except Exception:
