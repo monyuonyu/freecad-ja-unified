@@ -1,0 +1,305 @@
+From 50dd9c85c19464c553b8a87c111dd4ac863a1235 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 01:04:31 +0900
+Subject: [PATCH 542/543] DesignCheck: --design-check takes several checks with
+ commas
+
+From the trial report of 2026-12 (P8): --design-check interference,sweep failed with
+"no check named 'interference,sweep'"; there was no way to run a part of 'all'.
+The names are split at commas, each checked with the same line as before ("no check
+named 'bogus' (the checks: all, interference, sweep; several: interference,sweep)")
+and run in order, each once. The JSON has the sections of each ("interferences",
+"sweep", ...) and "checks" lists what ran, the sweep too; the exit code is 1 when any
+of them fails. 'all' has the interference check in it, so interference beside all
+is not run twice.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp            |   2 +-
+ src/Mod/Unified/DesignCheck.py     | 196 ++++++++++++++++-------------
+ src/Mod/Unified/TestDesignCheck.py |  21 ++++
+ 3 files changed, 132 insertions(+), 87 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index f863a6f8f..d852ef99a 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2553,7 +2553,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("mjcf-mesh", "With --export-mjcf: also each part's mesh (STL next to the file) for the looks");
+     boost::program_options::options_description unified_checks("Checks of the design (freecad-plus)");
+     unified_checks.add_options()
+-    ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlap check alone: overlaps, and parts floating or screws as 'all' says them), sweep (parts turned, --sweep)")
++    ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlap check alone: overlaps, and parts floating or screws as 'all' says them), sweep (parts turned, --sweep); several with commas: interference,sweep")
+     ("design-check-out", boost::program_options::value<std::string>(), "With --design-check: write the JSON to this file instead of standard output (then a line with the counts on standard output)")
+     ("strict", "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked)")
+     ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment)")
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 78ae0a3b8..bb2771721 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1810,7 +1810,26 @@ def _unknown_check(what):
+     if rules:
+         hint = "; %s %s checked by 'all'" % (
+             ", ".join("%s (%s)" % (r, RULES[r]) for r in rules[:3]), "is" if len(rules) == 1 else "are")
+-    return "--design-check: no check named '%s' (the checks: %s%s)" % (what, ", ".join(CLI_CHECKS), hint)
++    return "--design-check: no check named '%s' (the checks: %s; several: interference,sweep%s)" % (
++        what, ", ".join(CLI_CHECKS), hint)
++
++
++def parse_checks(text):
++    """--design-check all | interference | sweep, or several with commas (interference,sweep;
++    trial report 2026-12, P8) -> the names in order, each once. 'all' has the interference check
++    in it, so interference beside all is not run twice"""
++    names = []
++    for w in (text or "all").split(","):
++        w = w.strip()
++        if not w:
++            continue
++        if w not in CLI_CHECKS:
++            raise RuntimeError(_unknown_check(w))
++        if w not in names:
++            names.append(w)
++    if "all" in names and "interference" in names:
++        names.remove("interference")
++    return names or ["all"]
+ 
+ 
+ def _old_sweep_form(text):
+@@ -1838,19 +1857,42 @@ def _read_json(path, option):
+         raise RuntimeError("%s: %s is not valid JSON: %s" % (option, path, e)) from None
+ 
+ 
++def _run_sweep(doc, spec, options):
++    """The sweep of --sweep's motion: (the "sweep" of the JSON, the hits that count)"""
++    known = {"moving", "axis", "from", "to", "step", "carry", "joint"}
++    if set(spec) - known:
++        raise RuntimeError("--sweep: unknown keys %s (known: %s)" % (sorted(set(spec) - known), sorted(known)))
++    if spec.get("joint"):
++        # an assembly's revolute joint turned, the parts moving as the joints and formulas say
++        name = spec["joint"]
++        joint = doc.getObject(name) or next((o for o in doc.Objects if o.Label == name), None)
++        if joint is None:
++            raise RuntimeError("--sweep: no joint named %s" % name)
++        result = sweep_joint(joint, float(spec.get("from", 0)), float(spec.get("to", 360)),
++                             float(spec.get("step", 10)), **options)  # fmt: skip
++        return result, [h for h in result["hits"] if sorted(h["names"]) not in result["always"]]
++    moving = spec.get("moving") or []
++    axis = spec.get("axis") or [0, 0, 0, 0, 0, 1]
++    if isinstance(moving, str):
++        moving = [moving]
++    if len(axis) != 6:
++        raise RuntimeError("--sweep: axis is [px, py, pz, dx, dy, dz] (a point and a direction)")
++    result = sweep(doc, moving, (axis[:3], axis[3:]), float(spec.get("from", 0)), float(spec.get("to", 90)),
++                   float(spec.get("step", 5)), carry=spec.get("carry"), **options)  # fmt: skip
++    return result, result["hits"]
++
++
+ def cli_main():
+-    """FreeCADCmd model.FCStd --design-check [all|interference|sweep] [--ignore-pairs pairs.txt]
+-    [--sweep motion.json] [--design-check-out report.json] [--strict]: the open document checked,
+-    the issues as JSON on stdout (or in the file), exit code 1 on an error (--strict: also on a
+-    warning; sweep: on a hit at any angle). A wrong name, a file that cannot be read: one line
+-    (RuntimeError, said by the caller without a traceback) and exit code 1"""
++    """FreeCADCmd model.FCStd --design-check [all|interference|sweep|interference,sweep]
++    [--ignore-pairs pairs.txt] [--sweep motion.json] [--design-check-out report.json] [--strict]:
++    the open document checked, the issues as JSON on stdout (or in the file), exit code 1 on an
++    error (--strict: also on a warning; sweep: on a hit at any angle). A wrong name, a file that
++    cannot be read: one line (RuntimeError, said by the caller without a traceback) and exit code 1"""
+     import json
+     import sys
+     import time
+ 
+-    what = App.ConfigGet("DesignCheck") or "all"
+-    if what not in CLI_CHECKS:
+-        raise RuntimeError(_unknown_check(what))
++    what = parse_checks(App.ConfigGet("DesignCheck"))
+     doc = App.ActiveDocument
+     if doc is None:
+         raise RuntimeError("--design-check: no document is open (give a .FCStd file)")
+@@ -1866,7 +1908,7 @@ def cli_main():
+     else:
+         options = {}
+     spec = None
+-    if what == "sweep":
++    if "sweep" in what:
+         spec_file = App.ConfigGet("DesignCheckSweep")
+         if not spec_file:
+             raise RuntimeError("--design-check sweep: give the motion with --sweep motion.json")
+@@ -1875,84 +1917,66 @@ def cli_main():
+             raise RuntimeError("--sweep: %s is not a JSON object {\"moving\": ..., \"axis\": ...}" % spec_file)
+     doc.recompute()
+ 
+-    def emit(data, line):
+-        """The JSON on stdout, or in --design-check-out's file (then `line` on stdout)"""
+-        text = json.dumps(data, ensure_ascii=False, indent=1, default=lambda v: list(v))
+-        if out_file:
+-            try:
+-                _make_parent(out_file)
+-                with open(out_file, "w", encoding="utf-8") as f:
+-                    f.write(text + "\n")
+-            except OSError as e:
+-                raise RuntimeError("--design-check-out: cannot write %s: %s" % (out_file, e.strerror or e)) from None
+-            print("Wrote %s (%s)" % (out_file, line))
+-        else:
+-            print(text)
+-        sys.stdout.flush()
+-
+-    if what == "sweep":
+-        known = {"moving", "axis", "from", "to", "step", "carry", "joint"}
+-        if set(spec) - known:
+-            raise RuntimeError("--sweep: unknown keys %s (known: %s)" % (sorted(set(spec) - known), sorted(known)))
+-        if spec.get("joint"):
+-            # an assembly's revolute joint turned, the parts moving as the joints and formulas say
+-            name = spec["joint"]
+-            joint = doc.getObject(name) or next((o for o in doc.Objects if o.Label == name), None)
+-            if joint is None:
+-                raise RuntimeError("--sweep: no joint named %s" % name)
+-            result = sweep_joint(joint, float(spec.get("from", 0)), float(spec.get("to", 360)),
+-                                 float(spec.get("step", 10)), **options)  # fmt: skip
+-            hits = [h for h in result["hits"] if sorted(h["names"]) not in result["always"]]
+-            emit({"sweep": result}, "%d hits" % len(hits))
+-            if hits:
+-                sys.exit(1)
+-            return
+-        moving = spec.get("moving") or []
+-        axis = spec.get("axis") or [0, 0, 0, 0, 0, 1]
+-        if isinstance(moving, str):
+-            moving = [moving]
+-        if len(axis) != 6:
+-            raise RuntimeError("--sweep: axis is [px, py, pz, dx, dy, dz] (a point and a direction)")
+-        result = sweep(doc, moving, (axis[:3], axis[3:]), float(spec.get("from", 0)), float(spec.get("to", 90)),
+-                       float(spec.get("step", 5)), carry=spec.get("carry"), **options)  # fmt: skip
+-        emit({"sweep": result}, "%d hits" % len(result["hits"]))
+-        errors = bool(result["hits"])
+-    elif what == "interference":
+-        # the other rules of the interference check (floating, thread_fit, thread_short) as in
+-        # 'all': floating was left out here though the checks list names it (trial report 2026-12, P3)
++    data, lines, checks = {}, [], []
++    errors = False
++    for name in what:
+         start = time.perf_counter()
+-        others = Issues()
+-        rep = interference_report(doc, options.get("ignore_pairs"), others=others)
+-        lost = [doc.getObject(n).Label for n in shapes_not_loaded(doc)]
+-        unchecked = sum(1 for f in rep["interferences"] if f["volume"] is None)
+-        skipped = {r["rule"] for r in others.not_checked}
+-        checks = [{"check": "interference", "rules": [r for r in CHECK_RULES["interference"] if r not in skipped],
+-                   "seconds": round(time.perf_counter() - start, 3)}]  # fmt: skip
+-        counts = summary(others)
+-        emit({"interferences": rep["interferences"], "checked": rep["checked"], "skipped": rep["skipped"],
+-              "not_loaded": lost, "allowed_pairs": rep["allowed_pairs"], "issues": grouped_dicts(others, doc),
+-              "checks": checks, "not_checked": list(others.not_checked)},
+-             "%d overlaps%s%s" % (rep["count"], ", %d shapes not read from the file" % len(lost) if lost else "",
+-                                  ", %d notes" % counts[INFO] if counts[INFO] else ""))  # fmt: skip
+-        errors = rep["count"] > 0 or bool(lost) or bool(counts[ERROR]) \
+-            or (strict and (unchecked > 0 or bool(counts[WARNING])))
++        if name == "sweep":
++            result, hits = _run_sweep(doc, spec, options)
++            data["sweep"] = result
++            lines.append("%d hits" % len(hits))
++            checks.append({"check": "sweep", "rules": ["sweep"], "seconds": round(time.perf_counter() - start, 3)})
++            errors = errors or bool(hits)
++        elif name == "interference":
++            # the other rules of the interference check (floating, thread_fit, thread_short) as in
++            # 'all': floating was left out here though the checks list names it (trial report 2026-12, P3)
++            others = Issues()
++            rep = interference_report(doc, options.get("ignore_pairs"), others=others)
++            lost = [doc.getObject(n).Label for n in shapes_not_loaded(doc)]
++            unchecked = sum(1 for f in rep["interferences"] if f["volume"] is None)
++            skipped = {r["rule"] for r in others.not_checked}
++            data.update({"interferences": rep["interferences"], "checked": rep["checked"],
++                         "skipped": rep["skipped"], "not_loaded": lost, "allowed_pairs": rep["allowed_pairs"],
++                         "issues": grouped_dicts(others, doc), "not_checked": list(others.not_checked)})  # fmt: skip
++            checks.append({"check": "interference",
++                           "rules": [r for r in CHECK_RULES["interference"] if r not in skipped],
++                           "seconds": round(time.perf_counter() - start, 3)})  # fmt: skip
++            counts = summary(others)
++            lines.append("%d overlaps%s%s" % (rep["count"], ", %d shapes not read from the file" % len(lost) if lost else "",
++                                              ", %d notes" % counts[INFO] if counts[INFO] else ""))  # fmt: skip
++            errors = errors or rep["count"] > 0 or bool(lost) or bool(counts[ERROR]) \
++                or (strict and (unchecked > 0 or bool(counts[WARNING])))
++        else:
++            issues = Issues()
++            shown, last = None, 0.0
++            for r in iter_run(doc, **options):
++                if isinstance(r, Issues):
++                    issues = r
++                elif progress and r.message != shown and time.monotonic() - last >= 1.0:
++                    # the step on stderr, once a second at most: stdout is the JSON
++                    step = "%d/%d " % (r.done + 1, r.total) if r.total else ""
++                    sys.stderr.write("design-check: %s%s\n" % (step, r.message))
++                    sys.stderr.flush()
++                    shown, last = r.message, time.monotonic()
++            counts = summary(issues)
++            data.update({"summary": counts, "issues": grouped_dicts(issues, doc),
++                         "not_checked": list(issues.not_checked)})  # fmt: skip
++            checks.extend(issues.checks)
++            lines.append("%d errors, %d warnings, %d notes" % (counts[ERROR], counts[WARNING], counts[INFO]))
++            errors = errors or bool(counts[ERROR]) or (strict and bool(counts[WARNING]))
++    data["checks"] = checks
++
++    text = json.dumps(data, ensure_ascii=False, indent=1, default=lambda v: list(v))
++    if out_file:
++        try:
++            _make_parent(out_file)
++            with open(out_file, "w", encoding="utf-8") as f:
++                f.write(text + "\n")
++        except OSError as e:
++            raise RuntimeError("--design-check-out: cannot write %s: %s" % (out_file, e.strerror or e)) from None
++        print("Wrote %s (%s)" % (out_file, "; ".join(lines)))
+     else:
+-        issues = Issues()
+-        shown, last = None, 0.0
+-        for r in iter_run(doc, **options):
+-            if isinstance(r, Issues):
+-                issues = r
+-            elif progress and r.message != shown and time.monotonic() - last >= 1.0:
+-                # the step on stderr, once a second at most: stdout is the JSON
+-                step = "%d/%d " % (r.done + 1, r.total) if r.total else ""
+-                sys.stderr.write("design-check: %s%s\n" % (step, r.message))
+-                sys.stderr.flush()
+-                shown, last = r.message, time.monotonic()
+-        counts = summary(issues)
+-        emit({"summary": counts, "issues": grouped_dicts(issues, doc), "checks": list(issues.checks),
+-              "not_checked": list(issues.not_checked)},
+-             "%d errors, %d warnings, %d notes" % (counts[ERROR], counts[WARNING], counts[INFO]))  # fmt: skip
+-        errors = bool(counts[ERROR]) or (strict and bool(counts[WARNING]))
++        print(text)
+     sys.stdout.flush()
+     if errors:
+         sys.exit(1)
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 0994389e1..395d8a7f1 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -553,6 +553,27 @@ class DesignCheckModesTest(unittest.TestCase):
+         interference = next(c for c in full["checks"] if c["check"] == "interference")
+         self.assertEqual(interference["rules"], data["checks"][0]["rules"])
+ 
++    def test_several_checks_with_commas(self):
++        # only one name was taken: "no check named 'interference,sweep'" (trial report 2026-12, P8)
++        motion = os.path.join(self.tmp, "motion.json")
++        with open(motion, "w", encoding="utf-8") as f:
++            json.dump({"moving": ["Lamp"], "axis": [5, 5, 0, 0, 0, 1], "from": 0, "to": 90, "step": 45}, f)
++        code, data, log = design_check(self.path, "interference,sweep", "--sweep", motion)
++        self.assertEqual(code, 0, log)
++        self.assertEqual([c["check"] for c in data["checks"]], ["interference", "sweep"])
++        self.assertEqual(data["interferences"], [])
++        self.assertEqual(data["sweep"]["angles"], [0, 45, 90])
++        code, data, log = design_check(self.path, "all, interference")  # all has interference in it
++        self.assertEqual(code, 0, log)
++        self.assertEqual([c["check"] for c in data["checks"]], list(DesignCheck.CHECK_RULES))
++        code, data, log = design_check(self.path, "interference,bogus")
++        self.assertEqual(code, 1, log)
++        self.assertIn("no check named 'bogus' (the checks: all, interference, sweep", log)
++        self.assertNotIn("Traceback", log)
++        code, data, log = design_check(self.path, "interference,sweep")  # no motion given
++        self.assertEqual(code, 1, log)
++        self.assertIn("give the motion with --sweep", log)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

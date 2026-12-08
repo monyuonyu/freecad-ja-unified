@@ -1,0 +1,181 @@
+From 83a0f6b5f7b5532178dc43b7138e58d40b3d347d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 00:58:14 +0900
+Subject: [PATCH 537/543] DesignCheck: --design-check interference reports what
+ the interference check finds
+
+From the trial report of 2026-12 (P3): the checks list of --design-check all names
+floating (and thread_fit, thread_short) as rules of the interference check, but
+--design-check interference looked for overlaps only, so a part in the air was not
+in its JSON at all. It now runs the interference check as 'all' does and adds what it
+found besides the overlaps as "issues" (the same form as in 'all'), with "checks" and
+"not_checked". The exit code follows 'all': an error fails, a warning fails with
+--strict, a note (floating) does not. The overlaps keep their own "interferences".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp            |  2 +-
+ src/Mod/Unified/DesignCheck.py     | 44 +++++++++++++++++++++-------
+ src/Mod/Unified/TestDesignCheck.py | 47 ++++++++++++++++++++++++++++++
+ 3 files changed, 81 insertions(+), 12 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 2bcd36021..6adbd4545 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2553,7 +2553,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("mjcf-mesh", "With --export-mjcf: also each part's mesh (STL next to the file) for the looks");
+     boost::program_options::options_description unified_checks("Checks of the design (freecad-plus)");
+     unified_checks.add_options()
+-    ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlaps only), sweep (parts turned, --sweep)")
++    ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlap check alone: overlaps, and parts floating or screws as 'all' says them), sweep (parts turned, --sweep)")
+     ("design-check-out", boost::program_options::value<std::string>(), "With --design-check: write the JSON to this file instead of standard output (then a line with the counts on standard output)")
+     ("strict", "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked)")
+     ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment)")
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 423fc9421..78ae0a3b8 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1613,21 +1613,31 @@ def sweep_joint(joint, start=0.0, end=360.0, step=10.0, progress=None, **options
+             "first": moving[0]["angle"] if moving else None, "stopped": stopped}  # fmt: skip
+ 
+ 
+-def interferences(doc=None, **options):
++def interferences(doc=None, others=None, **options):
+     """Only the overlaps of the parts, as the design check finds them (the same measure from a
+     script): [{"a", "b" (labels), "names", "volume" (mm³; None: could not be checked),
+-    "center"}]. Parts of one item are left out."""
++    "center"}]. Parts of one item are left out.
++    others: a list that gets the other issues of the interference check (floating, thread_fit,
++    thread_short; floating is then looked for, as in the whole check). None: overlaps only"""
+     doc = doc or App.ActiveDocument
+-    opt = dict(DEFAULTS, floating=False, **options)
++    opt = dict(DEFAULTS, floating=others is not None, **options)
+     issues = []
+     check_interference(doc, issues, opt, parts(doc))
+     out = []
+     for i in issues:
+-        if i.rule not in ("interference", "interference_unchecked") or _is_ignored(doc, i):
++        if _is_ignored(doc, i):
++            continue
++        if i.rule not in ("interference", "interference_unchecked"):
++            if others is not None:
++                others.append(i)
+             continue
+         a, b = (doc.getObject(n) for n in i.objects)
+         out.append({"a": a.Label, "b": b.Label, "names": list(i.objects), "volume": i.volume,
+                     "center": i.location})  # fmt: skip
++    if others is not None:
++        others.sort(key=lambda i: ORDER[i.severity])
++    if isinstance(others, Issues):
++        others.not_checked = [{"rule": r, "why": why} for r, why in opt.get("not_checked", {}).items()]
+     return out
+ 
+ 
+@@ -1660,13 +1670,14 @@ def skipped_parts(doc):
+     return out
+ 
+ 
+-def interference_report(doc=None, ignore_pairs=None):
++def interference_report(doc=None, ignore_pairs=None, others=None):
+     """The overlaps of the parts as a dict, for the end of a script that builds a model:
+     {"count": overlaps, "interferences": [{"a", "b", "names", "volume", "center"}],
+     "checked": [labels], "skipped": [{"name", "label", "why"}], "allowed_pairs": [[a, b]]}.
+-    ignore_pairs [(a, b)] as --ignore-pairs; the pairs kept in the document count too"""
++    ignore_pairs [(a, b)] as --ignore-pairs; the pairs kept in the document count too.
++    others: an Issues that gets the other rules of the check (see interferences)"""
+     doc = doc or App.ActiveDocument
+-    found = interferences(doc, **({"ignore_pairs": list(ignore_pairs)} if ignore_pairs else {}))
++    found = interferences(doc, others, **({"ignore_pairs": list(ignore_pairs)} if ignore_pairs else {}))
+     return {"count": sum(1 for f in found if f["volume"] is not None), "interferences": found,
+             "checked": sorted(doc.getObject(n).Label for n in parts(doc)),
+             "skipped": skipped_parts(doc),
+@@ -1907,13 +1918,24 @@ def cli_main():
+         emit({"sweep": result}, "%d hits" % len(result["hits"]))
+         errors = bool(result["hits"])
+     elif what == "interference":
+-        rep = interference_report(doc, options.get("ignore_pairs"))
++        # the other rules of the interference check (floating, thread_fit, thread_short) as in
++        # 'all': floating was left out here though the checks list names it (trial report 2026-12, P3)
++        start = time.perf_counter()
++        others = Issues()
++        rep = interference_report(doc, options.get("ignore_pairs"), others=others)
+         lost = [doc.getObject(n).Label for n in shapes_not_loaded(doc)]
+         unchecked = sum(1 for f in rep["interferences"] if f["volume"] is None)
++        skipped = {r["rule"] for r in others.not_checked}
++        checks = [{"check": "interference", "rules": [r for r in CHECK_RULES["interference"] if r not in skipped],
++                   "seconds": round(time.perf_counter() - start, 3)}]  # fmt: skip
++        counts = summary(others)
+         emit({"interferences": rep["interferences"], "checked": rep["checked"], "skipped": rep["skipped"],
+-              "not_loaded": lost, "allowed_pairs": rep["allowed_pairs"]},
+-             "%d overlaps%s" % (rep["count"], ", %d shapes not read from the file" % len(lost) if lost else ""))  # fmt: skip
+-        errors = rep["count"] > 0 or bool(lost) or (strict and unchecked > 0)
++              "not_loaded": lost, "allowed_pairs": rep["allowed_pairs"], "issues": grouped_dicts(others, doc),
++              "checks": checks, "not_checked": list(others.not_checked)},
++             "%d overlaps%s%s" % (rep["count"], ", %d shapes not read from the file" % len(lost) if lost else "",
++                                  ", %d notes" % counts[INFO] if counts[INFO] else ""))  # fmt: skip
++        errors = rep["count"] > 0 or bool(lost) or bool(counts[ERROR]) \
++            or (strict and (unchecked > 0 or bool(counts[WARNING])))
+     else:
+         issues = Issues()
+         shown, last = None, 0.0
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 69138cd55..0994389e1 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -507,5 +507,52 @@ class DesignCheckCommandLineTest(unittest.TestCase):
+             shutil.rmtree(tmp)
+ 
+ 
++def design_check(path, *args):
++    """FreeCADCmd path --design-check args...: (exit code, the JSON on stdout, stdout + stderr)"""
++    import DrawingPdf
++
++    proc = subprocess.run([DrawingPdf._freecadcmd(), path, "--design-check"] + list(args), capture_output=True,
++                          timeout=300, stdin=subprocess.DEVNULL)  # fmt: skip
++    out = proc.stdout.decode("utf-8", "replace")
++    log = out + proc.stderr.decode("utf-8", "replace")
++    return proc.returncode, (json.loads(out[out.index("{"):]) if "{" in out else None), log
++
++
++class DesignCheckModesTest(unittest.TestCase):
++    """--design-check interference says what its checks list names (trial report 2026-12, P3)"""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.mkdtemp()
++        doc = App.newDocument("dcmodes")
++        try:
++            box(doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++            box(doc, "Post", 40, 40, 10, l=10, w=10, h=40)  # stands on the base
++            box(doc, "Lamp", 0, 0, 80)                      # above everything, touching nothing
++            doc.recompute()
++            cls.path = os.path.join(cls.tmp, "m.FCStd")
++            doc.saveAs(cls.path)
++        finally:
++            App.closeDocument(doc.Name)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.tmp)
++
++    def test_interference_reports_floating_as_all_does(self):
++        code, data, log = design_check(self.path, "interference")
++        self.assertEqual(code, 0, log)  # a note does not fail the run, as in 'all'
++        self.assertEqual(data["interferences"], [])
++        floating = [i for i in data["issues"] if i["rule"] == "floating"]
++        self.assertEqual([(i["severity"], i["objects"]) for i in floating], [("info", ["Lamp"])])
++        self.assertEqual([c["check"] for c in data["checks"]], ["interference"])
++        self.assertIn("floating", data["checks"][0]["rules"])
++        code, full, log = design_check(self.path)
++        self.assertEqual(code, 0, log)
++        self.assertEqual([i["objects"] for i in full["issues"] if i["rule"] == "floating"], [["Lamp"]])
++        interference = next(c for c in full["checks"] if c["check"] == "interference")
++        self.assertEqual(interference["rules"], data["checks"][0]["rules"])
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

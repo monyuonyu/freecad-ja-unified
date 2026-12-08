@@ -1,0 +1,153 @@
+From 4b3f0173893af78c51390bebe0ba88db452d73a8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 01:02:13 +0900
+Subject: [PATCH 540/543] Unified: groups given one label share their layer in
+ the DWG plan
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+From the trial report of 2026-12 (P6): of two groups labelled 設備A, the second's
+objects went on a layer 設備A001, a name that looks internal to whoever opens the
+drawing. It is not the object's internal name: FreeCAD gives a label a second time as
+設備A001 (unless the preference DuplicateLabels is on). The user named both 設備A,
+so a group or Draft layer whose label is another's followed by three digits (the
+number FreeCAD adds) is put on that one's layer, and the report says so in a note
+("設備A001 -> 設備A"). Labels with other numbers (棚2024) stay as they are. Groups with
+the very same label (DuplicateLabels) already shared a layer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DwgPlan.py     | 42 ++++++++++++++++++++++++++++++----
+ src/Mod/Unified/TestDwgPlan.py | 30 ++++++++++++++++++++++++
+ 2 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index 312b73087..ebc9b2fa6 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -675,13 +675,41 @@ def draft_layers(doc):
+     return out
+ 
+ 
+-def group_path(obj, layers=None):
++def repeated_labels(doc):
++    """{label: the label it repeats} of the groups and Draft layers whose label FreeCAD numbered
++    because another one had it: a second group named 設備A is labelled 設備A001. The user gave
++    them one name, so their objects go on one layer, 設備A; 設備A001 looked like an internal name
++    to whoever opens the drawing (trial report 2026-12, P6)"""
++    import re
++
++    holders = [o for o in (doc.Objects if doc is not None else [])
++               if o.isDerivedFrom("App::DocumentObjectGroup") or o.isDerivedFrom("App::Part")
++               or type(getattr(o, "Proxy", None)).__name__ == "Layer"]  # fmt: skip
++    labels = {o.Label for o in holders}
++    out = {}
++    for o in holders:
++        m = re.fullmatch(r"(.*\D)\d{3}", o.Label)  # FreeCAD adds 001, 002 ...; 棚2024 is the user's
++        if m and m.group(1) in labels:
++            out[o.Label] = m.group(1)
++    return out
++
++
++def group_path(obj, layers=None, repeated=None, used=None):
+     """The layer of an object: its Draft layer, or the labels of the groups it is in ("A-B"), or
+-    "0". layers: draft_layers() of its document (looked up when not given)"""
++    "0". layers: draft_layers() of its document, repeated: repeated_labels() of it (looked up
++    when not given). A label FreeCAD numbered (設備A001) is taken as the one it repeats (設備A);
++    used (a set) gets the numbered labels taken so"""
++    def given(label):
++        if label in repeated and used is not None:
++            used.add(label)
++        return repeated.get(label, label)
++
+     if layers is None:
+         layers = draft_layers(obj.Document)
++    if repeated is None:
++        repeated = repeated_labels(obj.Document)
+     if obj.Name in layers:
+-        return layer_name(layers[obj.Name])
++        return layer_name(given(layers[obj.Name]))
+     names = []
+     g = obj
+     seen = set()
+@@ -693,7 +721,7 @@ def group_path(obj, layers=None):
+         if g is None or g.Name in seen:
+             break
+         seen.add(g.Name)
+-        names.append(g.Label)
++        names.append(given(g.Label))
+     if not names:
+         return "0"
+     return layer_name("-".join(reversed(names)))
+@@ -1179,6 +1207,7 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+     remap = {}
+     names = {o.Name for o in objs}
+     layers = draft_layers(doc)
++    repeated, used = repeated_labels(doc), set()
+     for o in objs:
+         if _is_container(o):
+             continue
+@@ -1190,7 +1219,7 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+             if len(report["hidden_names"]) < 20:
+                 report["hidden_names"].append(o.Label)
+             continue
+-        layer = group_path(o, layers)
++        layer = group_path(o, layers, repeated, used)
+         try:
+             if o.isDerivedFrom("Points::Feature"):
+                 _do_points(o, layer, opts, colors, out, report, written, dropped)
+@@ -1237,6 +1266,9 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+             dropped(o, "failed: %s" % e)
+             App.Console.PrintLog("DWG plan: %s: %s\n" % (o.Name, e))
+ 
++    if used:
++        report["notes"].append("on the layer of the label they repeat (FreeCAD numbers a label given twice): %s"
++                               % ", ".join("%s -> %s" % (k, repeated[k]) for k in sorted(used)))  # fmt: skip
+     Import.writeDXFObject(rest, dxf_path, 14, False)
+     layers, by_obj = merge_dxf(dxf_path, out, remap)
+     report["layers"] = layers
+diff --git a/src/Mod/Unified/TestDwgPlan.py b/src/Mod/Unified/TestDwgPlan.py
+index bb1c836f9..6bcff20d0 100644
+--- a/src/Mod/Unified/TestDwgPlan.py
++++ b/src/Mod/Unified/TestDwgPlan.py
+@@ -318,6 +318,36 @@ class ExportTest(unittest.TestCase):
+         handles = re.findall(r"\n  5\n([0-9A-F]+)\n", text)
+         self.assertEqual(len(handles), len(set(handles)))
+ 
++    def test_groups_given_one_label_share_a_layer(self):
++        # a second group labelled 設備A is 設備A001 in FreeCAD; its layer was 設備A001, a name
++        # that looked internal to whoever opens the drawing (trial report 2026-12, P6)
++        import Part
++
++        doc = self.doc
++        for name, x in (("EquipA", 0), ("EquipB", 2000)):
++            g = doc.addObject("App::DocumentObjectGroup", name)
++            g.Label = "設備A"
++            o = doc.addObject("Part::Feature", name + "Shape")
++            o.Shape = Part.makeLine(App.Vector(x, 0, 0), App.Vector(x + 100, 0, 0))
++            g.addObject(o)
++        self.assertEqual(sorted(g.Label for g in (doc.EquipA, doc.EquipB)), ["設備A", "設備A001"])
++        numbered = doc.addObject("App::DocumentObjectGroup", "Rack")  # a number the user gave
++        numbered.Label = "棚2024"
++        o = doc.addObject("Part::Feature", "RackShape")
++        o.Shape = Part.makeLine(App.Vector(0, 900, 0), App.Vector(100, 900, 0))
++        numbered.addObject(o)
++        doc.recompute()
++        dxf = os.path.join(self.dir, "same.dxf")
++        rep = DwgPlan.write_dxf([doc.EquipAShape, doc.EquipBShape, doc.RackShape], dxf)
++        by_layer = {}
++        for t, layer, _, _ in _entities(dxf):
++            by_layer.setdefault(layer, []).append(t)
++        self.assertEqual(by_layer.get("設備A"), ["LINE", "LINE"], by_layer)
++        self.assertIn("棚2024", by_layer)  # beside the group 棚, but not a number FreeCAD adds
++        for name in ("設備A001", "EquipA", "EquipB", "Rack"):
++            self.assertNotIn(name, _layers(dxf))
++        self.assertTrue(any("設備A001 -> 設備A" in n for n in rep["notes"]), rep["notes"])
++
+     def test_options(self):
+         dxf = os.path.join(self.dir, "plan.dxf")
+         rep = DwgPlan.write_dxf(self.doc.Objects, dxf, points="none", meshes="none", hidden=True)
+-- 
+2.43.0
+

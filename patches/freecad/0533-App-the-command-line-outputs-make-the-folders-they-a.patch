@@ -1,0 +1,243 @@
+From db46b78f759687f9ac85e3fa79c501064d4419b2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 00:54:28 +0900
+Subject: [PATCH 533/543] App: the command line outputs make the folders they
+ are written in
+
+From the trial report of 2026-12 (O1): --export-web /nonexistent/dir/a.html made the
+folder and wrote the file, --render to the same path failed with "Cannot write file".
+Making the missing folders is what a script wants, so every output does it now:
+--render (and each picture of --render-list), --export-svg, --export-polygons,
+--export-pptx, --interference-report, --design-check-out and -o, as --export-web,
+--export-drawings, --export-plates and --export-mjcf did. -o removes the folders it
+made when nothing was written.
+
+A file where a folder should be is said as "Not a directory" (was "File exists").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp          | 20 ++++++++++
+ src/Mod/Part/PartViews.py        | 18 +++++++++
+ src/Mod/Part/PartWebView.py      |  3 +-
+ src/Mod/Unified/DesignCheck.py   |  8 ++++
+ src/Mod/Unified/TestCliExport.py | 63 ++++++++++++++++++++++++++++++++
+ 5 files changed, 110 insertions(+), 2 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 75ec4b37b..2bcd36021 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -3741,6 +3741,21 @@ void Application::processCmdLineFiles()
+         else if (mods.empty()) {
+             Base::Console().error("File format not supported: {} \n", output);
+         }
++        // The folders above the file made when missing, as --render, --export-web and the other
++        // outputs do; removed again if nothing was written (trial report 2026-12, O1)
++        std::vector<fs::path> madeFolders;
++        if (GetApplication().getActiveDocument() && !mods.empty()) {
++            for (fs::path up = fs::absolute(target, ec).parent_path(); !up.empty() && !fs::exists(up, ec);
++                 up = up.parent_path()) {
++                madeFolders.push_back(up);
++                if (up == up.parent_path()) {
++                    break;
++                }
++            }
++            if (!madeFolders.empty()) {
++                fs::create_directories(madeFolders.front(), ec);
++            }
++        }
+         std::string reasons;
+         // The objects to write: for the 3D formats and DXF those at the top of the tree, as a user
+         // selects them in the GUI (Mod/Unified/CliExport.py). Every object of the document was
+@@ -3821,6 +3836,11 @@ void Application::processCmdLineFiles()
+         }
+         if (!exported) {
+             failed.push_back(it->second);
++            for (const auto& folder : madeFolders) {  // the deepest first; only while empty
++                if (!fs::remove(folder, ec)) {
++                    break;
++                }
++            }
+         }
+     }
+ 
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 8a23db770..c430cdc2c 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -600,6 +600,19 @@ def _split_views(view):
+     return [view]
+ 
+ 
++def _make_parent(path):
++    """The folders above path made when missing: --export-web, --export-drawings and the plates
++    made them and --render failed on the same path (trial report 2026-12, O1)"""
++    import errno
++
++    folder = os.path.dirname(os.path.abspath(path))
++    if not os.path.isdir(folder):
++        try:
++            os.makedirs(folder, exist_ok=True)
++        except FileExistsError:  # a file where a folder should be: said as what it is
++            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path) from None
++
++
+ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+            colors=None, line_width=1.0, deflection=0.0, background=(1, 1, 1), **view_kw):  # fmt: skip
+     """Write PNG picture(s).  Several views ('iso,front' or a list) write path_<view>.png.
+@@ -616,6 +629,7 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+     written = []
+     for v in views:
+         out = path if len(views) == 1 else "%s_%s%s" % (root, v if isinstance(v, str) else "view", ext)
++        _make_parent(out)
+         Part.renderImage(items, out, view=v, width=w, height=h, style=style,
+                          lineWidth=line_width, deflection=deflection, background=background,
+                          **view_kw)  # fmt: skip
+@@ -715,6 +729,7 @@ def export_polygons(source=None, path="view.json", view="iso", deflection=0.0, c
+     out["edgeMode"] = mode
+     if mode != "all":
+         out["edges"] = []
++    _make_parent(path)
+     with open(path, "w", encoding="utf-8") as f:
+         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+     return data
+@@ -876,6 +891,7 @@ def export_svg(source=None, path="view.svg", view="iso", deflection=0.0, colors=
+     if data is None:
+         data = project(source, view=view, deflection=deflection, colors=colors, edges=mode, group=group,
+                        **view_kw)  # fmt: skip
++    _make_parent(path)
+     with open(path, "w", encoding="utf-8") as f:
+         f.write(svg_text(data, width_px=width_px, line_width=line_width, edges=mode, group=bool(group)))
+     return data
+@@ -1108,6 +1124,7 @@ def export_pptx(source=None, path="view.pptx", view="iso", deflection=0.0, color
+         '<a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>%s</p:spTree></p:cSld>'
+         '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>' % "".join(shapes)
+     )
++    _make_parent(path)
+     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+         z.writestr("[Content_Types].xml", _PPTX_STATIC["[Content_Types].xml"])
+         for name, text in _PPTX_STATIC.items():
+@@ -1500,6 +1517,7 @@ def cli_main():
+         print("%d interference(s) among %d solids (%d candidate pairs, boxes %.3f s, booleans %.3f s)"
+               % (len(found), st["shapes"], st["candidates"], st["secondsBoxes"], st["secondsBooleans"]))  # fmt: skip
+         if report not in ("-", "1"):
++            _make_parent(report)
+             with open(report, "w", encoding="utf-8") as f:
+                 json.dump({"pairs": [{"a": a, "b": b, "volume": v} for a, b, v in found],
+                            "stats": st}, f, ensure_ascii=False, indent=1)  # fmt: skip
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index 830d2cde1..5b4583619 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -238,8 +238,7 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+     data = json.dumps({"title": title, "notes": list(notes), "parts": parts,
+                        "q": {"lo": lo, "step": step}}, ensure_ascii=False)  # fmt: skip
+     html = html.replace("/*__DATA__*/null", data).replace("__TITLE__", title or "3D")
+-    folder = os.path.dirname(os.path.abspath(path))
+-    os.makedirs(folder, exist_ok=True)
++    PartViews._make_parent(path)
+     with open(path, "w", encoding="utf-8") as f:
+         f.write(html)
+     size = os.path.getsize(path)
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index cb320d370..ffee42ac0 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1856,6 +1856,7 @@ def cli_main():
+         text = json.dumps(data, ensure_ascii=False, indent=1, default=lambda v: list(v))
+         if out_file:
+             try:
++                _make_parent(out_file)
+                 with open(out_file, "w", encoding="utf-8") as f:
+                     f.write(text + "\n")
+             except OSError as e:
+@@ -1922,6 +1923,13 @@ def cli_main():
+         sys.exit(1)
+ 
+ 
++def _make_parent(path):
++    """The folders above path made when missing, as --export-web did (trial report 2026-12, O1)"""
++    import PartViews
++
++    PartViews._make_parent(path)
++
++
+ def main(path, fix=False):
+     """コマンドラインから: FreeCADCmd -c "import DesignCheck; DesignCheck.main('a.FCStd')" 。
+     fix=True なら直せるものを直して上書き保存する。エラーが残れば終了コード 1"""
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index bcd81b5bd..399d14d53 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -560,5 +560,68 @@ class DxfTextTest(unittest.TestCase):
+         self.assertEqual(self.texts(path), ["A 部品 𠮷"])
+ 
+ 
++
++def run_cli(*args, cwd=None):
++    """FreeCADCmd with these arguments: (exit code, stdout + stderr)"""
++    proc = subprocess.run([DrawingPdf._freecadcmd()] + list(args), capture_output=True, timeout=300,
++                          stdin=subprocess.DEVNULL, cwd=cwd)  # fmt: skip
++    return proc.returncode, (proc.stdout + proc.stderr).decode("utf-8", "replace")
++
++
++class CommandLineMessagesTest(unittest.TestCase):
++    """The files and the lines of the command line options (trial report 2026-12, O1, P1-P9)"""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.mkdtemp()
++        doc = App.newDocument("CliMessages")
++        try:
++            doc.addObject("Part::Box", "Box")
++            doc.recompute()
++            cls.model = os.path.join(cls.tmp, "m.FCStd")
++            doc.saveAs(cls.model)
++        finally:
++            App.closeDocument(doc.Name)
++        doc = App.newDocument("CliMessagesSheet")
++        try:
++            doc.addObject("Spreadsheet::Sheet", "S")
++            cls.sheet = os.path.join(cls.tmp, "sheet.FCStd")
++            doc.saveAs(cls.sheet)
++        finally:
++            App.closeDocument(doc.Name)
++        cls.plain = os.path.join(cls.tmp, "plain.txt")
++        with open(cls.plain, "w", encoding="utf-8") as f:
++            f.write("a file, not a folder\n")
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.tmp)
++
++    def test_missing_folders_are_made(self):
++        # --export-web made them and --render failed on the same path (O1)
++        for args, out in ((["--render"], "r/a/v.png"), (["--export-svg"], "s/a/v.svg"),
++                          (["--export-web"], "w/a/v.html"), (["--design-check-out"], "d/a/r.json"),
++                          (["-o"], "o/a/m.step")):  # fmt: skip
++            path = os.path.join(self.tmp, out)
++            code, log = run_cli(self.model, *args, path)
++            self.assertEqual(code, 0, log)
++            self.assertTrue(os.path.isfile(path), log)
++
++    def test_a_file_in_the_way_is_one_line(self):
++        for option, name in (("--render", "v.png"), ("--export-web", "v.html"), ("-o", "m.step")):
++            code, log = run_cli(self.model, option, os.path.join(self.plain, name))
++            self.assertEqual(code, 1, log)
++            self.assertNotIn("Traceback", log)
++            if option != "-o":
++                self.assertIn("%s: cannot write" % option, log)
++                self.assertEqual(len(log.strip().splitlines()), 1, log)
++
++    def test_folders_made_for_a_file_not_written_are_removed(self):
++        made = os.path.join(self.tmp, "made")
++        code, log = run_cli(self.sheet, "-o", os.path.join(made, "inner", "empty.dwg"))
++        self.assertEqual(code, 1, log)
++        self.assertFalse(os.path.exists(made), log)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

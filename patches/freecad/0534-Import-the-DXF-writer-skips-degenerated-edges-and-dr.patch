@@ -1,0 +1,132 @@
+From 288014e0397d2c8aa2b5e6253b2bf0bc8c42a1c5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 00:55:05 +0900
+Subject: [PATCH 534/543] Import: the DXF writer skips degenerated edges and
+ draws other curves as short lines
+
+From the trial report of 2026-12 (O2): "ImpExpDxf - unknown curve type: 8" was said
+17 to 40 times on writing one model to DXF or DWG. Type 8 is GeomAbs_OtherCurve: the
+adaptor of an edge without a 3D curve. Those were the degenerated edges (the pole of a
+sphere, the corners where fillets meet), which are points and have nothing to draw;
+they are skipped. An edge known only on its surface, a hyperbola, a parabola and an
+offset curve are written as a polyline, as ellipses and splines are when discretized.
+An edge that still cannot be drawn is counted and said in one line per shape.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp | 31 ++++++++++++++++---
+ src/Mod/Unified/TestCliExport.py     | 46 ++++++++++++++++++++++++++++
+ 2 files changed, 73 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index 0eaa4802d..2fb0aa16d 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -1877,8 +1877,15 @@ void ImpExpDxfWrite::exportShape(const TopoDS_Shape input)
+ {
+     // export Edges
+     TopExp_Explorer edges(input, TopAbs_EDGE);
++    int notWritten = 0;
+     for (; edges.More(); edges.Next()) {
+         const TopoDS_Edge& edge = TopoDS::Edge(edges.Current());
++        // a degenerated edge (the pole of a sphere, the corner of a fillet) is a point: it has no
++        // 3D curve and nothing to draw. It was the "unknown curve type: 8" (GeomAbs_OtherCurve)
++        // said once for each of them, 17 to 40 times for one plate (trial report 2026-12, O2)
++        if (BRep_Tool::Degenerated(edge)) {
++            continue;
++        }
+         BRepAdaptor_Curve adapt(edge);
+         if (adapt.GetType() == GeomAbs_Circle) {
+             double f = adapt.FirstParameter();
+@@ -1983,12 +1990,28 @@ void ImpExpDxfWrite::exportShape(const TopoDS_Shape input)
+             exportLine(adapt);
+         }
+         else {
+-            Base::Console().warning(
+-                "ImpExpDxf - unknown curve type: {}\n",
+-                static_cast<int>(adapt.GetType())
+-            );
++            // hyperbola, parabola, offset curve, a curve known only on its surface: short lines,
++            // as the ellipses and splines when they are discretized
++            LWPolyDataOut pd;
++            if (discretizeCurveToPolyline(adapt, pd)) {
++                if (m_version >= 14) {
++                    writeLWPolyLine(pd);
++                }
++                else {
++                    writePolyline(pd);
++                }
++            }
++            else {
++                ++notWritten;
++            }
+         }
+     }
++    if (notWritten > 0) {
++        Base::Console().warning(
++            "ImpExpDxf - {} edge(s) of a curve type the DXF writer cannot draw were left out\n",
++            notWritten
++        );
++    }
+ 
+     if (optionExpPoints) {
+         TopExp_Explorer verts(input, TopAbs_VERTEX);
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 399d14d53..33821cd06 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -623,5 +623,51 @@ class CommandLineMessagesTest(unittest.TestCase):
+         self.assertFalse(os.path.exists(made), log)
+ 
+ 
++
++class DxfCurveTypesTest(unittest.TestCase):
++    """Edges the DXF writer had no entity for: "ImpExpDxf - unknown curve type: 8" once for each,
++    17 to 40 times for one plate (trial report 2026-12, O2)"""
++
++    SCRIPT = r"""
++import re, sys
++import FreeCAD as App, Part, Import
++brep, out = sys.argv[1], sys.argv[2]
++box = Part.makeBox(10, 10, 10)
++rounded = box.makeFillet(2, box.Edges)  # the corners of the fillets are degenerated edges
++# an edge known only on its surface (no 3D curve): an ellipse drawn on a cylinder
++Part.Geom2d.Ellipse2d(App.Base.Vector2d(1, 1), 0.5, 0.3).toShape(Part.Cylinder()).exportBrep(brep)
++with open(brep) as f:
++    text = f.read()
++with open(brep, "w") as f:
++    f.write(re.sub(r"(\nEd\n[^\n]*\n2 [^\n]*\n)1 [^\n]*\n", r"\1", text))
++bare = Part.Shape()
++bare.read(brep)
++try:
++    bare.Edges[0].Curve
++    print("HAS-3D-CURVE")
++except Exception:
++    print("NO-3D-CURVE")
++Import.writeDXFShape([rounded, Part.makeSphere(5), bare], out, 14)
++"""
++
++    def test_degenerated_and_surface_only_edges(self):
++        tmp = tempfile.mkdtemp()
++        try:
++            script = os.path.join(tmp, "w.py")
++            with open(script, "w", encoding="utf-8") as f:
++                f.write(self.SCRIPT)
++            out = os.path.join(tmp, "o.dxf")
++            code, log = run_cli(script, "--", os.path.join(tmp, "e.brep"), out)
++            self.assertEqual(code, 0, log)
++            self.assertIn("NO-3D-CURVE", log)  # the test makes what it means to
++            self.assertNotIn("unknown curve type", log)
++            self.assertNotIn("left out", log)
++            kinds = [v for c, v in dxf_entities(out) if c == "0"]
++            self.assertIn("LWPOLYLINE", kinds)  # the ellipse on the cylinder, as short lines
++            self.assertIn("ARC", kinds)
++        finally:
++            shutil.rmtree(tmp)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

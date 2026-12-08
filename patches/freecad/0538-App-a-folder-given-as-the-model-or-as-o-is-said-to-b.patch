@@ -1,0 +1,119 @@
+From d414dfb195bf8875178f8e39b51279c016aaff99 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 00:58:52 +0900
+Subject: [PATCH 538/543] App: a folder given as the model or as -o is said to
+ be a folder
+
+From the trial report of 2026-12 (P4): FreeCADCmd /tmp and -o /tmp both said
+"File format not supported: /tmp " (with a space at the end), as if a folder were a
+file of an unknown format. Now "Could not open /tmp: it is a directory (give a model
+file in it)" and "Cannot export to /tmp: it is a directory (give a file name, e.g.
+-o /tmp/model.step)", exit code 1 as before. The space at the end of "File format not
+supported" is gone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp          | 22 +++++++++++++++++-----
+ src/Mod/Unified/TestCliExport.py | 17 +++++++++++++++++
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 6adbd4545..f863a6f8f 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -3504,6 +3504,12 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+         if (isScriptFile(file)) {
+             sawScript = true;
+         }
++        if (file.isDir()) {
++            // a folder is not a file of an unknown format ("File format not supported: /tmp ";
++            // trial report 2026-12, P4)
++            Base::Console().error("Could not open {}: it is a directory (give a model file in it)\n", it);
++            continue;
++        }
+ 
+         try {
+             if (file.hasExtension("fcstd") || file.hasExtension("fcbak")
+@@ -3548,7 +3554,7 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+                     Base::Console().log("Command line open: {}.open(u\"{}\")\n",mods.front(),escapedstr);
+                 }
+                 else if (file.exists()) {
+-                    Base::Console().warning("File format not supported: {} \n", file.filePath());
++                    Base::Console().warning("File format not supported: {}\n", file.filePath());
+                 }
+             }
+         }
+@@ -3735,16 +3741,22 @@ void Application::processCmdLineFiles()
+         // could be one for other objects (STL: FEM's exporter, "No FEM mesh for export selected",
+         // where Mesh writes the parts; reported on 0.8.2)
+         const std::vector<std::string> mods = GetApplication().getExportModules(fi.extension());
++        const bool isFolder = fs::is_directory(target, ec);
+         if (!GetApplication().getActiveDocument()) {
+             Base::Console().error("Cannot export to {}: no document is open\n", it->second);
+         }
++        else if (isFolder) {
++            Base::Console().error("Cannot export to {}: it is a directory (give a file name, "
++                                  "e.g. -o {}/model.step)\n", it->second,
++                                  target.has_filename() ? it->second : target.parent_path().string());
++        }
+         else if (mods.empty()) {
+-            Base::Console().error("File format not supported: {} \n", output);
++            Base::Console().error("File format not supported: {}\n", output);
+         }
+         // The folders above the file made when missing, as --render, --export-web and the other
+         // outputs do; removed again if nothing was written (trial report 2026-12, O1)
+         std::vector<fs::path> madeFolders;
+-        if (GetApplication().getActiveDocument() && !mods.empty()) {
++        if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+             for (fs::path up = fs::absolute(target, ec).parent_path(); !up.empty() && !fs::exists(up, ec);
+                  up = up.parent_path()) {
+                 madeFolders.push_back(up);
+@@ -3762,7 +3774,7 @@ void Application::processCmdLineFiles()
+         // given: the features of a body were written next to it (4 solids, 4.1 times the volume)
+         // and the parts of an App::Part twice, once 100 mm off (conversion survey 2026-12-08)
+         bool chosen = false;
+-        if (GetApplication().getActiveDocument() && !mods.empty()) {
++        if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+             try {
+                 Base::Interpreter().runString(
+                     ("import CliExport\nCliExport.prepare('" + output + "')\n").c_str());
+@@ -3772,7 +3784,7 @@ void Application::processCmdLineFiles()
+                 reportScriptError("CliExport", e);  // a bug: every object, as before
+             }
+         }
+-        for (const auto& mod : GetApplication().getActiveDocument() ? mods : std::vector<std::string> {}) {
++        for (const auto& mod : GetApplication().getActiveDocument() && !isFolder ? mods : std::vector<std::string> {}) {
+             try {
+                 Base::Interpreter().loadModule(mod.c_str());
+                 Base::Interpreter().runStringArg("import %s", mod.c_str());
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 06942bb23..1cbc0c236 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -635,6 +635,23 @@ class CommandLineMessagesTest(unittest.TestCase):
+         self.assertEqual(PartViews._parse_size("800"), (800, 600))
+         self.assertEqual(PartViews._parse_size(" 300X200 "), (300, 200))
+ 
++    def test_a_folder_is_not_a_format(self):
++        # "File format not supported: /tmp " (with a space at the end) for a folder (P4)
++        folder = os.path.join(self.tmp, "folder")
++        os.makedirs(folder, exist_ok=True)
++        code, log = run_cli(folder)
++        self.assertEqual(code, 1, log)
++        self.assertIn("Could not open %s: it is a directory" % folder, log)
++        self.assertNotIn("not supported", log)
++        code, log = run_cli(self.model, "-o", folder)
++        self.assertEqual(code, 1, log)
++        self.assertIn("Cannot export to %s: it is a directory" % folder, log)
++        self.assertNotIn("not supported", log)
++        code, log = run_cli(self.model, "-o", os.path.join(self.tmp, "x.xyz123"))
++        self.assertEqual(code, 1, log)
++        line = next(x for x in log.splitlines() if "not supported" in x)
++        self.assertEqual(line, line.rstrip())
++
+ 
+ class DxfCurveTypesTest(unittest.TestCase):
+     """Edges the DXF writer had no entity for: "ImpExpDxf - unknown curve type: 8" once for each,
+-- 
+2.43.0
+
