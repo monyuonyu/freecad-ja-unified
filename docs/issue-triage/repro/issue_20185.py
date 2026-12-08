@@ -51,7 +51,9 @@ try:
                 log("modal dialog: %s %s" % (m.metaObject().className(), m.windowTitle()))
                 os._exit(0)
         QtCore.QTimer.singleShot(8000, dumpModal)
-        sp.setValue(6) if hasattr(sp, "setValue") else None
+        # Gui::UIntSpinBox keeps unsigned values shifted into QSpinBox's int range: from Python,
+        # setValue(6) would mean 2^31 + 6 occurrences (that filled memory before 434a472fd).
+        sp.setValue(6 - 2**31) if sp.metaObject().className() == "Gui::UIntSpinBox" else sp.setValue(6)
         log("setValue returned")
         events(2500)
         v1 = mt.Shape.Volume

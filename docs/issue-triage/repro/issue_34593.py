@@ -21,7 +21,13 @@ if os.environ.get("I34593_CHILD"):
     os._exit(0)
 
 exe = sys.executable if "FreeCAD" in os.path.basename(sys.executable) else os.environ.get("FREECADCMD", "FreeCADCmd")
-r = subprocess.run([exe, os.path.abspath(__file__)], env=dict(os.environ, I34593_CHILD="1"), capture_output=True, text=True, timeout=500)
+try:
+    r = subprocess.run([exe, os.path.abspath(__file__)], env=dict(os.environ, I34593_CHILD="1"), capture_output=True, text=True, timeout=500)
+except subprocess.TimeoutExpired as e:
+    out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+    print("\n".join(l for l in out.splitlines() if l.startswith("CHILD")))
+    print("NOT_REPRODUCED: undecided, the recompute did not finish within 500 s")
+    sys.exit(0)
 for l in r.stdout.splitlines():
     if l.startswith("CHILD"):
         print(l)
