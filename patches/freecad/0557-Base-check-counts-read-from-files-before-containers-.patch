@@ -1,0 +1,357 @@
+From 3c1d8ba6bd7e18735ac7ba80a1ee7a837a9ec7f3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:11 +0900
+Subject: [PATCH 557/567] Base: check counts read from files before containers
+ are made of them
+
+A count read from a file was used as is to size a container, so a small
+damaged file could make FreeCAD allocate and fill gigabytes. Add the
+helpers to check such counts first:
+
+- InputStream::checkCount(count, recordSize, what) throws BadFormatError
+  if a read has failed or if count records cannot fit in what is left of
+  the stream. Seekable streams are measured; a Base::Reader on a file
+  inside a project uses the size of its zip entry, which readFiles() now
+  passes on; other streams get a hard limit of 1 GiB.
+- InputStream::checkComplete(what) throws if the data ended early, so
+  missing data is no longer restored silently as zeros.
+- XMLReader::getCountAttribute() rejects a negative or too large count
+  attribute, and reserveHint() caps what is reserved in advance, so lists
+  grow as their entries are actually read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Base/Reader.cpp       | 14 ++++++
+ src/Base/Reader.h         | 27 ++++++++++++
+ src/Base/Stream.cpp       | 52 ++++++++++++++++++++++
+ src/Base/Stream.h         | 21 +++++++++
+ tests/src/Base/Reader.cpp | 20 +++++++++
+ tests/src/Base/Stream.cpp | 90 +++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 224 insertions(+)
+
+diff --git a/src/Base/Reader.cpp b/src/Base/Reader.cpp
+index 8e6905aaa..92b3c98b2 100644
+--- a/src/Base/Reader.cpp
++++ b/src/Base/Reader.cpp
+@@ -196,6 +196,19 @@ bool Base::XMLReader::hasAttribute(const char* AttrName) const
+     return AttrMap.find(AttrName) != AttrMap.end();
+ }
+ 
++std::size_t Base::XMLReader::getCountAttribute(const char* AttrName, std::size_t maxCount) const
++{
++    const long count = getAttribute<long>(AttrName);
++    if (count < 0 || static_cast<unsigned long>(count) > maxCount) {
++        throw Base::BadFormatError(
++            std::string("The number of entries '") + AttrName + "' = " + std::to_string(count)
++            + " in " + (LocalName.empty() ? std::string("the document") : LocalName)
++            + " is out of range (0.." + std::to_string(maxCount) + "); the file is damaged"
++        );
++    }
++    return static_cast<std::size_t>(count);
++}
++
+ bool Base::XMLReader::read()
+ {
+     ReadType = None;
+@@ -469,6 +482,7 @@ void Base::XMLReader::readFiles(zipios::ZipInputStream& zipstream) const
+         if (jt != FileList.end()) {
+             try {
+                 Base::Reader reader(zipstream, jt->FileName, FileVersion);
++                reader.setSize(entry->getSize());
+                 jt->Object->RestoreDocFile(reader);
+                 if (reader.getLocalReader()) {
+                     reader.getLocalReader()->readFiles(zipstream);
+diff --git a/src/Base/Reader.h b/src/Base/Reader.h
+index 4396c03a1..d93771532 100644
+--- a/src/Base/Reader.h
++++ b/src/Base/Reader.h
+@@ -24,7 +24,9 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <bitset>
++#include <cstdint>
+ #include <istream>
+ #include <map>
+ #include <memory>
+@@ -220,6 +222,21 @@ public:
+     unsigned int getAttributeCount() const;
+     /// check if the read element has a special attribute
+     bool hasAttribute(const char* AttrName) const;
++    /** Read the attribute that gives the number of entries of a list (e.g. "count").
++     * The value comes from the file, so it is only a hint: make the list as the entries are read,
++     * and reserve no more than reserveHint() of it in advance.
++     * @throw Base::BadFormatError if the value is negative or larger than @a maxCount.
++     */
++    std::size_t getCountAttribute(const char* AttrName, std::size_t maxCount = MaxCount) const;
++    /// The capacity to reserve in advance for a list whose length was read from a file
++    static std::size_t reserveHint(std::size_t count)
++    {
++        return std::min<std::size_t>(count, ReserveLimit);
++    }
++    /// The default upper limit of getCountAttribute()
++    static constexpr std::size_t MaxCount = 0x7fffffff;
++    /// The most entries reserveHint() gives
++    static constexpr std::size_t ReserveLimit = 4096;
+ 
+ private:
+     // all explicit template instantiations - this is for getting
+@@ -407,9 +424,19 @@ public:
+     int getFileVersion() const;
+     void initLocalReader(std::shared_ptr<Base::XMLReader>);
+     std::shared_ptr<Base::XMLReader> getLocalReader() const;
++    /// The size in bytes of the file being read (of the zip entry), or -1 if not known
++    int64_t getSize() const
++    {
++        return _size;
++    }
++    void setSize(int64_t size)
++    {
++        _size = size;
++    }
+ 
+ private:
+     std::istream& _str;
++    int64_t _size {-1};
+     std::string _name;
+     int fileVersion;
+     std::shared_ptr<Base::XMLReader> localreader;
+diff --git a/src/Base/Stream.cpp b/src/Base/Stream.cpp
+index 83849df3b..de880e390 100644
+--- a/src/Base/Stream.cpp
++++ b/src/Base/Stream.cpp
+@@ -30,6 +30,8 @@
+ #include <algorithm>
+ #include <limits>
+ 
++#include "Exception.h"
++#include "Reader.h"
+ #include "Stream.h"
+ #include "Swap.h"
+ #include <CXX/Objects.hxx>
+@@ -255,6 +257,56 @@ InputStream& InputStream::read(char* s, int n)
+     return *this;
+ }
+ 
++void InputStream::checkComplete(const char* what) const
++{
++    if (_in.fail()) {
++        throw Base::BadFormatError(
++            std::string("The data of ") + (what ? what : "a list") + " ends early (file is damaged)"
++        );
++    }
++}
++
++void InputStream::checkCount(uint64_t count, std::size_t recordSize, const char* what) const
++{
++    checkComplete(what);
++    if (count == 0) {
++        return;
++    }
++    const uint64_t recSize = std::max<std::size_t>(recordSize, 1);
++    const int64_t left = remainingBytes(_in);
++    const uint64_t limit = left >= 0 ? uint64_t(left) : MaxBytesOfUnknownSize;
++    if (count > limit / recSize) {
++        std::string msg = std::string("The file says ") + (what ? what : "a list") + " has "
++            + std::to_string(count) + " entries of " + std::to_string(recSize) + " bytes, but ";
++        if (left >= 0) {
++            msg += "only " + std::to_string(left) + " bytes are left (file is damaged)";
++        }
++        else {
++            msg += "that is more than the limit of " + std::to_string(MaxBytesOfUnknownSize)
++                + " bytes (file is damaged or too large)";
++        }
++        throw Base::BadFormatError(msg);
++    }
++}
++
++int64_t Base::remainingBytes(std::istream& in)
++{
++    if (std::streambuf* buf = in.rdbuf()) {
++        const std::streampos cur = buf->pubseekoff(0, std::ios_base::cur, std::ios_base::in);
++        if (cur != std::streampos(std::streamoff(-1))) {
++            const std::streampos end = buf->pubseekoff(0, std::ios_base::end, std::ios_base::in);
++            buf->pubseekpos(cur, std::ios_base::in);
++            if (end != std::streampos(std::streamoff(-1)) && end >= cur) {
++                return int64_t(std::streamoff(end - cur));
++            }
++        }
++    }
++    if (auto reader = dynamic_cast<Base::Reader*>(&in)) {
++        return reader->getSize();
++    }
++    return -1;
++}
++
+ // ----------------------------------------------------------------------
+ 
+ StringOStreambuf::StringOStreambuf(std::string& buffer)
+diff --git a/src/Base/Stream.h b/src/Base/Stream.h
+index d4d7be645..aeab189de 100644
+--- a/src/Base/Stream.h
++++ b/src/Base/Stream.h
+@@ -136,6 +136,21 @@ public:
+         return !_in.eof();
+     }
+ 
++    /** Make sure that @a count records of @a recordSize bytes each can still come from the stream,
++     * before a container of that size is made from a count that was read from the file.
++     * The records must fit in what is left of the stream when that is known (see
++     * Base::remainingBytes()), or else in MaxBytesOfUnknownSize.
++     * @param what: the name of the data, for the error message
++     * @throw Base::BadFormatError if a read has already failed or the records do not fit.
++     */
++    void checkCount(uint64_t count, std::size_t recordSize, const char* what) const;
++    /** Make sure that no read has failed, i.e. the data did not end early.
++     * @throw Base::BadFormatError otherwise.
++     */
++    void checkComplete(const char* what) const;
++    /// The limit of checkCount() for a stream whose size is not known (1 GiB)
++    static constexpr uint64_t MaxBytesOfUnknownSize = uint64_t(1) << 30;
++
+     InputStream(const InputStream&) = delete;
+     InputStream(InputStream&&) = delete;
+     void operator=(const InputStream&) = delete;
+@@ -145,6 +160,12 @@ private:
+     std::istream& _in;
+ };
+ 
++/** Returns the number of bytes left in @a in, or -1 if this is not known.
++ * Seekable streams are measured. For a Base::Reader on a file inside a project (a zip entry, which
++ * cannot seek) the size of the entry is returned, which is an upper bound.
++ */
++BaseExport int64_t remainingBytes(std::istream& in);
++
+ /**
+  * The TextInputStream class provides reading of ASCII data from an istream, with custom handling
+  * for std::string to make it easier to read a single multi-line (or multi-word) string. This is
+diff --git a/tests/src/Base/Reader.cpp b/tests/src/Base/Reader.cpp
+index 7987bcf46..acedec34c 100644
+--- a/tests/src/Base/Reader.cpp
++++ b/tests/src/Base/Reader.cpp
+@@ -616,3 +616,23 @@ TEST_F(ReaderTest, validateXmlString)
+     std::string result = Base::Persistence::validateXMLString(input);
+     EXPECT_EQ(output, result);
+ }
++
++TEST(ReaderCount, countAttributeIsChecked)
++{
++    xercesc::XMLPlatformUtils::Initialize();
++    std::istringstream in(
++        R"(<?xml version="1.0" encoding="utf-8"?>)"
++        "\n<Doc><A count=\"3\"/><B count=\"-1\"/><C count=\"5000000000\"/></Doc>"
++    );
++    Base::XMLReader reader("<memory>", in);
++    reader.readElement("Doc");
++    reader.readElement("A");
++    EXPECT_EQ(reader.getCountAttribute("count"), 3u);
++    EXPECT_THROW(reader.getCountAttribute("count", 2), Base::BadFormatError);
++    reader.readElement("B");
++    EXPECT_THROW(reader.getCountAttribute("count"), Base::BadFormatError);
++    reader.readElement("C");
++    EXPECT_THROW(reader.getCountAttribute("count"), Base::BadFormatError);
++    EXPECT_EQ(Base::XMLReader::reserveHint(5000000000u), Base::XMLReader::ReserveLimit);
++    EXPECT_EQ(Base::XMLReader::reserveHint(7), 7u);
++}
+diff --git a/tests/src/Base/Stream.cpp b/tests/src/Base/Stream.cpp
+index 570c742cf..e4037cfa5 100644
+--- a/tests/src/Base/Stream.cpp
++++ b/tests/src/Base/Stream.cpp
+@@ -362,3 +362,93 @@ TEST(BufferStreambuf, bufferOut)
+     stream.write("EOF", 3);
+     EXPECT_TRUE(stream.fail());
+ }
++
++// ----------------------------------------------------------------------------
++// Counts read from a file must not make containers larger than the file
++
++#include "Base/Exception.h"
++#include "Base/Reader.h"
++
++namespace
++{
++// A stream buffer that cannot seek, like the one of a file inside a zip archive
++class NoSeekBuf: public std::stringbuf
++{
++public:
++    explicit NoSeekBuf(const std::string& data)
++        : std::stringbuf(data, std::ios::in)
++    {}
++
++protected:
++    pos_type seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode) override
++    {
++        return pos_type(off_type(-1));
++    }
++    pos_type seekpos(pos_type, std::ios_base::openmode) override
++    {
++        return pos_type(off_type(-1));
++    }
++};
++
++std::string countThenBytes(uint32_t count, std::size_t bytes)
++{
++    std::string data(reinterpret_cast<const char*>(&count), sizeof(count));
++    data.append(bytes, '\0');
++    return data;
++}
++}  // namespace
++
++TEST(InputStreamCount, seekableStreamKnowsWhatIsLeft)
++{
++    std::istringstream in(countThenBytes(3, 12));
++    Base::InputStream str(in);
++    uint32_t count {};
++    str >> count;
++    EXPECT_EQ(Base::remainingBytes(in), 12);
++    EXPECT_NO_THROW(str.checkCount(count, 4, "a list"));
++    EXPECT_NO_THROW(str.checkCount(6, 2, "a list"));
++    EXPECT_THROW(str.checkCount(4, 4, "a list"), Base::BadFormatError);
++    // a huge count from a tiny file
++    EXPECT_THROW(str.checkCount(0xFFFFFFFFu, 24, "a list"), Base::BadFormatError);
++}
++
++TEST(InputStreamCount, failedStreamIsRejected)
++{
++    std::istringstream in(std::string(2, '\0'));
++    Base::InputStream str(in);
++    uint32_t count {};
++    str >> count;  // only two bytes: the read fails
++    EXPECT_THROW(str.checkCount(0, 1, "a list"), Base::BadFormatError);
++    EXPECT_THROW(str.checkComplete("a list"), Base::BadFormatError);
++}
++
++TEST(InputStreamCount, readerUsesTheSizeOfTheEntry)
++{
++    NoSeekBuf buf(countThenBytes(100000000, 8));
++    std::istream zip(&buf);
++    Base::Reader reader(zip, "Data.bin", 1);
++    EXPECT_EQ(Base::remainingBytes(reader), -1);
++    reader.setSize(12);
++    EXPECT_EQ(Base::remainingBytes(reader), 12);
++
++    Base::InputStream str(reader);
++    uint32_t count {};
++    str >> count;
++    EXPECT_EQ(count, 100000000u);
++    EXPECT_THROW(str.checkCount(count, 24, "a vector list"), Base::BadFormatError);
++    EXPECT_NO_THROW(str.checkCount(1, 8, "a vector list"));
++}
++
++TEST(InputStreamCount, unknownSizeHasAHardLimit)
++{
++    NoSeekBuf buf(countThenBytes(0, 0));
++    std::istream in(&buf);
++    Base::InputStream str(in);
++    uint32_t count {};
++    str >> count;
++    EXPECT_NO_THROW(str.checkCount(1000, 24, "a list"));
++    EXPECT_THROW(
++        str.checkCount(Base::InputStream::MaxBytesOfUnknownSize / 24 + 1, 24, "a list"),
++        Base::BadFormatError
++    );
++}
+-- 
+2.43.0
+

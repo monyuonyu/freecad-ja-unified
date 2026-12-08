@@ -1,0 +1,593 @@
+From e6a398a01e743665cf0432c61fdbbb22547631c0 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:25 +0900
+Subject: [PATCH 560/567] Mesh: readers check counts from files before making
+ arrays of them
+
+- binary PLY: the vertex and face counts of the header must fit in the
+  rest of the file, and reading stops with an error at the end of the
+  data instead of adding vertexes and faces that are not there; the
+  reserves made from the header are capped
+- OFF: a face line whose vertex count is more than the line can hold, or
+  that has fewer indices than it says, is an error
+- MeshKernel::Read (the mesh of a project file): the point and facet
+  counts must fit in the data, also for the old format, whose limit of a
+  billion is replaced; the data must not end early
+- the XML mesh format grows its arrays as points and faces are read
+- the mesh normal, curvature and material properties check their counts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/App/Core/IO/ReaderPLY.cpp |  42 +++++-
+ src/Mod/Mesh/App/Core/IO/ReaderPLY.h   |   5 +
+ src/Mod/Mesh/App/Core/MeshIO.cpp       |  29 +++-
+ src/Mod/Mesh/App/Core/MeshKernel.cpp   |  31 ++++-
+ src/Mod/Mesh/App/MeshProperties.cpp    |   7 +
+ tests/src/Mod/Mesh/App/Core/MeshIO.cpp | 182 +++++++++++++++++++++++++
+ tests/src/Mod/Mesh/App/Mesh.cpp        |  36 +++++
+ 7 files changed, 316 insertions(+), 16 deletions(-)
+
+diff --git a/src/Mod/Mesh/App/Core/IO/ReaderPLY.cpp b/src/Mod/Mesh/App/Core/IO/ReaderPLY.cpp
+index 6a7e6779d..e8d911615 100644
+--- a/src/Mod/Mesh/App/Core/IO/ReaderPLY.cpp
++++ b/src/Mod/Mesh/App/Core/IO/ReaderPLY.cpp
+@@ -21,6 +21,7 @@
+  *                                                                         *
+  **************************************************************************/
+ 
++#include <algorithm>
+ #include <boost/lexical_cast.hpp>
+ #include <istream>
+ 
+@@ -96,6 +97,26 @@ bool ReaderPLY::ReadFormat(std::istream& str)
+     return (version == "1.0");
+ }
+ 
++std::size_t ReaderPLY::sizeOfNumber(int type)
++{
++    switch (type) {
++        case int8:
++        case uint8:
++            return 1;
++        case int16:
++        case uint16:
++            return 2;
++        case int32:
++        case uint32:
++        case float32:
++            return 4;
++        case float64:
++            return 8;
++        default:
++            return 1;
++    }
++}
++
+ bool ReaderPLY::ReadElement(std::istream& str, std::string& element)
+ {
+     std::string name;
+@@ -114,12 +135,13 @@ bool ReaderPLY::ReadElement(std::istream& str, std::string& element)
+     if (name == "vertex") {
+         element = name;
+         v_count = count;
+-        meshPoints.reserve(count);
++        // the count comes from the file: reserve no more than a modest amount in advance
++        meshPoints.reserve(std::min<std::size_t>(count, maxReserve));
+     }
+     else if (name == "face") {
+         element = name;
+         f_count = count;
+-        meshFacets.reserve(count);
++        meshFacets.reserve(std::min<std::size_t>(count, maxReserve));
+     }
+     else {
+         element.clear();
+@@ -358,7 +380,7 @@ bool ReaderPLY::VerifyColorProperty()
+     if (rgb_colors == 3) {
+         if (_material) {
+             _material->binding = MeshIO::PER_VERTEX;
+-            _material->diffuseColor.reserve(v_count);
++            _material->diffuseColor.reserve(std::min<std::size_t>(v_count, maxReserve));
+         }
+     }
+ 
+@@ -518,6 +540,13 @@ void ReaderPLY::addVertexProperty(const PropertyArray& prop)
+ 
+ bool ReaderPLY::ReadVertexes(Base::InputStream& is)
+ {
++    // The count comes from the header: make sure the vertexes fit in the rest of the file
++    std::size_t vertexSize = 0;
++    for (const auto& it : vertex_props) {
++        vertexSize += sizeOfNumber(it.second);
++    }
++    is.checkCount(v_count, vertexSize, "the PLY vertex list");
++
+     for (std::size_t i = 0; i < v_count; i++) {
+         // go through the vertex properties
+         PropertyArray prop_values {};
+@@ -568,6 +597,8 @@ bool ReaderPLY::ReadVertexes(Base::InputStream& is)
+             }
+         }
+ 
++        // stop at the end of the data rather than add vertexes that are not in the file
++        is.checkComplete("the PLY vertex list");
+         addVertexProperty(prop_values);
+     }
+ 
+@@ -580,10 +611,15 @@ bool ReaderPLY::ReadFaces(Base::InputStream& is)
+     uint32_t f1 {};
+     uint32_t f2 {};
+     uint32_t f3 {};
++    // The count comes from the header: a face takes at least its vertex number (one byte)
++    is.checkCount(f_count, 1, "the PLY face list");
+     for (std::size_t i = 0; i < f_count; i++) {
+         is >> num;
++        // stop at the end of the data rather than add faces that are not in the file
++        is.checkComplete("the PLY face list");
+         if (num == 3) {
+             is >> f1 >> f2 >> f3;
++            is.checkComplete("the PLY face list");
+             if (f1 < v_count && f2 < v_count && f3 < v_count) {
+                 meshFacets.push_back(MeshFacet(f1, f2, f3));
+             }
+diff --git a/src/Mod/Mesh/App/Core/IO/ReaderPLY.h b/src/Mod/Mesh/App/Core/IO/ReaderPLY.h
+index 262642562..9ceddea7d 100644
+--- a/src/Mod/Mesh/App/Core/IO/ReaderPLY.h
++++ b/src/Mod/Mesh/App/Core/IO/ReaderPLY.h
+@@ -123,6 +123,11 @@ private:
+         binary_big_endian
+     } format = unknown;
+ 
++    /// the size in bytes of a binary number of the type
++    static std::size_t sizeOfNumber(int type);
++    /// the most entries reserved in advance for a count read from the header
++    static constexpr std::size_t maxReserve = 1 << 16;
++
+     std::vector<std::pair<Property, Number>> vertex_props;
+     std::vector<Number> face_props;
+ 
+diff --git a/src/Mod/Mesh/App/Core/MeshIO.cpp b/src/Mod/Mesh/App/Core/MeshIO.cpp
+index fb1cab7ee..69f217a75 100644
+--- a/src/Mod/Mesh/App/Core/MeshIO.cpp
++++ b/src/Mod/Mesh/App/Core/MeshIO.cpp
+@@ -611,12 +611,24 @@ bool MeshInput::LoadOFF(std::istream& input)
+         int count {}, index {};
+         str >> count;
+         if (count >= 3) {
++            // each index takes at least a digit and a space: a larger count is a damaged line
++            if (std::size_t(count) > (line.size() + 1) / 2) {
++                throw Base::BadFormatError(
++                    "OFF face line " + std::to_string(cntFaces + 1) + " says it has "
++                    + std::to_string(count) + " vertices, more than the line can hold"
++                );
++            }
+             std::vector<int> faces;
+             faces.reserve(count);
+ 
+             for (int i = 0; i < count; i++) {
+                 str >> std::ws;
+-                str >> index;
++                if (!(str >> index)) {
++                    throw Base::BadFormatError(
++                        "OFF face line " + std::to_string(cntFaces + 1) + " has fewer than "
++                        + std::to_string(count) + " vertex indices"
++                    );
++                }
+                 faces.push_back(index);
+             }
+ 
+@@ -897,12 +909,14 @@ void MeshInput::LoadXML(Base::XMLReader& reader)
+ 
+     //  reader.readElement("Mesh");
+ 
++    // The counts come from the file: grow the arrays as the entries are read
+     reader.readElement("Points");
+-    int Cnt = reader.getAttribute<long>("Count");
++    std::size_t Cnt = reader.getCountAttribute("Count");
+ 
+-    cPoints.resize(Cnt);
+-    for (int i = 0; i < Cnt; i++) {
++    cPoints.reserve(Base::XMLReader::reserveHint(Cnt));
++    for (std::size_t i = 0; i < Cnt; i++) {
+         reader.readElement("P");
++        cPoints.emplace_back();
+         cPoints[i].x = (float)reader.getAttribute<double>("x");
+         cPoints[i].y = (float)reader.getAttribute<double>("y");
+         cPoints[i].z = (float)reader.getAttribute<double>("z");
+@@ -910,11 +924,12 @@ void MeshInput::LoadXML(Base::XMLReader& reader)
+     reader.readEndElement("Points");
+ 
+     reader.readElement("Faces");
+-    Cnt = reader.getAttribute<long>("Count");
++    Cnt = reader.getCountAttribute("Count");
+ 
+-    cFacets.resize(Cnt);
+-    for (int i = 0; i < Cnt; i++) {
++    cFacets.reserve(Base::XMLReader::reserveHint(Cnt));
++    for (std::size_t i = 0; i < Cnt; i++) {
+         reader.readElement("F");
++        cFacets.emplace_back();
+         cFacets[i]._aulPoints[0] = reader.getAttribute<long>("p0");
+         cFacets[i]._aulPoints[1] = reader.getAttribute<long>("p1");
+         cFacets[i]._aulPoints[2] = reader.getAttribute<long>("p2");
+diff --git a/src/Mod/Mesh/App/Core/MeshKernel.cpp b/src/Mod/Mesh/App/Core/MeshKernel.cpp
+index 6f9a28017..b69544bcf 100644
+--- a/src/Mod/Mesh/App/Core/MeshKernel.cpp
++++ b/src/Mod/Mesh/App/Core/MeshKernel.cpp
+@@ -966,6 +966,12 @@ void MeshKernel::Read(std::istream& rclIn)
+         // read the number of points and facets
+         uint32_t uCtPts = 0, uCtFts = 0;
+         str >> uCtPts >> uCtFts;
++        // a point is three floats, a facet six indices: the counts must fit in the data
++        str.checkCount(
++            uint64_t(uCtPts) * 3 * sizeof(float) + uint64_t(uCtFts) * 6 * sizeof(uint32_t),
++            1,
++            "a mesh"
++        );
+ 
+         try {
+             // read the data
+@@ -1033,11 +1039,15 @@ void MeshKernel::Read(std::istream& rclIn)
+             str >> _clBoundBox.MinX >> _clBoundBox.MaxX;
+             str >> _clBoundBox.MinY >> _clBoundBox.MaxY;
+             str >> _clBoundBox.MinZ >> _clBoundBox.MaxZ;
++            str.checkComplete("a mesh");
+ 
+             // If we reach this block no exception occurred and we can safely assign the mesh
+             _aclPointArray.swap(pointArray);
+             _aclFacetArray.swap(facetArray);
+         }
++        catch (const Base::Exception&) {
++            throw;
++        }
+         catch (std::exception&) {
+             // Special handling of std::length_error
+             throw Base::BadFormatError("Reading from stream failed");
+@@ -1049,12 +1059,6 @@ void MeshKernel::Read(std::istream& rclIn)
+         MeshPointArray pointArray;
+         MeshFacetArray facetArray;
+ 
+-        // Sanity checks so we don't over-allocate below: limit the mesh to 1 billion points and
+-        // 1 billion facets. Coverity issue 515697.
+-        if (uCtPts > 1e9 || uCtFts > 1e9) {
+-            throw Base::BadFormatError("Mesh seems to have over a billion points or facets");
+-        }
+-
+         float ratio = 0;
+         if (uCtPts > 0) {
+             ratio = static_cast<float>(uCtFts) / static_cast<float>(uCtPts);
+@@ -1062,6 +1066,12 @@ void MeshKernel::Read(std::istream& rclIn)
+ 
+         // without edge array
+         if (ratio < 2.5F) {
++            // Don't over-allocate below: the counts must fit in the data (Coverity issue 515697)
++            str.checkCount(
++                uint64_t(uCtPts) * sizeof(MeshPoint) + uint64_t(uCtFts) * sizeof(MeshFacet),
++                1,
++                "a mesh"
++            );
+             // the stored mesh kernel might be empty
+             if (uCtPts > 0) {
+                 pointArray.resize(uCtPts);
+@@ -1072,12 +1082,20 @@ void MeshKernel::Read(std::istream& rclIn)
+                 rclIn.read((char*)facetArray.data(), uCtFts * sizeof(MeshFacet));
+             }
+             rclIn.read((char*)&_clBoundBox, sizeof(Base::BoundBox3f));
++            str.checkComplete("a mesh");
+         }
+         else {
+             // with edge array
+             unsigned long uCtEdges = uCtFts;
+             str >> magic;
+             uCtFts = magic;
++            // points, edges and facets (six indices and a flag each) must fit in the data
++            str.checkCount(
++                uint64_t(uCtPts) * 3 * sizeof(float) + uint64_t(uCtEdges) * sizeof(uint32_t)
++                    + uint64_t(uCtFts) * (6 * sizeof(uint32_t) + 1),
++                1,
++                "a mesh"
++            );
+             pointArray.resize(uCtPts);
+             for (auto& it : pointArray) {
+                 str >> it.x >> it.y >> it.z;
+@@ -1102,6 +1120,7 @@ void MeshKernel::Read(std::istream& rclIn)
+ 
+             str >> _clBoundBox.MinX >> _clBoundBox.MinY >> _clBoundBox.MinZ >> _clBoundBox.MaxX
+                 >> _clBoundBox.MaxY >> _clBoundBox.MaxZ;
++            str.checkComplete("a mesh");
+         }
+ 
+         for (auto& it : facetArray) {
+diff --git a/src/Mod/Mesh/App/MeshProperties.cpp b/src/Mod/Mesh/App/MeshProperties.cpp
+index 5d6110548..298e5847c 100644
+--- a/src/Mod/Mesh/App/MeshProperties.cpp
++++ b/src/Mod/Mesh/App/MeshProperties.cpp
+@@ -159,10 +159,12 @@ void PropertyNormalList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, 3 * sizeof(float), "a normal list");
+     std::vector<Base::Vector3f> values(uCt);
+     for (auto& it : values) {
+         str >> it.x >> it.y >> it.z;
+     }
++    str.checkComplete("a normal list");
+     setValues(values);
+ }
+ 
+@@ -352,12 +354,14 @@ void PropertyCurvatureList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, 8 * sizeof(float), "a curvature list");
+     std::vector<CurvatureInfo> values(uCt);
+     for (auto& it : values) {
+         str >> it.fMaxCurvature >> it.fMinCurvature;
+         str >> it.cMaxCurvDir.x >> it.cMaxCurvDir.y >> it.cMaxCurvDir.z;
+         str >> it.cMinCurvDir.x >> it.cMinCurvDir.y >> it.cMinCurvDir.z;
+     }
++    str.checkComplete("a curvature list");
+ 
+     setValues(values);
+ }
+@@ -644,6 +648,7 @@ void PropertyMaterial::RestoreDocFile(Base::Reader& reader)
+     auto restoreColor = [&str](std::vector<Base::Color>& color) {
+         uint32_t count = 0;
+         str >> count;
++        str.checkCount(count, sizeof(uint32_t), "a mesh material's colors");
+         color.resize(count);
+         for (auto& it : color) {
+             uint32_t value {};  // must be 32 bit long
+@@ -655,6 +660,7 @@ void PropertyMaterial::RestoreDocFile(Base::Reader& reader)
+     auto restoreFloat = [&str](std::vector<float>& value) {
+         uint32_t count = 0;
+         str >> count;
++        str.checkCount(count, sizeof(float), "a mesh material's values");
+         value.resize(count);
+         for (auto& it : value) {
+             float valueF {};
+@@ -675,6 +681,7 @@ void PropertyMaterial::RestoreDocFile(Base::Reader& reader)
+     restoreColor(material.emissiveColor);
+     restoreFloat(material.shininess);
+     restoreFloat(material.transparency);
++    str.checkComplete("a mesh material");
+ 
+     setValue(material);
+ }
+diff --git a/tests/src/Mod/Mesh/App/Core/MeshIO.cpp b/tests/src/Mod/Mesh/App/Core/MeshIO.cpp
+index 7ce79bd9c..bd6955943 100644
+--- a/tests/src/Mod/Mesh/App/Core/MeshIO.cpp
++++ b/tests/src/Mod/Mesh/App/Core/MeshIO.cpp
+@@ -25,3 +25,185 @@ TEST(MeshIO, LoadAsciiSTLWithoutTrailingNewline)
+     EXPECT_TRUE(reader.LoadAsciiSTL(input));
+     EXPECT_EQ(kernel.CountFacets(), 1);
+ }
++
++// ----------------------------------------------------------------------------
++// Counts read from a damaged file must make a clean error, not a huge allocation
++
++#include <Base/Exception.h>
++#include <Base/Reader.h>
++#include <Base/Stream.h>
++#include <xercesc/util/PlatformUtils.hpp>
++#ifdef FC_OS_LINUX
++# include <sys/resource.h>
++#endif
++
++namespace
++{
++long peakMemoryMB()
++{
++#ifdef FC_OS_LINUX
++    rusage usage {};
++    getrusage(RUSAGE_SELF, &usage);
++    return usage.ru_maxrss / 1024;
++#else
++    return 0;
++#endif
++}
++
++// Fails the test if the peak memory of the process grew by more than 200 MB
++class PeakMemoryGuard
++{
++public:
++    PeakMemoryGuard()
++        : before(peakMemoryMB())
++    {}
++    ~PeakMemoryGuard()
++    {
++        EXPECT_LT(peakMemoryMB() - before, 200);
++    }
++
++private:
++    long before;
++};
++}  // namespace
++
++TEST(MeshIOLimits, binaryPlyHugeVertexCount)
++{
++    PeakMemoryGuard guard;
++    // a billion vertexes in a header and no data
++    std::istringstream input(
++        "ply\nformat binary_little_endian 1.0\nelement vertex 1000000000\n"
++        "property float x\nproperty float y\nproperty float z\n"
++        "element face 1\nproperty list uchar int vertex_indices\nend_header\n"
++    );
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput reader(kernel);
++    EXPECT_THROW(reader.LoadPLY(input), Base::BadFormatError);
++}
++
++TEST(MeshIOLimits, binaryPlyHugeFaceCount)
++{
++    PeakMemoryGuard guard;
++    std::string data =
++        "ply\nformat binary_little_endian 1.0\nelement vertex 3\n"
++        "property float x\nproperty float y\nproperty float z\n"
++        "element face 1000000000\nproperty list uchar int vertex_indices\nend_header\n";
++    const float coords[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
++    data.append(reinterpret_cast<const char*>(coords), sizeof(coords));
++    data.push_back(char(3));
++    const int32_t indices[3] = {0, 1, 2};
++    data.append(reinterpret_cast<const char*>(indices), sizeof(indices));
++    std::istringstream input(data);
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput reader(kernel);
++    EXPECT_THROW(reader.LoadPLY(input), Base::BadFormatError);
++}
++
++TEST(MeshIOLimits, binaryPlyStillLoads)
++{
++    std::string data =
++        "ply\nformat binary_little_endian 1.0\nelement vertex 3\n"
++        "property float x\nproperty float y\nproperty float z\n"
++        "element face 1\nproperty list uchar int vertex_indices\nend_header\n";
++    const float coords[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
++    data.append(reinterpret_cast<const char*>(coords), sizeof(coords));
++    data.push_back(char(3));
++    const int32_t indices[3] = {0, 1, 2};
++    data.append(reinterpret_cast<const char*>(indices), sizeof(indices));
++    std::istringstream input(data);
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput reader(kernel);
++    EXPECT_TRUE(reader.LoadPLY(input));
++    EXPECT_EQ(kernel.CountPoints(), 3);
++    EXPECT_EQ(kernel.CountFacets(), 1);
++}
++
++TEST(MeshIOLimits, offHugeFaceLine)
++{
++    PeakMemoryGuard guard;
++    std::istringstream input(
++        "OFF\n3 2 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n500000000 0 1 2\n"
++    );
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput reader(kernel);
++    EXPECT_THROW(reader.LoadOFF(input), Base::BadFormatError);
++}
++
++TEST(MeshIOLimits, offShortFaceLine)
++{
++    std::istringstream input("OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n4 0 1 2\n");
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput reader(kernel);
++    EXPECT_THROW(reader.LoadOFF(input), Base::BadFormatError);
++}
++
++TEST(MeshIOLimits, offStillLoads)
++{
++    std::istringstream input("OFF\n4 1 0\n0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n");
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput reader(kernel);
++    EXPECT_TRUE(reader.LoadOFF(input));
++    EXPECT_EQ(kernel.CountFacets(), 2);
++}
++
++TEST(MeshIOLimits, kernelHugeCounts)
++{
++    PeakMemoryGuard guard;
++    // the binary mesh format of a project file: magic, version, 256 bytes of info, counts
++    std::string data;
++    auto add = [&data](uint32_t value) {
++        data.append(reinterpret_cast<const char*>(&value), sizeof(value));
++    };
++    add(0xA0B0C0D0);
++    add(0x010000);
++    data.append(256, '\0');
++    add(200000000);
++    add(0);
++    std::istringstream input(data);
++    MeshCore::MeshKernel kernel;
++    EXPECT_THROW(kernel.Read(input), Base::BadFormatError);
++    EXPECT_EQ(kernel.CountPoints(), 0);
++
++    // the old format: point and facet counts first
++    std::string old;
++    uint32_t counts[2] = {500000000, 1};
++    old.append(reinterpret_cast<const char*>(counts), sizeof(counts));
++    std::istringstream oldInput(old);
++    EXPECT_THROW(kernel.Read(oldInput), Base::BadFormatError);
++}
++
++TEST(MeshIOLimits, kernelRoundTrip)
++{
++    std::istringstream input("OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n");
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput(kernel).LoadOFF(input);
++    std::stringstream data;
++    kernel.Write(data);
++    MeshCore::MeshKernel copy;
++    copy.Read(data);
++    EXPECT_EQ(copy.CountPoints(), 3);
++    EXPECT_EQ(copy.CountFacets(), 1);
++}
++
++TEST(MeshIOLimits, xmlHugeCount)
++{
++    PeakMemoryGuard guard;
++    xercesc::XMLPlatformUtils::Initialize();
++    std::istringstream input(
++        "<?xml version='1.0' encoding='utf-8'?>\n"
++        "<Mesh><Points Count='2000000000'><P x='0' y='0' z='0'/></Points></Mesh>"
++    );
++    Base::XMLReader xml("Document.xml", input);
++    MeshCore::MeshKernel kernel;
++    MeshCore::MeshInput reader(kernel);
++    try {
++        reader.LoadXML(xml);
++        ADD_FAILURE() << "no error";
++    }
++    catch (const Base::Exception&) {
++        // the missing points make a parse error
++    }
++    catch (const std::bad_alloc&) {
++        ADD_FAILURE() << "the count was used to allocate";
++    }
++}
+diff --git a/tests/src/Mod/Mesh/App/Mesh.cpp b/tests/src/Mod/Mesh/App/Mesh.cpp
+index 93f26e0a8..10a7ba205 100644
+--- a/tests/src/Mod/Mesh/App/Mesh.cpp
++++ b/tests/src/Mod/Mesh/App/Mesh.cpp
+@@ -109,3 +109,39 @@ TEST_F(MeshTest, TestGrid2OfAlmostPlanarMesh)
+     EXPECT_EQ(countZ, 1);
+ }
+ // NOLINTEND(cppcoreguidelines-*,readability-*)
++
++// ----------------------------------------------------------------------------
++// Counts read from a damaged project file must make a clean error, not a huge allocation
++
++#include <Base/Exception.h>
++#include <Base/Reader.h>
++#include <Mod/Mesh/App/MeshProperties.h>
++#include <sstream>
++
++namespace
++{
++void restoreDocFile(Base::Persistence& prop, const std::string& data)
++{
++    std::istringstream file(data);
++    Base::Reader reader(file, "Data.bin", 1);
++    prop.RestoreDocFile(reader);
++}
++
++std::string countOnly(uint32_t count)
++{
++    return std::string(reinterpret_cast<const char*>(&count), sizeof(count)) + "abc";
++}
++}  // namespace
++
++TEST_F(MeshTest, RestoreHugeCounts)
++{
++    Mesh::PropertyNormalList normals;
++    EXPECT_THROW(restoreDocFile(normals, countOnly(200000000)), Base::BadFormatError);
++    Mesh::PropertyCurvatureList curvatures;
++    EXPECT_THROW(restoreDocFile(curvatures, countOnly(100000000)), Base::BadFormatError);
++    Mesh::PropertyMaterial material;
++    // the binding, then the number of ambient colors
++    std::string data(4, '\0');
++    data += countOnly(0xF0000000);
++    EXPECT_THROW(restoreDocFile(material, data), Base::BadFormatError);
++}
+-- 
+2.43.0
+

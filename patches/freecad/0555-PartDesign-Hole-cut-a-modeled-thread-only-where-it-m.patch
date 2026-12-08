@@ -1,0 +1,325 @@
+From 9f72de102f2b7dc916346a6ca774a44bb5e250ee Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 03:10:25 +0900
+Subject: [PATCH 555/567] PartDesign/Hole: cut a modeled thread only where it
+ meets the material
+
+A modeled thread got one helix turn per pitch along the whole hole. For a
+"Through all" hole that is 2.02 times the diagonal of the body's bounding
+box, so an M6 hole in a 20 mm part had ~180 turns, and every turn went
+through the pipe shell and the boolean cut. Three such holes in a plate
+took over a minute and more than a gigabyte, and grew with the size of
+the body, not with the thickness of the material.
+
+The hole's own cut now uses a thread that ends 2.5 turns past the base's
+extent along the hole axis (rounded to whole turns plus half a turn: a
+length just above a whole number of turns left a sliver of a turn that
+broke the boolean). The turns beyond the material cut nothing, so the
+result is the same. AddSubShape keeps the full-length thread, because
+patterns can move it into other material.
+
+Checked against the previous build: synthetic holes (Through all,
+counterbore, left hand, M8, UNC, a rotated body, deep and shallow
+Dimension holes, DIN76) give the same volume, area, faces, edges and
+element names; the local files with threaded holes (ModelThread forced on)
+and the real-file corpus are unchanged. Three Through all M6 holes in a
+60x30x5 plate: 57 s and 1157 MB before, 5 s and 252 MB after.
+
+Test: TestHole.testThroughAllModelThreadStaysSmall (fails before: 78 s).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/FeatureHole.cpp        | 154 +++++++++++++-----
+ src/Mod/PartDesign/App/FeatureHole.h          |   4 +-
+ .../PartDesign/PartDesignTests/TestHole.py    |  50 ++++++
+ 3 files changed, 163 insertions(+), 45 deletions(-)
+
+diff --git a/src/Mod/PartDesign/App/FeatureHole.cpp b/src/Mod/PartDesign/App/FeatureHole.cpp
+index 85f786503..a2ae5533e 100644
+--- a/src/Mod/PartDesign/App/FeatureHole.cpp
++++ b/src/Mod/PartDesign/App/FeatureHole.cpp
+@@ -23,6 +23,7 @@
+  ***************************************************************************/
+ 
+ 
++#include <cmath>
+ #include <cstring>
+ #include <limits>
+ #include <gp_Circ.hxx>
+@@ -41,6 +42,8 @@
+ #include <BRepOffsetAPI_MakePipeShell.hxx>
+ #include <BRepPrimAPI_MakeRevol.hxx>
+ #include <BRepAdaptor_Curve.hxx>
++#include <BRepBndLib.hxx>
++#include <Bnd_Box.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+ #include <Geom_Circle.hxx>
+ #include <GC_MakeArcOfCircle.hxx>
+@@ -2046,19 +2049,41 @@ App::DocumentObjectExecReturn* Hole::execute()
+         }
+ 
+         // Make thread
++        // The prototype used to cut this hole's base. It differs from protoHole only when the
++        // modeled thread is trimmed to the base's extent (see below).
++        TopoDS_Shape cutProtoHole;
+         if (Threaded.getValue() && ModelThread.getValue()) {
+-            TopoDS_Shape protoThread = makeThread(xDir, zDir, length);
+-
+-            TopoDS_Compound holeWithThread;
+-            holeWithThread.Nullify();
+-
+-            BRep_Builder builder;
+-            builder.MakeCompound(holeWithThread);
+-            builder.Add(holeWithThread, protoHole);
+-            builder.Add(holeWithThread, protoThread);
++            auto withThread = [&protoHole](const TopoDS_Shape& thread) {
++                TopoDS_Compound holeWithThread;
++                BRep_Builder builder;
++                builder.MakeCompound(holeWithThread);
++                builder.Add(holeWithThread, protoHole);
++                builder.Add(holeWithThread, thread);
++                return holeWithThread;
++            };
++            const double helixLength = getThreadHelixLength(length);
++            TopoDS_Shape threadedHole = withThread(makeThread(xDir, zDir, helixLength));
++
++            // A thread costs time and memory for every turn, also for the turns that lie
++            // outside the material: a "Through all" hole is about twice the base's diagonal
++            // long, so a 20 mm plate got ~180 turns per M6 hole and three holes needed
++            // gigabytes. Only the turns inside the base can cut it, so cut with a thread that
++            // ends a little past the base's extent along the hole axis. The result is the
++            // same; AddSubShape keeps the full thread, because patterns may move it into
++            // other material.
++            // The cap ends half a turn after a whole turn: a length just above a whole number
++            // of turns leaves a sliver of a last turn that breaks the boolean.
++            if (!base.isNull()) {
++                const double pitch = getThreadPitch();
++                const double reach = getThreadReachInBase(base, profileshape, holeDirection);
++                const double helixCap = (std::ceil(reach / pitch) + 2.5) * pitch;
++                if (std::isfinite(helixCap) && helixCap < helixLength) {
++                    cutProtoHole = withThread(makeThread(xDir, zDir, helixCap));
++                }
++            }
+ 
+             // we reuse the name protoHole (only now it is threaded)
+-            protoHole = holeWithThread;
++            protoHole = threadedHole;
+         }
+         std::vector<TopoShape> holes;
+         auto compound = findHoles(holes, profileshape, protoHole);
+@@ -2067,6 +2092,12 @@ App::DocumentObjectExecReturn* Hole::execute()
+                 QT_TRANSLATE_NOOP("Exception", "Hole error: Finding axis failed")
+             );
+         }
++        // the shape that cuts the base; holes is used by the one-by-one retry below
++        TopoShape cutCompound = compound;
++        if (!cutProtoHole.IsNull()) {
++            holes.clear();
++            cutCompound = findHoles(holes, profileshape, cutProtoHole);
++        }
+ 
+         TopoShape result(0);
+ 
+@@ -2087,7 +2118,7 @@ App::DocumentObjectExecReturn* Hole::execute()
+                 result = compound;
+             }
+             else {
+-                result.makeElementBoolean(maker, {base, compound}, nullptr, FuzzyTolerance.getValue());
++                result.makeElementBoolean(maker, {base, cutCompound}, nullptr, FuzzyTolerance.getValue());
+             }
+             result = getSolid(result);
+             retry = false;
+@@ -2322,7 +2353,74 @@ std::vector<gp_Pnt> Hole::getHoleLocations() const
+     return _holeLocations;
+ }
+ 
+-TopoDS_Shape Hole::makeThread(const gp_Vec& xDir, const gp_Vec& zDir, double length)
++double Hole::getThreadReachInBase(const TopoShape& base, const TopoShape& profile, const gp_Dir& dir)
++{
++    // How far along dir the base reaches, measured from the earliest hole start. The axis
++    // aligned boxes are bigger than the shapes, so this never comes out too short.
++    Bnd_Box baseBox;
++    Bnd_Box profileBox;
++    BRepBndLib::Add(base.getShape(), baseBox);
++    BRepBndLib::Add(profile.getShape(), profileBox);
++    if (baseBox.IsVoid() || profileBox.IsVoid()) {
++        return std::numeric_limits<double>::infinity();
++    }
++    auto projections = [&dir](const Bnd_Box& box, double& lowest, double& highest) {
++        double xmin, ymin, zmin, xmax, ymax, zmax;
++        box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
++        lowest = std::numeric_limits<double>::infinity();
++        highest = -std::numeric_limits<double>::infinity();
++        for (int i = 0; i < 8; ++i) {
++            const gp_XYZ corner((i & 1) ? xmax : xmin, (i & 2) ? ymax : ymin, (i & 4) ? zmax : zmin);
++            const double d = corner.Dot(dir.XYZ());
++            lowest = std::min(lowest, d);
++            highest = std::max(highest, d);
++        }
++    };
++    double baseLow, baseHigh, profileLow, profileHigh;
++    projections(baseBox, baseLow, baseHigh);
++    projections(profileBox, profileLow, profileHigh);
++    return std::max(0.0, baseHigh - profileLow);
++}
++
++double Hole::getThreadHelixLength(double length)
++{
++    double Pitch = getThreadPitch();
++    // the length of the helix path
++    double threadDepth = ThreadDepth.getValue();
++    double helixLength = threadDepth + Pitch / 2;
++    double holeDepth = Depth.getValue();
++    std::string threadDepthMethod(ThreadDepthType.getValueAsString());
++    std::string depthMethod(DepthType.getValueAsString());
++    if (threadDepthMethod != "Dimension") {
++        if (depthMethod == "ThroughAll") {
++            threadDepth = length;
++            ThreadDepth.setValue(threadDepth);
++            helixLength = threadDepth + 2 * Pitch;
++        }
++        else if (threadDepthMethod == "Tapped (DIN76)") {
++            threadDepth = holeDepth - getThreadRunout();
++            ThreadDepth.setValue(threadDepth);
++            helixLength = threadDepth + Pitch / 2;
++        }
++        else {  // Hole depth
++            threadDepth = holeDepth;
++            ThreadDepth.setValue(threadDepth);
++            helixLength = threadDepth + Pitch / 8;
++        }
++    }
++    else {
++        if (depthMethod == "Dimension") {
++            // the thread must not be deeper than the hole
++            // thus the max helixLength is holeDepth + P / 8;
++            if (threadDepth > (holeDepth - Pitch / 2)) {
++                helixLength = holeDepth + Pitch / 8;
++            }
++        }
++    }
++    return helixLength;
++}
++
++TopoDS_Shape Hole::makeThread(const gp_Vec& xDir, const gp_Vec& zDir, double helixLength)
+ {
+     int threadType = ThreadType.getValue();
+     int threadSize = ThreadSize.getValue();
+@@ -2423,38 +2521,6 @@ TopoDS_Shape Hole::makeThread(const gp_Vec& xDir, const gp_Vec& zDir, double len
+     mkThreadWire.Build();
+     TopoDS_Wire threadWire = mkThreadWire.Wire();
+ 
+-    // create the helix path
+-    double threadDepth = ThreadDepth.getValue();
+-    double helixLength = threadDepth + Pitch / 2;
+-    double holeDepth = Depth.getValue();
+-    std::string threadDepthMethod(ThreadDepthType.getValueAsString());
+-    std::string depthMethod(DepthType.getValueAsString());
+-    if (threadDepthMethod != "Dimension") {
+-        if (depthMethod == "ThroughAll") {
+-            threadDepth = length;
+-            ThreadDepth.setValue(threadDepth);
+-            helixLength = threadDepth + 2 * Pitch;
+-        }
+-        else if (threadDepthMethod == "Tapped (DIN76)") {
+-            threadDepth = holeDepth - getThreadRunout();
+-            ThreadDepth.setValue(threadDepth);
+-            helixLength = threadDepth + Pitch / 2;
+-        }
+-        else {  // Hole depth
+-            threadDepth = holeDepth;
+-            ThreadDepth.setValue(threadDepth);
+-            helixLength = threadDepth + Pitch / 8;
+-        }
+-    }
+-    else {
+-        if (depthMethod == "Dimension") {
+-            // the thread must not be deeper than the hole
+-            // thus the max helixLength is holeDepth + P / 8;
+-            if (threadDepth > (holeDepth - Pitch / 2)) {
+-                helixLength = holeDepth + Pitch / 8;
+-            }
+-        }
+-    }
+     double helixAngle = Tapered.getValue() ? TaperedAngle.getValue() - 90 : 0.0;
+     TopoDS_Shape helix = TopoShape().makeLongHelix(Pitch, helixLength, Rmaj, helixAngle, leftHanded);
+ 
+diff --git a/src/Mod/PartDesign/App/FeatureHole.h b/src/Mod/PartDesign/App/FeatureHole.h
+index 210dd29de..428b56def 100644
+--- a/src/Mod/PartDesign/App/FeatureHole.h
++++ b/src/Mod/PartDesign/App/FeatureHole.h
+@@ -302,7 +302,9 @@ private:
+     void findClosestDesignation();
+     void rotateToNormal(const gp_Dir& helixAxis, const gp_Dir& normalAxis, TopoDS_Shape& helixShape) const;
+     gp_Vec computePerpendicular(const gp_Vec&) const;
+-    TopoDS_Shape makeThread(const gp_Vec&, const gp_Vec&, double);
++    double getThreadHelixLength(double length);
++    static double getThreadReachInBase(const TopoShape& base, const TopoShape& profile, const gp_Dir& dir);
++    TopoDS_Shape makeThread(const gp_Vec& xDir, const gp_Vec& zDir, double helixLength);
+ 
+     // helpers for nlohmann json
+     friend void from_json(const nlohmann::json& j, CounterBoreDimension& t);
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestHole.py b/src/Mod/PartDesign/PartDesignTests/TestHole.py
+index ece9845ef..20f2046dd 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestHole.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestHole.py
+@@ -241,6 +241,56 @@ class TestHole(unittest.TestCase):
+         self.Doc.recompute()
+         self.assertEqual(len(self.Hole.Shape.Faces), 7)
+ 
++    def testThroughAllModelThreadStaysSmall(self):
++        """A modeled thread in a "Through all" hole used to get a turn per pitch along twice the
++        body's diagonal, ~135 turns per M6 hole here, and the cut took about a gigabyte and a
++        minute for three holes (memory grew with every turn). The cut now uses only the turns
++        that reach the material; the result is the same as a hole that just passes the plate."""
++        import resource
++        import time
++
++        def threadedPlate(name, depthType):
++            body = self.Doc.addObject("PartDesign::Body", name)
++            plate = body.newObject("PartDesign::AdditiveBox", name + "Plate")
++            plate.Length = 60
++            plate.Width = 30
++            plate.Height = 4
++            self.Doc.recompute()
++            sketch = body.newObject("Sketcher::SketchObject", name + "Sketch")
++            sketch.AttachmentSupport = (plate, ["Face6"])
++            sketch.MapMode = "FlatFace"
++            for x in (10, 30, 50):
++                sketch.addGeometry(Part.Circle(App.Vector(x, 15, 0), App.Vector(0, 0, 1), 3))
++            self.Doc.recompute()
++            hole = body.newObject("PartDesign::Hole", name + "Hole")
++            hole.Profile = (sketch, [""])
++            hole.Threaded = True
++            hole.ModelThread = True
++            hole.ThreadType = "ISOMetricProfile"
++            hole.ThreadSize = "M6x1.0"
++            hole.DepthType = depthType
++            if depthType == "Dimension":
++                hole.Depth = 10  # passes the 4 mm plate
++            return hole
++
++        reference = threadedPlate("Short", "Dimension")
++        self.Doc.recompute()
++        hole = threadedPlate("Through", "ThroughAll")
++        before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++        start = time.monotonic()
++        self.Doc.recompute()
++        elapsed = time.monotonic() - start
++        grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before  # KiB on Linux
++
++        self.assertNotIn("Invalid", hole.State)
++        self.assertEqual(len(hole.Shape.Solids), 1)
++        self.assertAlmostEqual(hole.Shape.Volume, reference.Shape.Volume, places=4)
++        self.assertEqual(len(hole.Shape.Faces), len(reference.Shape.Faces))
++        # the shape that patterns copy keeps the full thread
++        self.assertGreater(hole.AddSubShape.BoundBox.ZLength, 100)
++        self.assertLess(elapsed, 30.0)
++        self.assertLess(grown, 600 * 1024)
++
+     def testThreadEnums(self):
+         """Test thread enums for correct order"""
+         # Due to the savefile use of indexes and not strings
+-- 
+2.43.0
+

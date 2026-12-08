@@ -1,0 +1,493 @@
+From 4ca3804e01d14cdedd03a0ec52f375dccff4c981 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:17 +0900
+Subject: [PATCH 558/567] App: properties do not trust list counts from damaged
+ files
+
+The binary lists of a project (vector, placement, float, color and
+material lists, and the strings of a material list) check their count
+against the size of their file before making the list, and fail when the
+data ends early instead of restoring zeros. The XML lists (StringList,
+IntegerList, custom enumerations, LinkSub and XLink) reject a negative
+or too large count and grow as the entries are read, instead of making
+the whole list from the count first.
+
+A count of 100 million in a file of a few bytes made gigabytes before;
+now the property fails to restore with a clear message.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/PropertyGeo.cpp      |   8 ++
+ src/App/PropertyLinks.cpp    |  24 ++--
+ src/App/PropertyStandard.cpp |  48 +++++---
+ tests/src/App/Property.cpp   | 221 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 280 insertions(+), 21 deletions(-)
+
+diff --git a/src/App/PropertyGeo.cpp b/src/App/PropertyGeo.cpp
+index 59a25a140..8c9f47523 100644
+--- a/src/App/PropertyGeo.cpp
++++ b/src/App/PropertyGeo.cpp
+@@ -352,6 +352,7 @@ void PropertyVectorList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, isSinglePrecision() ? 3 * sizeof(float) : 3 * sizeof(double), "a vector list");
+     std::vector<Base::Vector3d> values(uCt);
+     if (!isSinglePrecision()) {
+         for (auto& it : values) {
+@@ -365,6 +366,7 @@ void PropertyVectorList::RestoreDocFile(Base::Reader& reader)
+             it.Set(vec.x, vec.y, vec.z);
+         }
+     }
++    str.checkComplete("a vector list");
+     setValues(values);
+ }
+ 
+@@ -983,6 +985,11 @@ void PropertyPlacementList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(
++        uCt,
++        isSinglePrecision() ? 7 * sizeof(float) : 7 * sizeof(double),
++        "a placement list"
++    );
+     std::vector<Base::Placement> values(uCt);
+     if (!isSinglePrecision()) {
+         for (auto& it : values) {
+@@ -1005,6 +1012,7 @@ void PropertyPlacementList::RestoreDocFile(Base::Reader& reader)
+             it.setRotation(rot);
+         }
+     }
++    str.checkComplete("a placement list");
+     setValues(values);
+ }
+ 
+diff --git a/src/App/PropertyLinks.cpp b/src/App/PropertyLinks.cpp
+index 7b4f744fd..6e0cd086e 100644
+--- a/src/App/PropertyLinks.cpp
++++ b/src/App/PropertyLinks.cpp
+@@ -1956,7 +1956,7 @@ void PropertyLinkSub::Restore(Base::XMLReader& reader)
+     reader.readElement("LinkSub");
+     // get the values of my attributes
+     std::string name = reader.getName(reader.getAttribute<const char*>("value"));
+-    int count = reader.getAttribute<long>("count");
++    const std::size_t count = reader.getCountAttribute("count");
+ 
+     // Property not in a DocumentObject!
+     assert(getContainer()->isDerivedFrom<App::DocumentObject>());
+@@ -1974,12 +1974,17 @@ void PropertyLinkSub::Restore(Base::XMLReader& reader)
+     }
+ 
+     std::vector<int> mapped;
+-    std::vector<std::string> values(count);
+-    std::vector<ShadowSub> shadows(count);
++    // the count comes from the file: grow the lists as the entries are read
++    std::vector<std::string> values;
++    std::vector<ShadowSub> shadows;
++    values.reserve(Base::XMLReader::reserveHint(count));
++    shadows.reserve(Base::XMLReader::reserveHint(count));
+     bool restoreLabel = false;
+     // Sub may store '.' separated object names, so be aware of the possible mapping when import
+-    for (int i = 0; i < count; i++) {
++    for (int i = 0; i < static_cast<int>(count); i++) {
+         reader.readElement("Sub");
++        values.emplace_back();
++        shadows.emplace_back();
+         shadows[i].oldName = importSubName(reader, reader.getAttribute<const char*>("value"), restoreLabel);
+         if (reader.hasAttribute(ATTR_SHADOWED) && !IGNORE_SHADOW) {
+             values[i] = shadows[i].newName =
+@@ -4395,11 +4400,14 @@ void PropertyXLink::Restore(Base::XMLReader& reader)
+         }
+     }
+     else if (reader.hasAttribute("count")) {
+-        int count = reader.getAttribute<long>("count");
+-        subs.resize(count);
+-        shadows.resize(count);
+-        for (int i = 0; i < count; i++) {
++        // the count comes from the file: grow the lists as the entries are read
++        const std::size_t count = reader.getCountAttribute("count");
++        subs.reserve(Base::XMLReader::reserveHint(count));
++        shadows.reserve(Base::XMLReader::reserveHint(count));
++        for (int i = 0; i < static_cast<int>(count); i++) {
+             reader.readElement("Sub");
++            subs.emplace_back();
++            shadows.emplace_back();
+             shadows[i].oldName = importSubName(reader, reader.getAttribute<const char*>("value"), restoreLabel);
+             if (reader.hasAttribute(ATTR_SHADOWED) && !IGNORE_SHADOW) {
+                 subs[i] = shadows[i].newName =
+diff --git a/src/App/PropertyStandard.cpp b/src/App/PropertyStandard.cpp
+index 2a1a219a9..a7cb5c44d 100644
+--- a/src/App/PropertyStandard.cpp
++++ b/src/App/PropertyStandard.cpp
+@@ -427,12 +427,13 @@ void PropertyEnumeration::Restore(Base::XMLReader& reader)
+ 
+     if (reader.hasAttribute("CustomEnum")) {
+         reader.readElement("CustomEnumList");
+-        int count = reader.getAttribute<long>("count");
+-        std::vector<std::string> values(count);
++        const std::size_t count = reader.getCountAttribute("count");
++        std::vector<std::string> values;
++        values.reserve(Base::XMLReader::reserveHint(count));
+ 
+-        for (int i = 0; i < count; i++) {
++        for (std::size_t i = 0; i < count; i++) {
+             reader.readElement("Enum");
+-            values[i] = reader.getAttribute<const char*>("value");
++            values.emplace_back(reader.getAttribute<const char*>("value"));
+         }
+ 
+         reader.readEndElement("CustomEnumList");
+@@ -907,12 +908,13 @@ void PropertyIntegerList::Restore(Base::XMLReader& reader)
+     // read my Element
+     reader.readElement("IntegerList");
+     // get the value of my Attribute
+-    int count = reader.getAttribute<long>("count");
++    const std::size_t count = reader.getCountAttribute("count");
+ 
+-    std::vector<long> values(count);
+-    for (int i = 0; i < count; i++) {
++    std::vector<long> values;
++    values.reserve(Base::XMLReader::reserveHint(count));
++    for (std::size_t i = 0; i < count; i++) {
+         reader.readElement("I");
+-        values[i] = reader.getAttribute<long>("v");
++        values.push_back(reader.getAttribute<long>("v"));
+     }
+ 
+     reader.readEndElement("IntegerList");
+@@ -1584,6 +1586,7 @@ void PropertyFloatList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, isSinglePrecision() ? sizeof(float) : sizeof(double), "a float list");
+     std::vector<double> values(uCt);
+     if (!isSinglePrecision()) {
+         for (double& it : values) {
+@@ -1597,6 +1600,7 @@ void PropertyFloatList::RestoreDocFile(Base::Reader& reader)
+             it = val;
+         }
+     }
++    str.checkComplete("a float list");
+     setValues(values);
+ }
+ 
+@@ -2005,12 +2009,13 @@ void PropertyStringList::Restore(Base::XMLReader& reader)
+     // read my Element
+     reader.readElement("StringList");
+     // get the value of my Attribute
+-    int count = reader.getAttribute<long>("count");
++    const std::size_t count = reader.getCountAttribute("count");
+ 
+-    std::vector<std::string> values(count);
+-    for (int i = 0; i < count; i++) {
++    std::vector<std::string> values;
++    values.reserve(Base::XMLReader::reserveHint(count));
++    for (std::size_t i = 0; i < count; i++) {
+         reader.readElement("String");
+-        values[i] = reader.getAttribute<const char*>("value");
++        values.emplace_back(reader.getAttribute<const char*>("value"));
+     }
+ 
+     reader.readEndElement("StringList");
+@@ -2803,12 +2808,14 @@ void PropertyColorList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, sizeof(uint32_t), "a color list");
+     std::vector<Base::Color> values(uCt);
+     uint32_t value;  // must be 32 bit long
+     for (auto& it : values) {
+         str >> value;
+         it.setPackedValue(value);
+     }
++    str.checkComplete("a color list");
+     if (requiresAlphaConversion) {
+         for (auto& it : values) {
+             it.a = 1.0F - it.a;
+@@ -3660,6 +3667,8 @@ void PropertyMaterialList::RestoreDocFile(Base::Reader& reader)
+ void PropertyMaterialList::RestoreDocFileV0(uint32_t count, Base::Reader& reader)
+ {
+     Base::InputStream str(reader);
++    // four packed colors and two floats per material
++    str.checkCount(count, 4 * sizeof(uint32_t) + 2 * sizeof(float), "a material list");
+     std::vector<Material> values(count);
+     uint32_t value {};  // must be 32 bit long
+     float valueF {};
+@@ -3677,6 +3686,7 @@ void PropertyMaterialList::RestoreDocFileV0(uint32_t count, Base::Reader& reader
+         str >> valueF;
+         it.transparency = valueF;
+     }
++    str.checkComplete("a material list");
+     convertAlpha(values);
+     setValues(values);
+ }
+@@ -3686,6 +3696,12 @@ void PropertyMaterialList::RestoreDocFileV3(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t count = 0;
+     str >> count;
++    // four packed colors and two floats, then three strings of at least their length each
++    str.checkCount(
++        count,
++        4 * sizeof(uint32_t) + 2 * sizeof(float) + 3 * sizeof(uint32_t),
++        "a material list"
++    );
+     std::vector<Material> values(count);
+     uint32_t value {};  // must be 32 bit long
+     float valueF {};
+@@ -3708,6 +3724,7 @@ void PropertyMaterialList::RestoreDocFileV3(Base::Reader& reader)
+         readString(str, it.imagePath);
+         readString(str, it.uuid);
+     }
++    str.checkComplete("a material list");
+     convertAlpha(values);
+     setValues(values);
+ }
+@@ -3723,9 +3740,14 @@ void PropertyMaterialList::readString(Base::InputStream& str, std::string& value
+ {
+     uint32_t uCt {};
+     str >> uCt;
++    str.checkCount(uCt, 1, "a material's text");
++    if (uCt > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
++        throw Base::BadFormatError("A material's text is too long (file is damaged)");
++    }
+ 
+     std::vector<char> temp(uCt);
+-    str.read(temp.data(), uCt);
++    str.read(temp.data(), static_cast<int>(uCt));
++    str.checkComplete("a material's text");
+     value.assign(temp.data(), temp.size());
+ }
+ 
+diff --git a/tests/src/App/Property.cpp b/tests/src/App/Property.cpp
+index bcfb9f94e..75add2c5e 100644
+--- a/tests/src/App/Property.cpp
++++ b/tests/src/App/Property.cpp
+@@ -907,3 +907,224 @@ TEST_F(MoveProperty, redoExpressionTargetContainerOtherDoc)
+ {
+     testRedoMovePropertyExpression(varSetDoc2, varSetDoc2, "Variable", "test#VarSet.Variable");
+ }
++
++// ----------------------------------------------------------------------------
++// A count read from a damaged file must make a clean error, not a huge allocation
++
++#include <App/PropertyGeo.h>
++#include <Base/Exception.h>
++#include <Base/Stream.h>
++#include <sstream>
++#ifdef FC_OS_LINUX
++# include <sys/resource.h>
++#endif
++
++namespace
++{
++// A stream buffer that cannot seek, like the one of a file inside a project (zip) file
++class NoSeekBuf: public std::stringbuf
++{
++public:
++    explicit NoSeekBuf(const std::string& data)
++        : std::stringbuf(data, std::ios::in)
++    {}
++
++protected:
++    pos_type seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode) override
++    {
++        return pos_type(off_type(-1));
++    }
++    pos_type seekpos(pos_type, std::ios_base::openmode) override
++    {
++        return pos_type(off_type(-1));
++    }
++};
++
++template<typename... T>
++std::string binary(T... values)
++{
++    std::string data;
++    (data.append(reinterpret_cast<const char*>(&values), sizeof(values)), ...);
++    return data;
++}
++
++// Restores the property from data as a file of a project, whose size is known as in readFiles()
++void restoreDocFile(Base::Persistence& prop, const std::string& data, bool knownSize = true)
++{
++    NoSeekBuf buf(data);
++    std::istream zip(&buf);
++    Base::Reader reader(zip, "Data.bin", 1);
++    if (knownSize) {
++        reader.setSize(static_cast<int64_t>(data.size()));
++    }
++    prop.RestoreDocFile(reader);
++}
++
++void restoreXml(Base::Persistence& prop, const std::string& xml)
++{
++    std::istringstream stream("<?xml version='1.0' encoding='utf-8'?>\n" + xml);
++    Base::XMLReader reader("Document.xml", stream);
++    reader.ProgramVersion = "1.1";  // as read from the Document element
++    prop.Restore(reader);
++}
++
++// The peak memory of the process in MB (0 where it is not known)
++long peakMemoryMB()
++{
++#ifdef FC_OS_LINUX
++    rusage usage {};
++    getrusage(RUSAGE_SELF, &usage);
++    return usage.ru_maxrss / 1024;
++#else
++    return 0;
++#endif
++}
++
++constexpr long allowedGrowthMB = 200;
++}  // namespace
++
++class RestoreLimits: public ::testing::Test
++{
++protected:
++    static void SetUpTestSuite()
++    {
++        tests::initApplication();
++        std::string docName = App::GetApplication().getUniqueDocumentName("limits");
++        doc = App::GetApplication().newDocument(docName.c_str(), "testUser");
++    }
++    static void TearDownTestSuite()
++    {
++        App::GetApplication().closeDocument(doc->getName());
++    }
++    void SetUp() override
++    {
++        varSet = freecad_cast<App::VarSet*>(doc->addObject("App::VarSet", "VarSet"));
++        peakBefore = peakMemoryMB();
++    }
++    void TearDown() override
++    {
++        doc->removeObject(varSet->getNameInDocument());
++        EXPECT_LT(peakMemoryMB() - peakBefore, allowedGrowthMB);
++    }
++
++    static App::Document* doc;
++    App::VarSet* varSet {};
++    long peakBefore {};
++};
++
++App::Document* RestoreLimits::doc {nullptr};
++
++TEST_F(RestoreLimits, vectorListHugeCount)
++{
++    App::PropertyVectorList prop;
++    // 100 million vectors in a file of 28 bytes
++    EXPECT_THROW(restoreDocFile(prop, binary(uint32_t(100000000), 1.0, 2.0, 3.0)), Base::BadFormatError);
++    EXPECT_EQ(prop.getSize(), 0);
++    // a stream that can seek is measured
++    std::istringstream file(binary(uint32_t(100000000), 1.0, 2.0, 3.0));
++    Base::Reader reader(file, "Data.bin", 1);
++    EXPECT_THROW(prop.RestoreDocFile(reader), Base::BadFormatError);
++}
++
++TEST_F(RestoreLimits, vectorListShortData)
++{
++    App::PropertyVectorList prop;
++    // two vectors but only one is there, in a stream of unknown size
++    EXPECT_THROW(
++        restoreDocFile(prop, binary(uint32_t(2), 1.0, 2.0, 3.0), false),
++        Base::BadFormatError
++    );
++    EXPECT_EQ(prop.getSize(), 0);
++}
++
++TEST_F(RestoreLimits, vectorListRoundTrip)
++{
++    App::PropertyVectorList prop;
++    prop.setValues({Base::Vector3d(1, 2, 3), Base::Vector3d(4, 5, 6)});
++    std::ostringstream out;
++    Base::OutputStream str(out);
++    str << uint32_t(2) << 1.0 << 2.0 << 3.0 << 4.0 << 5.0 << 6.0;
++    App::PropertyVectorList copy;
++    restoreDocFile(copy, out.str());
++    ASSERT_EQ(copy.getSize(), 2);
++    EXPECT_EQ(copy[1], Base::Vector3d(4, 5, 6));
++}
++
++TEST_F(RestoreLimits, otherListsHugeCount)
++{
++    App::PropertyPlacementList placements;
++    EXPECT_THROW(restoreDocFile(placements, binary(uint32_t(50000000), 0.0)), Base::BadFormatError);
++    App::PropertyFloatList floats;
++    EXPECT_THROW(restoreDocFile(floats, binary(uint32_t(0xFFFFFFFF), 0.0)), Base::BadFormatError);
++    App::PropertyColorList colors;
++    EXPECT_THROW(restoreDocFile(colors, binary(uint32_t(0xFFFFFFFF), 0u)), Base::BadFormatError);
++    App::PropertyMaterialList materials;
++    EXPECT_THROW(restoreDocFile(materials, binary(uint32_t(100000000), 0u)), Base::BadFormatError);
++}
++
++TEST_F(RestoreLimits, materialListHugeString)
++{
++    App::PropertyMaterialList prop;
++    restoreXml(prop, "<Property><MaterialList file='M.bin' version='3'/></Property>");
++    // one material, then an image of almost 4 GB in a file of a few bytes
++    std::string data = binary(uint32_t(1), 0u, 0u, 0u, 0u, 0.0F, 0.0F, uint32_t(0xF0000000));
++    data += "png";
++    EXPECT_THROW(restoreDocFile(prop, data), Base::BadFormatError);
++}
++
++TEST_F(RestoreLimits, stringListHugeCount)
++{
++    App::PropertyStringList prop;
++    // the count says two billion, but there is one entry: the read fails at the missing ones
++    EXPECT_THROW(
++        restoreXml(prop, "<StringList count='2000000000'><String value='a'/></StringList>"),
++        Base::Exception
++    );
++    EXPECT_THROW(restoreXml(prop, "<StringList count='-1'></StringList>"), Base::BadFormatError);
++    restoreXml(prop, "<StringList count='2'><String value='a'/><String value='b'/></StringList>");
++    EXPECT_EQ(prop.getValues(), (std::vector<std::string> {"a", "b"}));
++}
++
++TEST_F(RestoreLimits, integerListHugeCount)
++{
++    App::PropertyIntegerList prop;
++    EXPECT_THROW(
++        restoreXml(prop, "<IntegerList count='2000000000'><I v='1'/></IntegerList>"),
++        Base::Exception
++    );
++    restoreXml(prop, "<IntegerList count='2'><I v='1'/><I v='2'/></IntegerList>");
++    EXPECT_EQ(prop.getValues(), (std::vector<long> {1, 2}));
++}
++
++TEST_F(RestoreLimits, customEnumHugeCount)
++{
++    App::PropertyEnumeration prop;
++    EXPECT_THROW(
++        restoreXml(
++            prop,
++            "<Integer value='0' CustomEnum='true'><CustomEnumList count='2000000000'>"
++            "<Enum value='a'/></CustomEnumList></Integer>"
++        ),
++        Base::Exception
++    );
++}
++
++TEST_F(RestoreLimits, linkSubHugeCount)
++{
++    auto prop = freecad_cast<App::PropertyLinkSub*>(
++        varSet->addDynamicProperty("App::PropertyLinkSub", "LinkSub")
++    );
++    ASSERT_TRUE(prop);
++    EXPECT_THROW(
++        restoreXml(*prop, "<LinkSub value='' count='2000000000'><Sub value='Edge1'/></LinkSub>"),
++        Base::Exception
++    );
++    auto xlink = freecad_cast<App::PropertyXLink*>(
++        varSet->addDynamicProperty("App::PropertyXLink", "XLink")
++    );
++    ASSERT_TRUE(xlink);
++    EXPECT_THROW(
++        restoreXml(*xlink, "<XLink name='' count='2000000000'><Sub value='Edge1'/></XLink>"),
++        Base::Exception
++    );
++}
+-- 
+2.43.0
+

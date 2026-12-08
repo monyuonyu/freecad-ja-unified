@@ -1,0 +1,106 @@
+From 800dd4db84832ec290426e90dca5a725e25734b7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:37 +0900
+Subject: [PATCH 564/567] Import: skip a DXF SPLINE whose point counts do not
+ match its points
+
+The control point count (73) and fit point count (74) sized the OCCT
+arrays even when the entity had far fewer points; 100 million made 2.4 GB
+of points at the origin. A spline whose count differs from the points it
+has is now skipped with a warning.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/drafttests/test_dxf.py | 38 ++++++++++++++++++++++++++++
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp | 19 ++++++++++++++
+ 2 files changed, 57 insertions(+)
+
+diff --git a/src/Mod/Draft/drafttests/test_dxf.py b/src/Mod/Draft/drafttests/test_dxf.py
+index e8744c22b..4f958dfc5 100644
+--- a/src/Mod/Draft/drafttests/test_dxf.py
++++ b/src/Mod/Draft/drafttests/test_dxf.py
+@@ -139,6 +139,44 @@ class DraftDXF(test_base.DraftTestCaseDoc):
+         self.doc.recompute()
+         self.assertAlmostEqual(sketch.Shape.Length, edge.Length, places=6)
+ 
++    def test_read_dxf_spline_with_huge_point_counts(self):
++        """A SPLINE whose control point count (73) or fit point count (74) is far larger
++        than the points it has is skipped with a warning, rather than making arrays of
++        that size (100 million points are 2.4 GB)"""
++        import tempfile
++        import Import
++
++        def spline(declared_poles, declared_fits, poles, fits):
++            codes = ["0", "SPLINE", "8", "0", "100", "AcDbEntity", "100", "AcDbSpline",
++                     "70", "8", "71", "3", "72", "8" if poles else "0",
++                     "73", str(declared_poles), "74", str(declared_fits)]  # fmt: skip
++            if poles:
++                for k in [0, 0, 0, 0, 1, 1, 1, 1]:
++                    codes += ["40", repr(float(k))]
++            for x, y in poles:
++                codes += ["10", repr(x), "20", repr(y), "30", "0.0"]
++            for x, y in fits:
++                codes += ["11", repr(x), "21", repr(y), "31", "0.0"]
++            return codes
++
++        square = [(0.0, 0.0), (1.0, 1.0), (2.0, 1.0), (3.0, 0.0)]
++        codes = ["0", "SECTION", "2", "ENTITIES"]
++        codes += spline(100000000, 0, square, [])
++        codes += spline(0, 100000000, [], square)
++        codes += spline(4, 0, square, [])  # a good one
++        codes += ["0", "ENDSEC", "0", "EOF"]
++        fd, path = tempfile.mkstemp(suffix=".dxf")
++        with os.fdopen(fd, "w") as f:
++            f.write("\n".join(codes) + "\n")
++        try:
++            Import.readDXF(path, self.doc.Name)
++        finally:
++            os.remove(path)
++        self.doc.recompute()
++        objs = [o for o in self.doc.Objects if hasattr(o, "Shape") and o.Shape.Edges]
++        self.assertEqual(len(objs), 1)
++        self.assertAlmostEqual(objs[0].Shape.BoundBox.XMax, 3.0, places=6)
++
+     def _read_dxf_entity_bound_box(self, entity):
+         """Import a DXF file made of the given entity records as individual shapes and
+         return the bounding box of the one shape it gives"""
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index 2fb0aa16d..87270d683 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -1124,6 +1124,16 @@ Handle(Geom_BSplineCurve) getSplineFromPolesAndKnots(struct SplineData& sd)
+         || sd.controlz.size() > numPoles || sd.weight.size() > numPoles) {
+         return nullptr;
+     }
++    // The count (group code 73) comes from the file: the arrays below are made with it, so it
++    // must match the control points that are actually there
++    if (sd.controlx.size() != numPoles) {
++        Base::Console().warning(
++            "ImpExpDxf - SPLINE says it has {} control points but has {}; skipped\n",
++            numPoles,
++            sd.controlx.size()
++        );
++        return nullptr;
++    }
+ 
+     // handle the poles
+     TColgp_Array1OfPnt occpoles(1, sd.control_points);
+@@ -1186,6 +1196,15 @@ Handle(Geom_BSplineCurve) getInterpolationSpline(struct SplineData& sd)
+     if (sd.fitx.size() > numPoints || sd.fity.size() > numPoints || sd.fitz.size() > numPoints) {
+         return nullptr;
+     }
++    // The count (group code 74) comes from the file: it must match the fit points that are there
++    if (sd.fitx.size() != numPoints) {
++        Base::Console().warning(
++            "ImpExpDxf - SPLINE says it has {} fit points but has {}; skipped\n",
++            numPoints,
++            sd.fitx.size()
++        );
++        return nullptr;
++    }
+ 
+     // handle the poles
+     Handle(TColgp_HArray1OfPnt) fitpoints = new TColgp_HArray1OfPnt(1, sd.fit_points);
+-- 
+2.43.0
+

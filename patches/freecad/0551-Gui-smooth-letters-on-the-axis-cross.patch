@@ -1,0 +1,183 @@
+From b1e719abae1f37d6438e6871775899b6abaf23f2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 02:20:37 +0900
+Subject: [PATCH 551/567] Gui: smooth letters on the axis cross
+
+The X, Y and Z were 21x27 bitmaps scaled down to 8-18 pixels without mipmaps and came out ragged,
+and their texture was sent again every frame. They are now drawn by Qt, anti-aliased, at the size
+they are shown, on whole pixels, and only redrawn when the size or colour changes. At least 10
+pixels high.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/View3DInventorViewer.cpp | 98 +++++++++++++++++++++++++++-----
+ 1 file changed, 83 insertions(+), 15 deletions(-)
+
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 949ec3869..9419f076e 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -99,7 +99,10 @@
+ #include <QKeyEvent>
+ #include <QMessageBox>
+ #include <QMimeData>
++#include <QFont>
++#include <QFontMetricsF>
+ #include <QOpenGLFramebufferObject>
++#include <QPainter>
+ #include <QOpenGLWidget>
+ #include <QScopeGuard>
+ #include <QSurfaceFormat>
+@@ -581,6 +584,11 @@ struct OverlayAxisCrossState
+         SoFaceSet* quad {nullptr};
+         int width {0};
+         int height {0};
++        // the glyph drawn by Qt at the size and in the colour it is shown (see updateAxisLetter)
++        char glyph {'X'};
++        int shownHeight {0};
++        uint32_t shownColor {0};
++        std::vector<unsigned char> pixels;
+     };
+ 
+     Letter xLetter;
+@@ -715,6 +723,9 @@ struct OverlayAxisCrossState
+         buildLetter(xLetter, XPM_WIDTH, XPM_HEIGHT);
+         buildLetter(yLetter, YPM_WIDTH, YPM_HEIGHT);
+         buildLetter(zLetter, ZPM_WIDTH, ZPM_HEIGHT);
++        xLetter.glyph = 'X';
++        yLetter.glyph = 'Y';
++        zLetter.glyph = 'Z';
+ 
+         lettersRoot->addChild(xLetter.root);
+         lettersRoot->addChild(yLetter.root);
+@@ -728,6 +739,62 @@ OverlayAxisCrossState& overlayAxisCrossState()
+     return state;
+ }
+ 
++// The colour of the letters of the axis cross (View3DInventorViewer::setAxisLetterColor)
++uint32_t axisLetterPackedColor = 0x000000FF;
++
++// Draw a letter of the axis cross with Qt, anti-aliased, at the height in pixels it is shown, so
++// that it is drawn one texel per pixel. The fixed 21x27 bitmaps scaled down to 8 to 18 pixels
++// were sampled without mipmaps and came out ragged. Only redrawn when the size or colour changes.
++void updateAxisLetter(OverlayAxisCrossState::Letter& letter, int pixelHeight, uint32_t rgba)
++{
++    if (letter.shownHeight == pixelHeight && letter.shownColor == rgba && !letter.pixels.empty()) {
++        return;
++    }
++    letter.shownHeight = pixelHeight;
++    letter.shownColor = rgba;
++
++    QFont font;
++    font.setPixelSize(std::max(pixelHeight, 1));
++    font.setBold(true);
++    font.setHintingPreference(QFont::PreferNoHinting);
++    const QFontMetricsF metrics(font);
++    const QString text(QLatin1Char(letter.glyph));
++    const QRectF bounds = metrics.tightBoundingRect(text);
++    constexpr int margin = 2;
++    const int width = static_cast<int>(std::ceil(bounds.width())) + 2 * margin;
++    const int height = static_cast<int>(std::ceil(bounds.height())) + 2 * margin;
++
++    QImage image(width, height, QImage::Format_RGBA8888_Premultiplied);
++    image.fill(Qt::transparent);
++    {
++        QPainter painter(&image);
++        painter.setRenderHint(QPainter::Antialiasing);
++        painter.setRenderHint(QPainter::TextAntialiasing);
++        painter.setFont(font);
++        painter.setPen(QColor(
++            static_cast<int>((rgba >> 24) & 0xFF),
++            static_cast<int>((rgba >> 16) & 0xFF),
++            static_cast<int>((rgba >> 8) & 0xFF)
++        ));
++        painter.drawText(QPointF(margin - bounds.left(), margin - bounds.top()), text);
++    }
++    // straight alpha and the first row at the bottom, as OpenGL takes it
++    image = flipVertically(image.convertToFormat(QImage::Format_RGBA8888));
++
++    letter.width = width;
++    letter.height = height;
++    letter.pixels.assign(image.constBits(), image.constBits() + qImageByteCount(image));
++    letter.texture->image.setValue(SbVec2s(static_cast<short>(width), static_cast<short>(height)), 4,
++                                   letter.pixels.data());
++    letter.texture->model.setValue(SoTexture2::REPLACE);
++    letter.vertices->vertex.set1Value(1, SbVec3f(static_cast<float>(width), 0.0F, 0.0F));
++    letter.vertices->vertex.set1Value(
++        2,
++        SbVec3f(static_cast<float>(width), static_cast<float>(height), 0.0F)
++    );
++    letter.vertices->vertex.set1Value(3, SbVec3f(0.0F, static_cast<float>(height), 0.0F));
++}
++
+ }  // namespace
+ 
+ /*!
+@@ -5173,6 +5240,7 @@ unsigned char View3DInventorViewer::ZPM_pixel_data[ZPM_WIDTH * ZPM_HEIGHT * ZPM_
+ void View3DInventorViewer::setAxisLetterColor(const SbColor& color)
+ {
+     unsigned packed = color.getPackedValue();
++    axisLetterPackedColor = packed;
+ 
+     auto recolor = [&](const unsigned char* mask,
+                        unsigned char* data,
+@@ -5333,7 +5401,7 @@ void View3DInventorViewer::drawAxisCross()
+     // very small or very large viewports. These values are framebuffer pixels
+     // because the letters camera is sized to the square overlay viewport.
+     constexpr float letterHeightFraction = 0.07f;
+-    constexpr float minLetterHeight = 8.0f;
++    constexpr float minLetterHeight = 10.0f;
+     constexpr float maxLetterHeight = 18.0f;
+     const float deviceScale = static_cast<float>(devicePixelRatio());
+     const float targetLetterHeight = std::clamp(
+@@ -5341,22 +5409,26 @@ void View3DInventorViewer::drawAxisCross()
+         minLetterHeight * deviceScale,
+         maxLetterHeight * deviceScale
+     );
+-    const float letterScale = targetLetterHeight / static_cast<float>(XPM_HEIGHT);
+-    overlay.xLetter.scale->scaleFactor.setValue(letterScale, letterScale, 1.0f);
+-    overlay.yLetter.scale->scaleFactor.setValue(letterScale, letterScale, 1.0f);
+-    overlay.zLetter.scale->scaleFactor.setValue(letterScale, letterScale, 1.0f);
+-
+-    auto placeLetter = [letterScale, miniViewportCenter, toMiniViewportPixel](
++    const int letterPixels = static_cast<int>(std::lround(targetLetterHeight));
++    updateAxisLetter(overlay.xLetter, letterPixels, axisLetterPackedColor);
++    updateAxisLetter(overlay.yLetter, letterPixels, axisLetterPackedColor);
++    updateAxisLetter(overlay.zLetter, letterPixels, axisLetterPackedColor);
++    overlay.xLetter.scale->scaleFactor.setValue(1.0f, 1.0f, 1.0f);
++    overlay.yLetter.scale->scaleFactor.setValue(1.0f, 1.0f, 1.0f);
++    overlay.zLetter.scale->scaleFactor.setValue(1.0f, 1.0f, 1.0f);
++
++    // on whole pixels, so that the letter's texels fall on the pixels
++    auto placeLetter = [miniViewportCenter, toMiniViewportPixel](
+                            OverlayAxisCrossState::Letter& letter,
+                            const SbVec3f& projectedEndpoint
+                        ) {
+         const SbVec2f local = toMiniViewportPixel(projectedEndpoint);
+-        const float halfLetterWidth = static_cast<float>(letter.width) * letterScale / 2.0f;
+-        const float halfLetterHeight = static_cast<float>(letter.height) * letterScale / 2.0f;
++        const float halfLetterWidth = static_cast<float>(letter.width) / 2.0f;
++        const float halfLetterHeight = static_cast<float>(letter.height) / 2.0f;
+ 
+         letter.position->translation.setValue(
+-            local[0] - miniViewportCenter - halfLetterWidth,
+-            local[1] - miniViewportCenter - halfLetterHeight,
++            std::round(local[0] - halfLetterWidth) - miniViewportCenter,
++            std::round(local[1] - halfLetterHeight) - miniViewportCenter,
+             0.0f
+         );
+     };
+@@ -5365,10 +5437,6 @@ void View3DInventorViewer::drawAxisCross()
+     placeLetter(overlay.yLetter, yLetterProjected);
+     placeLetter(overlay.zLetter, zLetterProjected);
+ 
+-    overlay.xLetter.texture->image.setValue(SbVec2s(XPM_WIDTH, XPM_HEIGHT), 4, XPM_pixel_data);
+-    overlay.yLetter.texture->image.setValue(SbVec2s(YPM_WIDTH, YPM_HEIGHT), 4, YPM_pixel_data);
+-    overlay.zLetter.texture->image.setValue(SbVec2s(ZPM_WIDTH, ZPM_HEIGHT), 4, ZPM_pixel_data);
+-
+     SbViewportRegion vp = this->getSoRenderManager()->getViewportRegion();
+     vp.setViewportPixels(origin[0], origin[1], pixelarea, pixelarea);
+ 
+-- 
+2.43.0
+

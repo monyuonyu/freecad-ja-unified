@@ -1,0 +1,305 @@
+From 434a472fd1a653c589be56a5d505fd2f1c7a4d69 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 03:11:30 +0900
+Subject: [PATCH 556/567] Part/PartDesign: refuse more than 10000 pattern
+ occurrences before allocating
+
+Polar and linear patterns accepted any Occurrences up to INT_MAX, and
+updateSpacings() grew the Spacings list to that size before anything
+checked it: Occurrences = 2147483647 allocated doubles until the OOM
+killer (FreeCADCmd reached 2 GB in 4 s). The repro of #20185 hit this from
+the GUI: it set the occurrence spin box with QSpinBox::setValue(6), which
+on Gui::UIntSpinBox is the raw value and means 2^31 + 6, and FreeCAD grew
+to ~10 GB. A typo in the spin box, an expression or a script reaches the
+same path. MultiTransform multiplied its children's counts, unchecked.
+
+Polar, linear (the product of both directions), the linear link array and
+MultiTransform's product now throw a clear error above
+PatternConstants::MaximumOccurrences (10000, the limit the circular and
+path patterns already use), and updateSpacings() does not grow the list
+for a count the pattern refuses. The occurrence spin box stops at the same
+limit. Pattern files in the local corpus (1686 FCStd) all have fewer than
+50 occurrences.
+
+Tests: TestMultiTransform.testHugeOccurrencesAreRefused and
+testHugeMultiTransformProductIsRefused (the recompute must fail within
+10 s and grow the peak RSS by less than 200 MB).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/LinearPatternExtension.cpp   | 21 +++++-
+ src/Mod/Part/App/LinearPatternExtension.h     |  2 +
+ src/Mod/Part/App/LinkArrayLinear.cpp          |  1 +
+ src/Mod/Part/App/PolarPatternExtension.cpp    | 15 +++-
+ src/Mod/Part/Gui/PatternParametersWidget.cpp  |  8 ++-
+ .../PartDesign/App/FeatureMultiTransform.cpp  | 10 +++
+ .../PartDesignTests/TestMultiTransform.py     | 72 +++++++++++++++++++
+ 7 files changed, 125 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Part/App/LinearPatternExtension.cpp b/src/Mod/Part/App/LinearPatternExtension.cpp
+index b4813504f..6614b3f03 100644
+--- a/src/Mod/Part/App/LinearPatternExtension.cpp
++++ b/src/Mod/Part/App/LinearPatternExtension.cpp
+@@ -40,6 +40,7 @@
+ #include <Mod/Part/App/Part2DObject.h>
+ #include <App/DocumentObject.h>
+ #include "PartFeature.h"
++#include "PatternConstants.h"
+ 
+ using namespace Part;
+ 
+@@ -527,6 +528,16 @@ gp_Dir LinearPatternExtension::getDirectionFromProperty(const App::PropertyLinkS
+     return Base::convertTo<gp_Vec>(dir);
+ }
+ 
++void LinearPatternExtension::checkOccurrenceLimit(long occurrences, long occurrences2)
++{
++    if (static_cast<long long>(occurrences) * occurrences2 > PatternConstants::MaximumOccurrences) {
++        throw Base::ValueError(
++            "Linear pattern has more than " + std::to_string(PatternConstants::MaximumOccurrences)
++            + " occurrences"
++        );
++    }
++}
++
+ void LinearPatternExtension::updateSpacings()
+ {
+     updateSpacings(LinearPatternDirection::First);
+@@ -541,9 +552,14 @@ void LinearPatternExtension::updateSpacings(LinearPatternDirection dir)
+     App::PropertyLength& offsetProp = isSecondDir ? Offset2 : Offset;
+     const App::PropertyIntegerConstraint& occurrencesProp = isSecondDir ? Occurrences2 : Occurrences;
+ 
++    // Grow the list only for a count that calculateTransformations() accepts: a huge count
++    // (a typo, or a spin box written with its raw value) allocated gigabytes here.
++    const long occurrences = occurrencesProp.getValue();
++    if (occurrences < 1 || occurrences > PatternConstants::MaximumOccurrences) {
++        return;
++    }
+     std::vector<double> spacings = spacingsProp.getValues();
+-    size_t targetCount = occurrencesProp.getValue()
+-        - 1;  // 1 less spacing than there are occurrences.
++    size_t targetCount = occurrences - 1;  // 1 less spacing than there are occurrences.
+ 
+     for (auto& spacing : spacings) {
+         if (spacing == offsetProp.getValue()) {
+@@ -596,6 +612,7 @@ const std::list<gp_Trsf> LinearPatternExtension::calculateTransformations()
+     if (occurrences < 1 || occurrences2 < 1) {
+         throw Base::ValueError("At least one occurrence required");
+     }
++    checkOccurrenceLimit(occurrences, occurrences2);
+ 
+     if (occurrences == 1 && occurrences2 == 1) {
+         return {gp_Trsf()};
+diff --git a/src/Mod/Part/App/LinearPatternExtension.h b/src/Mod/Part/App/LinearPatternExtension.h
+index 6392b5612..bbd0849ec 100644
+--- a/src/Mod/Part/App/LinearPatternExtension.h
++++ b/src/Mod/Part/App/LinearPatternExtension.h
+@@ -106,6 +106,8 @@ public:
+     void syncLengthAndOffset(LinearPatternDirection dir);
+ 
+     void updateSpacings();
++    /// Throws when the pattern would have more than PatternConstants::MaximumOccurrences.
++    static void checkOccurrenceLimit(long occurrences, long occurrences2);
+     void updateSpacings(LinearPatternDirection dir);
+ 
+     short extensionMustExecute() override;
+diff --git a/src/Mod/Part/App/LinkArrayLinear.cpp b/src/Mod/Part/App/LinkArrayLinear.cpp
+index 4cc3ab9ae..acc011a80 100644
+--- a/src/Mod/Part/App/LinkArrayLinear.cpp
++++ b/src/Mod/Part/App/LinkArrayLinear.cpp
+@@ -252,6 +252,7 @@ std::vector<Base::Placement> LinkArrayLinear::getElementPlacements()
+     if (occurrences < 1 || occurrences2 < 1) {
+         throw Base::ValueError("At least one occurrence required");
+     }
++    checkOccurrenceLimit(occurrences, occurrences2);
+ 
+     updateSpacings();
+ 
+diff --git a/src/Mod/Part/App/PolarPatternExtension.cpp b/src/Mod/Part/App/PolarPatternExtension.cpp
+index 2ac7b390f..853e1dab8 100644
+--- a/src/Mod/Part/App/PolarPatternExtension.cpp
++++ b/src/Mod/Part/App/PolarPatternExtension.cpp
+@@ -40,6 +40,7 @@
+ #include <Mod/Part/App/Part2DObject.h>
+ #include <App/DocumentObject.h>
+ #include "PartFeature.h"
++#include "PatternConstants.h"
+ 
+ using namespace Part;
+ 
+@@ -133,6 +134,12 @@ const std::list<gp_Trsf> PolarPatternExtension::calculateTransformations() const
+     if (occurrences < 1) {
+         throw Base::ValueError("At least one occurrence required");
+     }
++    if (occurrences > PatternConstants::MaximumOccurrences) {
++        throw Base::ValueError(
++            "Polar pattern has more than " + std::to_string(PatternConstants::MaximumOccurrences)
++            + " occurrences"
++        );
++    }
+ 
+     if (occurrences == 1) {
+         return {gp_Trsf()};
+@@ -333,8 +340,14 @@ void PolarPatternExtension::setReadWriteStatusForMode(PolarPatternMode mode)
+ 
+ void PolarPatternExtension::updateSpacings()
+ {
++    // Grow the list only for a count that calculateTransformations() accepts: a huge count
++    // (a typo, or a spin box written with its raw value) allocated gigabytes here.
++    const long occurrences = Occurrences.getValue();
++    if (occurrences < 1 || occurrences > PatternConstants::MaximumOccurrences) {
++        return;
++    }
+     std::vector<double> spacings = Spacings.getValues();
+-    size_t targetCount = Occurrences.getValue() - 1;
++    size_t targetCount = occurrences - 1;
+ 
+     for (auto& spacing : spacings) {
+         if (spacing == Offset.getValue()) {
+diff --git a/src/Mod/Part/Gui/PatternParametersWidget.cpp b/src/Mod/Part/Gui/PatternParametersWidget.cpp
+index 62776a1a7..2c2ecf4bb 100644
+--- a/src/Mod/Part/Gui/PatternParametersWidget.cpp
++++ b/src/Mod/Part/Gui/PatternParametersWidget.cpp
+@@ -21,6 +21,8 @@
+  *                                                                          *
+  ***************************************************************************/
+ 
++#include <algorithm>
++
+ #include <QDebug>
+ #include <QTimer>
+ #include <QHBoxLayout>
+@@ -43,6 +45,7 @@
+ #include <Gui/SpinBox.h>
+ #include <Gui/BitmapFactory.h>
+ #include <Base/Console.h>
++#include <Mod/Part/App/PatternConstants.h>
+ 
+ using namespace PartGui;
+ 
+@@ -177,7 +180,10 @@ void PatternParametersWidget::bindProperties(
+ 
+     ui->spinOccurrences->bind(*m_occurrencesProp);
+     ui->spinOccurrences->blockSignals(true);
+-    ui->spinOccurrences->setMaximum(m_occurrencesProp->getMaximum());
++    // the property allows INT_MAX, but a pattern refuses more than MaximumOccurrences
++    ui->spinOccurrences->setMaximum(static_cast<unsigned>(
++        std::min<long>(m_occurrencesProp->getMaximum(), Part::PatternConstants::MaximumOccurrences)
++    ));
+     ui->spinOccurrences->setMinimum(m_occurrencesProp->getMinimum());
+     ui->spinOccurrences->blockSignals(false);
+ 
+diff --git a/src/Mod/PartDesign/App/FeatureMultiTransform.cpp b/src/Mod/PartDesign/App/FeatureMultiTransform.cpp
+index 1a71dd7e2..4b680543c 100644
+--- a/src/Mod/PartDesign/App/FeatureMultiTransform.cpp
++++ b/src/Mod/PartDesign/App/FeatureMultiTransform.cpp
+@@ -31,6 +31,7 @@
+ #include "FeatureMultiTransform.h"
+ #include "FeatureAddSub.h"
+ #include "FeatureScaled.h"
++#include <Mod/Part/App/PatternConstants.h>
+ 
+ 
+ using namespace PartDesign;
+@@ -105,6 +106,15 @@ const std::list<gp_Trsf> MultiTransform::getTransformations(
+         }
+ 
+         std::list<gp_Trsf> newTransformations = transFeature->getTransformations(originals);
++        // Each child is limited, but their product is not: check it before building it.
++        if (!result.empty() && !transFeature->is<PartDesign::Scaled>()
++            && result.size() * newTransformations.size()
++                > static_cast<std::size_t>(Part::PatternConstants::MaximumOccurrences)) {
++            throw Base::ValueError(
++                "MultiTransform has more than "
++                + std::to_string(Part::PatternConstants::MaximumOccurrences) + " occurrences"
++            );
++        }
+         // Computing transformations can update derived helper properties such as Spacings and
+         // Offset. The helper is not executed independently, so do not let those updates schedule
+         // the parent MultiTransform for a second document recompute pass.
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestMultiTransform.py b/src/Mod/PartDesign/PartDesignTests/TestMultiTransform.py
+index 95d59cf84..27dd6a1e7 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestMultiTransform.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestMultiTransform.py
+@@ -144,6 +144,78 @@ class TestMultiTransform(unittest.TestCase):
+         self.assertAlmostEqual(abs(Body.Shape.Volume), volume, 6)
+         self.assertAlmostEqual(abs(Link.Shape.Volume), volume, 6)
+ 
++    def _patternedHoleBody(self):
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        box.Length = box.Width = 40
++        box.Height = 5
++        hole = body.newObject("PartDesign::SubtractiveCylinder", "Hole")
++        hole.Radius = 2
++        hole.Height = 20
++        hole.AttachmentOffset = App.Placement(App.Vector(15, 0, -5), App.Rotation())
++        self.Doc.recompute()
++        return body, hole
++
++    def _assertRecomputeRefused(self, feature):
++        """Recompute and check that the feature fails at once, without allocating per occurrence."""
++        import resource
++        import time
++
++        before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++        start = time.monotonic()
++        self.Doc.recompute()
++        elapsed = time.monotonic() - start
++        grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before  # KiB on Linux
++        self.assertIn("Invalid", feature.State)
++        self.assertLess(elapsed, 10.0)
++        self.assertLess(grown, 200 * 1024)
++
++    def testHugeOccurrencesAreRefused(self):
++        """A huge occurrence count used to fill memory until the OOM killer (issue #20185's
++        repro wrote the spin box's raw value, 2^31 + 6, into Occurrences). It is now an error."""
++        body, hole = self._patternedHoleBody()
++        huge = 2**31 - 1
++        polar = body.newObject("PartDesign::PolarPattern", "Polar")
++        polar.Originals = [hole]
++        polar.Axis = (body.Origin.OriginFeatures[2], [""])
++        polar.Occurrences = huge
++        self._assertRecomputeRefused(polar)
++        self.assertLess(len(polar.Spacings), 100)
++        polar.Occurrences = 3
++        self.Doc.recompute()
++        self.assertNotIn("Invalid", polar.State)
++
++        linear = body.newObject("PartDesign::LinearPattern", "Linear")
++        linear.Originals = [hole]
++        linear.Direction = (body.Origin.OriginFeatures[0], [""])
++        linear.Length = 10
++        linear.Occurrences = huge
++        self._assertRecomputeRefused(linear)
++        # each direction is small, but the grid is not
++        linear.Occurrences = 200
++        linear.Occurrences2 = 200
++        self._assertRecomputeRefused(linear)
++
++    def testHugeMultiTransformProductIsRefused(self):
++        body, hole = self._patternedHoleBody()
++        polar = body.newObject("PartDesign::PolarPattern", "Polar")
++        linear = body.newObject("PartDesign::LinearPattern", "Linear")
++        mt = body.newObject("PartDesign::MultiTransform", "MultiTransform")
++        mt.Originals = [hole]
++        mt.Transformations = [polar, linear]
++        polar.Axis = (body.Origin.OriginFeatures[2], [""])
++        linear.Direction = (body.Origin.OriginFeatures[0], [""])
++        polar.Occurrences = 2**31 - 1
++        self._assertRecomputeRefused(mt)
++        # each child is within the limit, their product is not
++        polar.Occurrences = 200
++        linear.Occurrences = 200
++        self._assertRecomputeRefused(mt)
++        polar.Occurrences = 3
++        linear.Occurrences = 2
++        self.Doc.recompute()
++        self.assertNotIn("Invalid", mt.State)
++
+     def testMultiTransformBody(self):
+         pass
+         # TODO:  Someone who understands the second mode added to transform needs to
+-- 
+2.43.0
+

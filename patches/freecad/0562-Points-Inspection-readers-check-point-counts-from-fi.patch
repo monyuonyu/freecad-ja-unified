@@ -1,0 +1,509 @@
+From 396e1284d3a87dd30e6164f5df8cf6fc64341658 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:37 +0900
+Subject: [PATCH 562/567] Points, Inspection: readers check point counts from
+ files
+
+- PCD binary_compressed: the compressed size must fit in the file and the
+  uncompressed size must be possible for LZF (each up to 4 GB was
+  allocated and zero-filled before)
+- PLY and PCD: the point count of the header must fit in the rest of the
+  file before the data matrix is made (binary and ascii); ascii files use
+  the rows that are actually there instead of adding points made of
+  uninitialized memory
+- the point kernel and the grey value, normal, curvature and distance
+  lists of a project file check their counts and fail on short data
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Inspection/App/InspectionFeature.cpp |   2 +
+ src/Mod/Points/App/Points.cpp                |   7 +-
+ src/Mod/Points/App/PointsAlgos.cpp           | 106 ++++++++++--
+ src/Mod/Points/App/PointsAlgos.h             |   6 +-
+ src/Mod/Points/App/Properties.cpp            |   6 +
+ tests/src/Mod/Points/App/Points.cpp          | 166 +++++++++++++++++++
+ 6 files changed, 279 insertions(+), 14 deletions(-)
+
+diff --git a/src/Mod/Inspection/App/InspectionFeature.cpp b/src/Mod/Inspection/App/InspectionFeature.cpp
+index 7dab37af7..f384c4740 100644
+--- a/src/Mod/Inspection/App/InspectionFeature.cpp
++++ b/src/Mod/Inspection/App/InspectionFeature.cpp
+@@ -671,10 +671,12 @@ void PropertyDistanceList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, sizeof(float), "a distance list");
+     std::vector<float> values(uCt);
+     for (float& it : values) {
+         str >> it;
+     }
++    str.checkComplete("a distance list");
+     setValues(values);
+ }
+ 
+diff --git a/src/Mod/Points/App/Points.cpp b/src/Mod/Points/App/Points.cpp
+index e21e1020a..6430b1e29 100644
+--- a/src/Mod/Points/App/Points.cpp
++++ b/src/Mod/Points/App/Points.cpp
+@@ -229,14 +229,17 @@ void PointKernel::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
+-    _Points.resize(uCt);
++    str.checkCount(uCt, 3 * sizeof(float), "a point cloud");
++    std::vector<value_type> points(uCt);
+     for (unsigned long i = 0; i < uCt; i++) {
+         float x {};
+         float y {};
+         float z {};
+         str >> x >> y >> z;
+-        _Points[i].Set(x, y, z);
++        points[i].Set(x, y, z);
+     }
++    str.checkComplete("a point cloud");
++    _Points.swap(points);
+ }
+ 
+ void PointKernel::save(const char* file) const
+diff --git a/src/Mod/Points/App/PointsAlgos.cpp b/src/Mod/Points/App/PointsAlgos.cpp
+index 1d0529307..98fb3b047 100644
+--- a/src/Mod/Points/App/PointsAlgos.cpp
++++ b/src/Mod/Points/App/PointsAlgos.cpp
+@@ -27,6 +27,8 @@
+ #ifdef FC_OS_LINUX
+ # include <unistd.h>
+ #endif
++#include <algorithm>
++#include <limits>
+ #include <memory>
+ #include <sstream>
+ 
+@@ -557,6 +559,42 @@ unsigned int lzfDecompress(
+ }  // namespace Points
+ // NOLINTEND
+ 
++namespace
++{
++// The number of points comes from the file header: make sure that the points, of at least
++// bytesPerPoint bytes each, fit in the rest of the file before the data matrix is made.
++void checkPointCount(std::istream& inp, std::size_t numPoints, std::size_t bytesPerPoint)
++{
++    if (numPoints > std::size_t(std::numeric_limits<Eigen::Index>::max())) {
++        throw Base::BadFormatError("The header gives an impossible number of points");
++    }
++    const int64_t left = Base::remainingBytes(inp);
++    bytesPerPoint = std::max<std::size_t>(bytesPerPoint, 1);
++    if (left >= 0 && numPoints > std::size_t(left) / bytesPerPoint) {
++        throw Base::BadFormatError(
++            "The header says the file has " + std::to_string(numPoints)
++            + " points, but the rest of the file can hold at most "
++            + std::to_string(std::size_t(left) / bytesPerPoint)
++        );
++    }
++}
++
++std::size_t sumOfSizes(const std::vector<int>& sizes)
++{
++    std::size_t sum = 0;
++    for (int size : sizes) {
++        sum += static_cast<std::size_t>(std::max(size, 0));
++    }
++    return sum;
++}
++
++// An ascii number takes at least a digit and a separator
++std::size_t minAsciiRowSize(std::size_t numFields)
++{
++    return 2 * std::max<std::size_t>(numFields, 1);
++}
++}  // namespace
++
+ PlyReader::PlyReader() = default;
+ 
+ void PlyReader::read(const std::string& filename)
+@@ -571,14 +609,21 @@ void PlyReader::read(const std::string& filename)
+     std::vector<std::string> types;
+     std::vector<int> sizes;
+     std::size_t offset = 0;
+-    Eigen::Index numPoints = Eigen::Index(readHeader(inp, format, offset, fields, types, sizes));
+-
+-    this->width = numPoints;
+-    this->height = 1;
++    const std::size_t headerPoints = readHeader(inp, format, offset, fields, types, sizes);
++    checkPointCount(
++        inp,
++        headerPoints,
++        format == "ascii" ? minAsciiRowSize(fields.size()) : sumOfSizes(sizes)
++    );
++    Eigen::Index numPoints = Eigen::Index(headerPoints);
+ 
+     Eigen::MatrixXd data(numPoints, fields.size());
+     if (format == "ascii") {
+-        readAscii(inp, offset, data);
++        // use only the rows that are in the file
++        numPoints = readAscii(inp, offset, data);
++        if (numPoints < data.rows()) {
++            data.conservativeResize(numPoints, Eigen::NoChange);
++        }
+     }
+     else if (format == "binary_little_endian") {
+         readBinary(false, inp, offset, types, sizes, data);
+@@ -587,6 +632,9 @@ void PlyReader::read(const std::string& filename)
+         readBinary(true, inp, offset, types, sizes, data);
+     }
+ 
++    this->width = numPoints;
++    this->height = 1;
++
+     std::vector<std::string>::iterator it;
+     Eigen::Index max_size = std::numeric_limits<Eigen::Index>::max();
+ 
+@@ -905,7 +953,7 @@ std::size_t PlyReader::readHeader(
+     return numPoints;
+ }
+ 
+-void PlyReader::readAscii(std::istream& inp, std::size_t offset, Eigen::MatrixXd& data)
++Eigen::Index PlyReader::readAscii(std::istream& inp, std::size_t offset, Eigen::MatrixXd& data)
+ {
+     std::string line;
+     Eigen::Index row = 0;
+@@ -936,6 +984,7 @@ void PlyReader::readAscii(std::istream& inp, std::size_t offset, Eigen::MatrixXd
+ 
+         ++row;
+     }
++    return row;
+ }
+ 
+ void PlyReader::readBinary(
+@@ -1054,13 +1103,25 @@ void PcdReader::read(const std::string& filename)
+     std::vector<std::string> fields;
+     std::vector<std::string> types;
+     std::vector<int> sizes;
+-    Eigen::Index numPoints = Eigen::Index(readHeader(inp, format, fields, types, sizes));
++    const std::size_t headerPoints = readHeader(inp, format, fields, types, sizes);
++    Eigen::Index numPoints = Eigen::Index(headerPoints);
+ 
+-    Eigen::MatrixXd data(numPoints, fields.size());
++    Eigen::MatrixXd data;
+     if (format == "ascii") {
+-        readAscii(inp, data);
++        checkPointCount(inp, headerPoints, minAsciiRowSize(fields.size()));
++        data.resize(numPoints, Eigen::Index(fields.size()));
++        // use only the rows that are in the file
++        Eigen::Index rows = readAscii(inp, data);
++        if (rows < numPoints) {
++            data.conservativeResize(rows, Eigen::NoChange);
++            numPoints = rows;
++            this->width = rows;
++            this->height = 1;
++        }
+     }
+     else if (format == "binary") {
++        checkPointCount(inp, headerPoints, sumOfSizes(sizes));
++        data.resize(numPoints, Eigen::Index(fields.size()));
+         readBinary(false, inp, types, sizes, data);
+     }
+     else if (format == "binary_compressed") {
+@@ -1069,8 +1130,30 @@ void PcdReader::read(const std::string& filename)
+         Base::InputStream str(inp);
+         str >> c >> u;
+ 
++        // Both sizes come from the file. The compressed data must be in the file, LZF makes at
++        // most about 88 bytes from 3, and the points must fit in the uncompressed data.
++        str.checkCount(c, 1, "the compressed PCD data");
++        constexpr uint64_t maxLzfRatio = 90;
++        if (uint64_t(u) > uint64_t(c) * maxLzfRatio + 1024) {
++            throw Base::BadFormatError(
++                "The PCD file says " + std::to_string(c) + " compressed bytes make "
++                + std::to_string(u) + " bytes, which is impossible"
++            );
++        }
++        const std::size_t pointSize = std::max<std::size_t>(sumOfSizes(sizes), 1);
++        if (headerPoints > u / pointSize) {
++            throw Base::BadFormatError(
++                "The PCD header says the file has " + std::to_string(headerPoints)
++                + " points, but the data holds at most " + std::to_string(u / pointSize)
++            );
++        }
++        data.resize(numPoints, Eigen::Index(fields.size()));
++
+         std::vector<char> compressed(c);
+         inp.read(compressed.data(), c);
++        if (std::size_t(inp.gcount()) != c) {
++            throw Base::BadFormatError("The compressed PCD data ends early");
++        }
+         std::vector<char> uncompressed(u);
+         if (lzfDecompress(compressed.data(), c, uncompressed.data(), u) == u) {
+             DataStreambuf ibuf(uncompressed);
+@@ -1082,6 +1165,8 @@ void PcdReader::read(const std::string& filename)
+             throw Base::BadFormatError("Failed to decompress binary data");
+         }
+     }
++    // an unknown data format reads nothing
++    numPoints = data.rows();
+ 
+     std::vector<std::string>::iterator it;
+     Eigen::Index max_size = std::numeric_limits<Eigen::Index>::max();
+@@ -1278,7 +1363,7 @@ std::size_t PcdReader::readHeader(
+     return points;
+ }
+ 
+-void PcdReader::readAscii(std::istream& inp, Eigen::MatrixXd& data)
++Eigen::Index PcdReader::readAscii(std::istream& inp, Eigen::MatrixXd& data)
+ {
+     std::string line;
+     Eigen::Index row = 0;
+@@ -1304,6 +1389,7 @@ void PcdReader::readAscii(std::istream& inp, Eigen::MatrixXd& data)
+ 
+         ++row;
+     }
++    return row;
+ }
+ 
+ void PcdReader::readBinary(
+diff --git a/src/Mod/Points/App/PointsAlgos.h b/src/Mod/Points/App/PointsAlgos.h
+index 9ed37e09d..7d351ee47 100644
+--- a/src/Mod/Points/App/PointsAlgos.h
++++ b/src/Mod/Points/App/PointsAlgos.h
+@@ -104,7 +104,8 @@ private:
+         std::vector<std::string>& types,
+         std::vector<int>& sizes
+     );
+-    void readAscii(std::istream&, std::size_t offset, Eigen::MatrixXd& data);
++    /// reads at most data.rows() rows and returns the number of rows read
++    Eigen::Index readAscii(std::istream&, std::size_t offset, Eigen::MatrixXd& data);
+     void readBinary(
+         bool swapByteOrder,
+         std::istream&,
+@@ -129,7 +130,8 @@ private:
+         std::vector<std::string>& types,
+         std::vector<int>& sizes
+     );
+-    void readAscii(std::istream&, Eigen::MatrixXd& data);
++    /// reads at most data.rows() rows and returns the number of rows read
++    Eigen::Index readAscii(std::istream&, Eigen::MatrixXd& data);
+     void readBinary(
+         bool transpose,
+         std::istream&,
+diff --git a/src/Mod/Points/App/Properties.cpp b/src/Mod/Points/App/Properties.cpp
+index d8901589c..a185d69fe 100644
+--- a/src/Mod/Points/App/Properties.cpp
++++ b/src/Mod/Points/App/Properties.cpp
+@@ -160,10 +160,12 @@ void PropertyGreyValueList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, sizeof(float), "a grey value list");
+     std::vector<float> values(uCt);
+     for (float& value : values) {
+         str >> value;
+     }
++    str.checkComplete("a grey value list");
+     setValues(values);
+ }
+ 
+@@ -332,10 +334,12 @@ void PropertyNormalList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, 3 * sizeof(float), "a normal list");
+     std::vector<Base::Vector3f> values(uCt);
+     for (auto& value : values) {
+         str >> value.x >> value.y >> value.z;
+     }
++    str.checkComplete("a normal list");
+     setValues(values);
+ }
+ 
+@@ -607,12 +611,14 @@ void PropertyCurvatureList::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    str.checkCount(uCt, 8 * sizeof(float), "a curvature list");
+     std::vector<CurvatureInfo> values(uCt);
+     for (auto& value : values) {
+         str >> value.fMaxCurvature >> value.fMinCurvature;
+         str >> value.cMaxCurvDir.x >> value.cMaxCurvDir.y >> value.cMaxCurvDir.z;
+         str >> value.cMinCurvDir.x >> value.cMinCurvDir.y >> value.cMinCurvDir.z;
+     }
++    str.checkComplete("a curvature list");
+ 
+     setValues(values);
+ }
+diff --git a/tests/src/Mod/Points/App/Points.cpp b/tests/src/Mod/Points/App/Points.cpp
+index a3948c0c5..e02bb496f 100644
+--- a/tests/src/Mod/Points/App/Points.cpp
++++ b/tests/src/Mod/Points/App/Points.cpp
+@@ -241,3 +241,169 @@ TEST_F(PointsTest, TestPCDStructured)
+     EXPECT_EQ(reader.getHeight(), 2);
+ }
+ // NOLINTEND(cppcoreguidelines-*,readability-*)
++
++// ----------------------------------------------------------------------------
++// Counts read from a damaged file must make a clean error, not a huge allocation
++
++#include <Base/Exception.h>
++#include <Base/Reader.h>
++#include <Mod/Points/App/Properties.h>
++#include <fstream>
++#include <sstream>
++#ifdef FC_OS_LINUX
++# include <sys/resource.h>
++#endif
++
++namespace
++{
++long peakMemoryMB()
++{
++#ifdef FC_OS_LINUX
++    rusage usage {};
++    getrusage(RUSAGE_SELF, &usage);
++    return usage.ru_maxrss / 1024;
++#else
++    return 0;
++#endif
++}
++
++class PeakMemoryGuard
++{
++public:
++    PeakMemoryGuard()
++        : before(peakMemoryMB())
++    {}
++    ~PeakMemoryGuard()
++    {
++        EXPECT_LT(peakMemoryMB() - before, 200);
++    }
++
++private:
++    long before;
++};
++
++void writeFile(const std::string& name, const std::string& data)
++{
++    std::ofstream out(name, std::ios::binary);
++    out << data;
++}
++
++const char* pcdHeader(const char* points, const char* format)
++{
++    static std::string header;
++    header = std::string(
++                 "# .PCD v0.7\nVERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
++                 "WIDTH "
++             )
++        + points + "\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS " + points + "\nDATA " + format
++        + "\n";
++    return header.c_str();
++}
++
++void restoreDocFile(Base::Persistence& prop, const std::string& data)
++{
++    std::istringstream file(data);
++    Base::Reader reader(file, "Data.bin", 1);
++    prop.RestoreDocFile(reader);
++}
++
++std::string countOnly(uint32_t count)
++{
++    return std::string(reinterpret_cast<const char*>(&count), sizeof(count)) + "abc";
++}
++}  // namespace
++
++TEST_F(PointsTest, pcdCompressedHugeSizes)
++{
++    PeakMemoryGuard guard;
++    std::string name = getFileName();
++    writeFile(name, std::string(pcdHeader("1", "binary_compressed")) + std::string(8, '\xff'));
++    Points::PcdReader reader;
++    EXPECT_THROW(reader.read(name), Base::BadFormatError);
++}
++
++TEST_F(PointsTest, pcdAsciiHugePointCount)
++{
++    PeakMemoryGuard guard;
++    std::string name = getFileName();
++    writeFile(name, std::string(pcdHeader("100000000", "ascii")) + "1 2 3\n");
++    Points::PcdReader reader;
++    EXPECT_THROW(reader.read(name), Base::BadFormatError);
++}
++
++TEST_F(PointsTest, pcdAsciiUsesTheRowsThatAreThere)
++{
++    std::string name = getFileName();
++    // the header says 4 points, the file has 2: no made up points
++    writeFile(name, std::string(pcdHeader("4", "ascii")) + "1 2 3\n4 5 6\n" + std::string(40, '\n'));
++    Points::PcdReader reader;
++    reader.read(name);
++    EXPECT_EQ(reader.getPoints().size(), 2);
++    EXPECT_EQ(reader.getPoints().getPoint(1), Base::Vector3d(4, 5, 6));
++}
++
++TEST_F(PointsTest, pcdBinaryHugePointCount)
++{
++    PeakMemoryGuard guard;
++    std::string name = getFileName();
++    writeFile(name, std::string(pcdHeader("100000000", "binary")) + std::string(12, '\0'));
++    Points::PcdReader reader;
++    EXPECT_THROW(reader.read(name), Base::BadFormatError);
++}
++
++TEST_F(PointsTest, plyAsciiHugePointCount)
++{
++    PeakMemoryGuard guard;
++    std::string name = getFileName();
++    writeFile(
++        name,
++        "ply\nformat ascii 1.0\nelement vertex 100000000\nproperty float x\nproperty float y\n"
++        "property float z\nend_header\n1 2 3\n"
++    );
++    Points::PlyReader reader;
++    EXPECT_THROW(reader.read(name), Base::BadFormatError);
++}
++
++TEST_F(PointsTest, plyAsciiUsesTheRowsThatAreThere)
++{
++    std::string name = getFileName();
++    writeFile(
++        name,
++        "ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\n"
++        "property float z\nend_header\n1 2 3\n4 5 6\n" + std::string(40, '\n')
++    );
++    Points::PlyReader reader;
++    reader.read(name);
++    EXPECT_EQ(reader.getPoints().size(), 2);
++    EXPECT_EQ(reader.getWidth(), 2);
++}
++
++TEST_F(PointsTest, plyBinaryHugePointCount)
++{
++    PeakMemoryGuard guard;
++    std::string name = getFileName();
++    writeFile(
++        name,
++        "ply\nformat binary_little_endian 1.0\nelement vertex 100000000\nproperty float x\n"
++        "property float y\nproperty float z\nend_header\n"
++    );
++    Points::PlyReader reader;
++    EXPECT_THROW(reader.read(name), Base::BadFormatError);
++}
++
++TEST_F(PointsTest, restoreHugeCounts)
++{
++    PeakMemoryGuard guard;
++    Points::PointKernel kernel;
++    std::istringstream file(countOnly(200000000));
++    Base::Reader reader(file, "Points.bin", 1);
++    EXPECT_THROW(kernel.RestoreDocFile(reader), Base::BadFormatError);
++    EXPECT_EQ(kernel.size(), 0);
++
++    Points::PropertyGreyValueList grey;
++    EXPECT_THROW(restoreDocFile(grey, countOnly(0xFFFFFFFF)), Base::BadFormatError);
++    Points::PropertyNormalList normals;
++    EXPECT_THROW(restoreDocFile(normals, countOnly(200000000)), Base::BadFormatError);
++    Points::PropertyCurvatureList curvatures;
++    EXPECT_THROW(restoreDocFile(curvatures, countOnly(100000000)), Base::BadFormatError);
++}
+-- 
+2.43.0
+

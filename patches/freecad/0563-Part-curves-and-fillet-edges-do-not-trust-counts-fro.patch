@@ -1,0 +1,236 @@
+From bf70c67de2368715ea4b1db4b30d1418a5215971 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:37 +0900
+Subject: [PATCH 563/567] Part: curves and fillet edges do not trust counts
+ from damaged files
+
+GeomBSplineCurve::Restore made OCCT arrays of PolesCount and KnotsCount
+before reading any pole; OCCT constructs every gp_Pnt, so a count of 100
+million wrote 2.4 GB. The poles and knots are now read first and the
+arrays made from what was read. A Bezier curve's PolesCount is limited to
+MaxDegree + 1. PropertyFilletEdges checks its count against its file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/Geometry.cpp                | 51 ++++++++-----
+ src/Mod/Part/App/PropertyTopoShape.cpp       |  3 +
+ tests/src/Mod/Part/App/Geometry.cpp          | 75 ++++++++++++++++++++
+ tests/src/Mod/Part/App/PropertyTopoShape.cpp | 17 +++++
+ 4 files changed, 130 insertions(+), 16 deletions(-)
+
+diff --git a/src/Mod/Part/App/Geometry.cpp b/src/Mod/Part/App/Geometry.cpp
+index abe7034d4..0ef78f481 100644
+--- a/src/Mod/Part/App/Geometry.cpp
++++ b/src/Mod/Part/App/Geometry.cpp
+@@ -1340,7 +1340,10 @@ void GeomBezierCurve::Restore(Base::XMLReader& reader)
+ 
+     reader.readElement("BezierCurve");
+     // get the value of my attribute
+-    int polescount = reader.getAttribute<long>("PolesCount");
++    // A Bezier curve has at most MaxDegree + 1 poles: a larger count is a damaged file
++    const int polescount = static_cast<int>(
++        reader.getCountAttribute("PolesCount", Geom_BezierCurve::MaxDegree() + 1)
++    );
+ 
+     TColgp_Array1OfPnt poleArray(1, polescount);
+     TColStd_Array1OfReal weightArray(1, polescount);
+@@ -2148,8 +2151,8 @@ void GeomBSplineCurve::Restore(Base::XMLReader& reader)
+ 
+     reader.readElement("BSplineCurve");
+     // get the value of my attribute
+-    int polescount = reader.getAttribute<long>("PolesCount");
+-    int knotscount = reader.getAttribute<long>("KnotsCount");
++    const std::size_t polescount = reader.getCountAttribute("PolesCount");
++    const std::size_t knotscount = reader.getCountAttribute("KnotsCount");
+     int degree = reader.getAttribute<long>("Degree");
+     bool isperiodic = reader.getAttribute<bool>("IsPeriodic");
+ 
+@@ -2158,30 +2161,46 @@ void GeomBSplineCurve::Restore(Base::XMLReader& reader)
+     // Base::asBoolean(periodic),
+     // Base::asBoolean(CheckRational));
+ 
+-    TColgp_Array1OfPnt p(1, polescount);
+-    TColStd_Array1OfReal w(1, polescount);
+-    TColStd_Array1OfReal k(1, knotscount);
+-    TColStd_Array1OfInteger m(1, knotscount);
+-
+-    for (int i = 1; i <= polescount; i++) {
++    // The counts come from the file: read the poles and knots first and make the OCCT arrays
++    // (which construct every point) only from what was actually read
++    std::vector<gp_Pnt> poles;
++    std::vector<double> weights;
++    poles.reserve(Base::XMLReader::reserveHint(polescount));
++    weights.reserve(Base::XMLReader::reserveHint(polescount));
++    for (std::size_t i = 0; i < polescount; i++) {
+         reader.readElement("Pole");
+         double X = reader.getAttribute<double>("X");
+         double Y = reader.getAttribute<double>("Y");
+         double Z = reader.getAttribute<double>("Z");
+         double W = reader.getAttribute<double>("Weight");
+-        p.SetValue(i, gp_Pnt(X, Y, Z));
+-        w.SetValue(i, W);
++        poles.emplace_back(X, Y, Z);
++        weights.push_back(W);
+     }
+ 
+-    for (int i = 1; i <= knotscount; i++) {
++    std::vector<double> knots;
++    std::vector<int> mults;
++    knots.reserve(Base::XMLReader::reserveHint(knotscount));
++    mults.reserve(Base::XMLReader::reserveHint(knotscount));
++    for (std::size_t i = 0; i < knotscount; i++) {
+         reader.readElement("Knot");
+-        double val = reader.getAttribute<double>("Value");
+-        Standard_Integer mult = reader.getAttribute<long>("Mult");
+-        k.SetValue(i, val);
+-        m.SetValue(i, mult);
++        knots.push_back(reader.getAttribute<double>("Value"));
++        mults.push_back(static_cast<int>(reader.getAttribute<long>("Mult")));
+     }
+ 
+     reader.readEndElement("BSplineCurve");
++
++    TColgp_Array1OfPnt p(1, static_cast<int>(poles.size()));
++    TColStd_Array1OfReal w(1, static_cast<int>(weights.size()));
++    TColStd_Array1OfReal k(1, static_cast<int>(knots.size()));
++    TColStd_Array1OfInteger m(1, static_cast<int>(mults.size()));
++    for (std::size_t i = 0; i < poles.size(); i++) {
++        p.SetValue(static_cast<int>(i) + 1, poles[i]);
++        w.SetValue(static_cast<int>(i) + 1, weights[i]);
++    }
++    for (std::size_t i = 0; i < knots.size(); i++) {
++        k.SetValue(static_cast<int>(i) + 1, knots[i]);
++        m.SetValue(static_cast<int>(i) + 1, mults[i]);
++    }
+     // Geom_BSplineCurve(occpoles,occweights,occknots,occmults,degree,periodic,CheckRational
+ 
+     try {
+diff --git a/src/Mod/Part/App/PropertyTopoShape.cpp b/src/Mod/Part/App/PropertyTopoShape.cpp
+index b9b04c00a..96c128e64 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.cpp
++++ b/src/Mod/Part/App/PropertyTopoShape.cpp
+@@ -1021,10 +1021,13 @@ void PropertyFilletEdges::RestoreDocFile(Base::Reader& reader)
+     Base::InputStream str(reader);
+     uint32_t uCt = 0;
+     str >> uCt;
++    // an edge number and two radii
++    str.checkCount(uCt, sizeof(int) + 2 * sizeof(double), "a fillet edge list");
+     std::vector<FilletElement> values(uCt);
+     for (auto& it : values) {
+         str >> it.edgeid >> it.radius1 >> it.radius2;
+     }
++    str.checkComplete("a fillet edge list");
+     setValues(values);
+ }
+ 
+diff --git a/tests/src/Mod/Part/App/Geometry.cpp b/tests/src/Mod/Part/App/Geometry.cpp
+index c4fd1ab13..e453de7c5 100644
+--- a/tests/src/Mod/Part/App/Geometry.cpp
++++ b/tests/src/Mod/Part/App/Geometry.cpp
+@@ -86,3 +86,78 @@ TEST_F(GeometryTest, testTrimBSpline)
+     EXPECT_DOUBLE_EQ(nonPeriodicBSpline1.getFirstParameter(), param1);
+     EXPECT_DOUBLE_EQ(nonPeriodicBSpline1.getLastParameter(), param2);
+ }
++
++// ----------------------------------------------------------------------------
++// The pole count of a curve in a damaged file must make a clean error, not a huge array
++
++#include <Base/Exception.h>
++#include <Base/Reader.h>
++#include <Base/Writer.h>
++#include <regex>
++#include <sstream>
++
++namespace
++{
++std::string saveGeometry(const Part::Geometry& geom)
++{
++    Base::StringWriter writer;
++    writer.Stream() << "<?xml version='1.0' encoding='utf-8'?>\n<Geometry>\n";
++    geom.Save(writer);
++    writer.Stream() << "</Geometry>\n";
++    return writer.getString();
++}
++
++void restoreGeometry(Part::Geometry& geom, const std::string& xml)
++{
++    std::istringstream stream(xml);
++    Base::XMLReader reader("Document.xml", stream);
++    reader.readElement("Geometry");
++    geom.Restore(reader);
++}
++}  // namespace
++
++TEST_F(GeometryTest, restoreBSplineWithHugePoleCount)
++{
++    std::vector<Base::Vector3d> poles {
++        Base::Vector3d(0, 0, 0),
++        Base::Vector3d(1, 1, 0),
++        Base::Vector3d(2, 0, 0),
++        Base::Vector3d(3, 1, 0)
++    };
++    std::vector<double> weights(4, 1.0);
++    std::vector<double> knots {0, 1};
++    std::vector<int> mults {4, 4};
++    Part::GeomBSplineCurve curve(poles, weights, knots, mults, 3, false, false);
++    const std::string xml = saveGeometry(curve);
++
++    // unchanged it still restores
++    Part::GeomBSplineCurve copy;
++    restoreGeometry(copy, xml);
++    EXPECT_EQ(copy.countPoles(), 4);
++    EXPECT_EQ(copy.getPoles()[3], Base::Vector3d(3, 1, 0));
++
++    for (const char* attribute : {"PolesCount", "KnotsCount"}) {
++        std::string damaged = std::regex_replace(
++            xml,
++            std::regex(std::string(attribute) + "=\"[0-9]+\""),
++            std::string(attribute) + "=\"100000000\""
++        );
++        ASSERT_NE(damaged, xml);
++        Part::GeomBSplineCurve other;
++        EXPECT_THROW(restoreGeometry(other, damaged), Base::Exception) << attribute;
++    }
++}
++
++TEST_F(GeometryTest, restoreBezierWithHugePoleCount)
++{
++    Part::GeomBezierCurve curve;
++    const std::string xml = saveGeometry(curve);
++    std::string damaged = std::regex_replace(
++        xml,
++        std::regex("PolesCount=\"[0-9]+\""),
++        "PolesCount=\"100000000\""
++    );
++    ASSERT_NE(damaged, xml);
++    Part::GeomBezierCurve other;
++    EXPECT_THROW(restoreGeometry(other, damaged), Base::BadFormatError);
++}
+diff --git a/tests/src/Mod/Part/App/PropertyTopoShape.cpp b/tests/src/Mod/Part/App/PropertyTopoShape.cpp
+index a7a86291b..5edf80096 100644
+--- a/tests/src/Mod/Part/App/PropertyTopoShape.cpp
++++ b/tests/src/Mod/Part/App/PropertyTopoShape.cpp
+@@ -269,3 +269,20 @@ TEST_F(PropertyTopoShapeTest, testRestore)
+     EXPECT_TRUE(reader.isValid());
+     EXPECT_TRUE(reader.isEndOfElement());
+ }
++
++// A count in a damaged project file must make a clean error, not a huge list
++#include <Base/Exception.h>
++#include <Base/Reader.h>
++#include <sstream>
++
++TEST_F(PropertyTopoShapeTest, filletEdgesHugeCount)
++{
++    uint32_t count = 200000000;
++    std::string data(reinterpret_cast<const char*>(&count), sizeof(count));
++    data += "abc";
++    std::istringstream file(data);
++    Base::Reader reader(file, "FilletEdges.bin", 1);
++    Part::PropertyFilletEdges prop;
++    EXPECT_THROW(prop.RestoreDocFile(reader), Base::BadFormatError);
++    EXPECT_EQ(prop.getSize(), 0);
++}
+-- 
+2.43.0
+

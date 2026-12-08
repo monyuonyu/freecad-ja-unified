@@ -1,0 +1,141 @@
+From 5c5f8a2464ddab8344d85976dbac88220aa827a2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:25 +0900
+Subject: [PATCH 561/567] MeshGui: a damaged mesh count in a binary Inventor
+ file is a read error
+
+SoSFMeshObject made arrays of the point and facet counts of the file
+before reading them. A count that is negative or not a multiple of three
+is now refused, and the arrays are read in chunks, so a count larger
+than the data gives a read error at the end of the data.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/Gui/SoFCMeshObject.cpp | 36 ++++++++++++++++----
+ src/Mod/Mesh/MeshTestsGui.py        | 51 +++++++++++++++++++++++++++++
+ 2 files changed, 81 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Mesh/Gui/SoFCMeshObject.cpp b/src/Mod/Mesh/Gui/SoFCMeshObject.cpp
+index 3f5e60e83..5bb6a2b4e 100644
+--- a/src/Mod/Mesh/Gui/SoFCMeshObject.cpp
++++ b/src/Mod/Mesh/Gui/SoFCMeshObject.cpp
+@@ -49,6 +49,7 @@
+ #include <Inventor/bundles/SoTextureCoordinateBundle.h>
+ #include <Inventor/details/SoFaceDetail.h>
+ #include <Inventor/details/SoLineDetail.h>
++#include <Inventor/errors/SoReadError.h>
+ #include <Inventor/misc/SoState.h>
+ 
+ #include <Base/Console.h>
+@@ -210,10 +211,31 @@ SbBool SoSFMeshObject::readValue(SoInput* in)
+         return true;
+     }
+ 
++    // The counts come from the file: refuse impossible ones and read the arrays in chunks, so
++    // that a damaged count makes a read error at the end of the data instead of a huge array.
++    auto readArray = [in](auto& array, int32_t count) -> bool {
++        constexpr int32_t chunk = 1 << 16;
++        if (count < 0 || count % 3 != 0) {
++            return false;
++        }
++        array.reserve(std::min(count, chunk));
++        for (int32_t done = 0; done < count;) {
++            const int32_t num = std::min(chunk, count - done);
++            array.resize(std::size_t(done) + std::size_t(num));
++            if (!in->readBinaryArray(array.data() + done, num)) {
++                return false;
++            }
++            done += num;
++        }
++        return true;
++    };
++
+     int32_t countPt {};
+-    in->read(countPt);
+-    std::vector<float> verts(countPt);
+-    in->readBinaryArray(verts.data(), countPt);
++    std::vector<float> verts;
++    if (!in->read(countPt) || !readArray(verts, countPt)) {
++        SoReadError::post(in, "SoSFMeshObject: bad or missing point data");
++        return false;
++    }
+ 
+     MeshCore::MeshPointArray rPoints;
+     rPoints.reserve(countPt / 3);
+@@ -229,9 +251,11 @@ SbBool SoSFMeshObject::readValue(SoInput* in)
+     }
+ 
+     int32_t countFt {};
+-    in->read(countFt);
+-    std::vector<int32_t> faces(countFt);
+-    in->readBinaryArray(faces.data(), countFt);
++    std::vector<int32_t> faces;
++    if (!in->read(countFt) || !readArray(faces, countFt)) {
++        SoReadError::post(in, "SoSFMeshObject: bad or missing facet data");
++        return false;
++    }
+ 
+     MeshCore::MeshFacetArray rFacets;
+     rFacets.reserve(countFt / 3);
+diff --git a/src/Mod/Mesh/MeshTestsGui.py b/src/Mod/Mesh/MeshTestsGui.py
+index 17cc30c21..979bc9d81 100644
+--- a/src/Mod/Mesh/MeshTestsGui.py
++++ b/src/Mod/Mesh/MeshTestsGui.py
+@@ -54,3 +54,54 @@ class PivyTestCases(unittest.TestCase):
+ 
+     def tearDown(self):
+         FreeCAD.closeDocument("MeshTest")
++
++
++class InventorReadTestCases(unittest.TestCase):
++    """A mesh field in a binary Inventor file holds its point and facet counts. A damaged
++    count must make a read error, not an array of that size."""
++
++    def _write_binary_node(self, path):
++        import MeshGui  # registers the node types
++
++        node = coin.SoType.fromName(coin.SbName("SoFCMeshObjectNode")).createInstance()
++        node = coin.cast(node, "SoNode")
++        node.getField("mesh").setDefault(False)
++        out = coin.SoOutput()
++        self.assertTrue(out.openFile(path))
++        out.setBinary(True)
++        coin.SoWriteAction(out).apply(node)
++        out.closeFile()
++
++    def _read(self, path):
++        inp = coin.SoInput()
++        self.assertTrue(inp.openFile(path))
++        root = coin.SoDB.readAll(inp)
++        inp.closeFile()
++        return root
++
++    def testHugePointCount(self):
++        import os
++        import struct
++        import tempfile
++
++        fd, path = tempfile.mkstemp(suffix=".iv")
++        os.close(fd)
++        try:
++            self._write_binary_node(path)
++            self.assertIsNotNone(self._read(path))
++            with open(path, "rb") as f:
++                data = f.read()
++            # the field name (the last time it appears, after the field description), then
++            # the point count (zero for an empty mesh)
++            name = struct.pack(">i", 4) + b"mesh"
++            pos = data.rfind(name)
++            self.assertGreater(pos, 0)
++            pos += len(name)
++            self.assertEqual(data[pos : pos + 4], bytes(4))
++            # 805 million floats would be 3.2 GB
++            data = data[:pos] + struct.pack(">i", 805306368) + data[pos + 4 :]
++            with open(path, "wb") as f:
++                f.write(data)
++            self.assertIsNone(self._read(path))
++        finally:
++            os.remove(path)
+-- 
+2.43.0
+

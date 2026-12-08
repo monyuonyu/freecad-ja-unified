@@ -1,0 +1,380 @@
+From 7ed7d6e473d652717147403354efbd5624aa7108 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 02:15:19 +0900
+Subject: [PATCH 548/567] App, Gui: a file that is not a document is said in
+ plain words in the GUI
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Opening a broken .FCStd in the GUI showed the zip reader's "Invalid
+project file …: basic_ios::clear: iostream error" (trial report 2026-12,
+G16). The command line already said why in one line; that check is now
+App::whyNotADocument() (DocumentFile.h) and is used by the command line,
+Document::restore (so FreeCAD.openDocument() raises "Could not open X:
+the file is empty") and the GUI's open. A file that starts like a zip
+but cannot be read says "the file is cut short or damaged (its zip
+archive cannot be read)" instead of "Error reading compression file"; it
+is not refused beforehand, as a file cut short after its documents may
+still be partly read.
+
+The GUI shows the reason in the user's language in a message box
+(「/tmp/a.FCStd を開けません。ファイルが空です」) and one line in the
+report view; with the window hidden (a script run with --hidden) only
+the line, so scripts are not stopped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       | 37 ++++++----
+ src/App/CMakeLists.txt                        |  1 +
+ src/App/Document.cpp                          | 16 ++++-
+ src/App/DocumentFile.h                        | 21 ++++++
+ src/Gui/Application.cpp                       | 62 ++++++++++++++++-
+ .../translations/UnifiedWording_ja.ts         | 69 +++++++++++++------
+ 6 files changed, 169 insertions(+), 37 deletions(-)
+ create mode 100644 src/App/DocumentFile.h
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index d852ef99a..30288222e 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -117,6 +117,7 @@
+ 
+ #include "Annotation.h"
+ #include "Application.h"
++#include "DocumentFile.h"
+ #include "ApplicationDirectories.h"
+ #include "ApplicationDirectoriesPy.h"
+ #include "ApplicationPy.h"
+@@ -1378,6 +1379,24 @@ std::string Application::getExecutableName()
+     return mConfig["ExeName"];
+ }
+ 
++// Why a .FCStd cannot be opened when it is not one at all (a FCStd is a zip archive): said instead of
++// "basic_ios::clear: iostream error" (trial report 2026-12, N2 and G16); "" when it starts like a zip
++std::string App::whyNotADocument(const std::string& path)
++{
++    std::ifstream in(Base::FileInfo(path).filePath(), std::ios::binary);
++    char head[4] = {};
++    in.read(head, sizeof(head));
++    if (in.gcount() == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4) {
++        return {};
++    }
++    return in.gcount() == 0 ? "the file is empty" : "not a FreeCAD document (a .FCStd is a zip archive; this file is not one)";
++}
++
++const char* App::damagedDocumentReason()
++{
++    return "the file is cut short or damaged (its zip archive cannot be read)";
++}
++
+ std::string Application::getNameWithVersion()
+ {
+     auto appname = QCoreApplication::applicationName().toStdString();
+@@ -3424,19 +3443,6 @@ bool isScriptFile(const Base::FileInfo& file)
+     return file.hasExtension("py") || file.hasExtension("fcmacro") || file.hasExtension("fcscript");
+ }
+ 
+-// Why a .FCStd cannot be opened when it is not one at all (a FCStd is a zip archive): said instead of
+-// "basic_ios::clear: iostream error" (trial report 2026-12, N2); "" when it starts like a zip
+-std::string notADocument(const Base::FileInfo& file)
+-{
+-    std::ifstream in(file.filePath(), std::ios::binary);
+-    char head[4] = {};
+-    in.read(head, sizeof(head));
+-    if (in.gcount() == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4) {
+-        return {};
+-    }
+-    return in.gcount() == 0 ? "the file is empty" : "not a FreeCAD document (a .FCStd is a zip archive; this file is not one)";
+-}
+-
+ // Run Module.cli_main() for an option (--design-check, --render...). An error the user can cause
+ // (a file not found or not readable, JSON that is not valid, a wrong name refused with its reason:
+ // OSError, ValueError, RuntimeError) is said in one line, without the traceback (it was printed
+@@ -3514,7 +3520,7 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+         try {
+             if (file.hasExtension("fcstd") || file.hasExtension("fcbak")
+                 || file.hasExtension("std")) {
+-                const std::string why = notADocument(file);
++                const std::string why = whyNotADocument(file.filePath());
+                 if (!why.empty()) {
+                     Base::Console().error("Could not open {}: {}\n", it, why);
+                     continue;
+@@ -3573,6 +3579,9 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+             if (isScriptFile(file)) {
+                 Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
+             }
++            else if (std::string(e.what()).starts_with("Could not open ")) {
++                Base::Console().error("{}\n", e.what());  // already says which file and why
++            }
+             else {
+                 Base::Console().error("Could not open {}: {}\n", it, e.what());
+             }
+diff --git a/src/App/CMakeLists.txt b/src/App/CMakeLists.txt
+index ad974a88f..4ed8af01e 100644
+--- a/src/App/CMakeLists.txt
++++ b/src/App/CMakeLists.txt
+@@ -362,6 +362,7 @@ SET(FreeCADApp_HPP_SRCS
+     ProgramInformation.h
+     Services.h
+     SingleWorkbench.h
++    DocumentFile.h
+     StringHasher.h
+     MainThreadSignal.h
+ )
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index fe9fa6384..789631141 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -73,6 +73,7 @@
+ #include "Document.h"
+ #include "private/DocumentP.h"
+ #include "Application.h"
++#include "DocumentFile.h"
+ #include "AutoTransaction.h"
+ #include "BackupPolicy.h"
+ #include "ExpressionParser.h"
+@@ -2178,19 +2179,30 @@ void Document::restore(const char* filename,
+         filename = FileName.getValue();
+     }
+     Base::FileInfo fi(filename);
++    // not a document at all, or one cut short: said in plain words ("basic_ios::clear: iostream
++    // error" from the zip reader before; trial report 2026-12, G16)
++    if (fi.exists()) {
++        if (const std::string why = App::whyNotADocument(filename); !why.empty()) {
++            throw Base::FileException(std::format("Could not open {}: {}", filename, why));
++        }
++    }
+     Base::ifstream file(fi, std::ios::in | std::ios::binary);
+     std::streambuf* buf = file.rdbuf();
+     std::streamoff size = buf->pubseekoff(0, std::ios::end, std::ios::in);
+     buf->pubseekoff(0, std::ios::beg, std::ios::in);
+     if (size < 22) {  // an empty zip archive has 22 bytes
+-        throw Base::FileException("Invalid project file", filename);
++        throw Base::FileException(
++            std::format("Could not open {}: {}", filename, App::damagedDocumentReason())
++        );
+     }
+ 
+     zipios::ZipInputStream zipstream(file);
+     Base::XMLReader reader(filename, zipstream);
+ 
+     if (!reader.isValid()) {
+-        throw Base::FileException("Error reading compression file", filename);
++        throw Base::FileException(
++            std::format("Could not open {}: {}", filename, App::damagedDocumentReason())
++        );
+     }
+ 
+     GetApplication().signalStartRestoreDocument(*this);
+diff --git a/src/App/DocumentFile.h b/src/App/DocumentFile.h
+new file mode 100644
+index 000000000..772b687ca
+--- /dev/null
++++ b/src/App/DocumentFile.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <string>
++
++#include <FCGlobal.h>
++
++namespace App
++{
++
++/// Why the file cannot be a FreeCAD document (a .FCStd is a zip archive), in a few plain words
++/// ("the file is empty", "not a FreeCAD document (...)"), or "" when it starts like a zip archive.
++/// Said instead of "basic_ios::clear: iostream error" by the command line, the GUI and
++/// openDocument() (trial report 2026-12, N2 and G16)
++AppExport std::string whyNotADocument(const std::string& path);
++
++/// The words for a .FCStd that starts like a zip archive but cannot be read
++AppExport const char* damagedDocumentReason();
++
++}  // namespace App
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index 5fae2f512..298cd80e6 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -54,6 +54,7 @@
+ #include <ranges>
+ 
+ #include <App/Document.h>
++#include <App/DocumentFile.h>
+ #include <App/DocumentObjectPy.h>
+ #include <App/MainThreadSignal.h>
+ #include <Base/Console.h>
+@@ -757,6 +758,45 @@ Application::~Application()
+ //+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 
+ 
++namespace
++{
++// A .FCStd that cannot be read: why, in the user's language, in a message box and the report view
++void showUnreadableDocument(const std::string& path, const std::string& why)
++{
++    // the words of App::whyNotADocument() and damagedDocumentReason()
++    static const char* const reasons[] = {
++        QT_TRANSLATE_NOOP("Gui::Application", "the file is empty"),
++        QT_TRANSLATE_NOOP(
++            "Gui::Application",
++            "not a FreeCAD document (a .FCStd is a zip archive; this file is not one)"
++        ),
++        QT_TRANSLATE_NOOP(
++            "Gui::Application",
++            "the file is cut short or damaged (its zip archive cannot be read)"
++        ),
++    };
++    (void)reasons;
++    QString file = QDir::toNativeSeparators(QString::fromStdString(path));
++    QString reason = QCoreApplication::translate("Gui::Application", why.c_str());
++    // one line in the report view
++    Base::Console().error(
++        "{}\n",
++        QCoreApplication::translate("Gui::Application", "Could not open %1: %2")
++            .arg(file, reason)
++            .toStdString()
++    );
++    // and a message box when the window is on screen (a script run with --hidden is not stopped)
++    MainWindow* mw = getMainWindow();
++    if (mw && mw->isVisible()) {
++        QMessageBox::critical(
++            mw,
++            QCoreApplication::translate("Gui::Application", "Could not open the file"),
++            QCoreApplication::translate("Gui::Application", "Could not open %1:\n%2").arg(file, reason)
++        );
++    }
++}
++}  // namespace
++
+ void Application::open(const char* FileName, const char* Module)
+ {
+     WaitCursor wc;
+@@ -791,7 +831,27 @@ void Application::open(const char* FileName, const char* Module)
+                 }
+ 
+                 if (!handled) {
+-                    Command::doCommand(Command::App, "FreeCAD.openDocument('%s')", unicodepath.c_str());
++                    // not a document at all (empty, another kind of file): the reason in plain
++                    // words, not the zip reader's "basic_ios::clear: iostream error" (G16)
++                    std::string why = App::whyNotADocument(filepath);
++                    if (!why.empty()) {
++                        wc.restoreCursor();
++                        showUnreadableDocument(filepath, why);
++                        return;
++                    }
++                    try {
++                        Command::doCommand(Command::App, "FreeCAD.openDocument('%s')", unicodepath.c_str());
++                    }
++                    catch (const Base::Exception& e) {
++                        // a document cut short or damaged
++                        const char* damaged = App::damagedDocumentReason();
++                        if (std::string(e.what()).find(damaged) == std::string::npos) {
++                            throw;
++                        }
++                        wc.restoreCursor();
++                        showUnreadableDocument(filepath, damaged);
++                        return;
++                    }
+                     Gui::Application::checkForRecomputes();
+                 }
+             }
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index dbf90a9cc..18f9e363f 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -2487,6 +2487,35 @@ Intersecting sketch entities or multiple faces in a sketch are not allowed for m
+         <translation>形はワイヤー、辺、またはコンパウンドである必要があります。それ以外の物が設定されようとしました。</translation>
+     </message>
+ </context>
++<context>
++    <name>Gui::Application</name>
++    <message>
++        <source>the file is empty</source>
++        <translation>ファイルが空です</translation>
++    </message>
++    <message>
++        <source>not a FreeCAD document (a .FCStd is a zip archive; this file is not one)</source>
++        <translation>FreeCAD の文書ではありません（.FCStd は zip の形のファイルですが、このファイルは違います）</translation>
++    </message>
++    <message>
++        <source>the file is cut short or damaged (its zip archive cannot be read)</source>
++        <translation>ファイルが途中で切れているか、壊れています（zip として読めません）</translation>
++    </message>
++    <message>
++        <source>Could not open %1: %2</source>
++        <translation>%1 を開けません: %2</translation>
++    </message>
++    <message>
++        <source>Could not open %1:
++%2</source>
++        <translation>%1 を開けません。
++%2</translation>
++    </message>
++    <message>
++        <source>Could not open the file</source>
++        <translation>ファイルを開けません</translation>
++    </message>
++</context>
+ <context>
+     <name>Gui::Command</name>
+     <message>
+@@ -6679,6 +6708,26 @@ Select the method to attach this sketch to selected objects.</source>
+         <source>These options (and many more) can be changed later in the preferences.</source>
+         <translation>どれもあとから「☰ → 設定」で変えられます。</translation>
+     </message>
++    <message>
++        <source>This is FreeCAD changed by freecad-plus:</source>
++        <translation>FreeCAD を freecad-plus が改良した版です。</translation>
++    </message>
++    <message>
++        <source>One screen: parts, assemblies and drawings are made here, without changing workbenches.</source>
++        <translation>画面は 1 つ。部品・組立・図面をここで作れます（ワークベンチの切り替えはありません）。</translation>
++    </message>
++    <message>
++        <source>Ctrl+K (or the search box at the top right) finds any tool by its name.</source>
++        <translation>道具は名前で探せます。Ctrl+K か、右上の「道具を探す」へ。</translation>
++    </message>
++    <message>
++        <source>The design check runs as you work and shows overlapping or floating parts at the right of the status bar; click it for the list.</source>
++        <translation>作業しているあいだ設計の検査が動き、部品の重なりや浮きを右下に出します。クリックで一覧が開きます。</translation>
++    </message>
++    <message>
++        <source>The AI button at the top right opens a panel to ask an AI to look at the model and change it (an Anthropic API key is needed).</source>
++        <translation>右上の「AI」で、モデルを見て直してくれる AI と話せます（Anthropic の API キーが要ります）。</translation>
++    </message>
+ </context>
+ <context>
+     <name>StartGui::StartView</name>
+@@ -6708,26 +6757,6 @@ Select the method to attach this sketch to selected objects.</source>
+     </message>
+     <message>
+         <source>Put parts and STEP files together and check that nothing collides</source>
+-    <message>
+-        <source>This is FreeCAD changed by freecad-plus:</source>
+-        <translation>FreeCAD を freecad-plus が改良した版です。</translation>
+-    </message>
+-    <message>
+-        <source>One screen: parts, assemblies and drawings are made here, without changing workbenches.</source>
+-        <translation>画面は 1 つ。部品・組立・図面をここで作れます（ワークベンチの切り替えはありません）。</translation>
+-    </message>
+-    <message>
+-        <source>Ctrl+K (or the search box at the top right) finds any tool by its name.</source>
+-        <translation>道具は名前で探せます。Ctrl+K か、右上の「道具を探す」へ。</translation>
+-    </message>
+-    <message>
+-        <source>The design check runs as you work and shows overlapping or floating parts at the right of the status bar; click it for the list.</source>
+-        <translation>作業しているあいだ設計の検査が動き、部品の重なりや浮きを右下に出します。クリックで一覧が開きます。</translation>
+-    </message>
+-    <message>
+-        <source>The AI button at the top right opens a panel to ask an AI to look at the model and change it (an Anthropic API key is needed).</source>
+-        <translation>右上の「AI」で、モデルを見て直してくれる AI と話せます（Anthropic の API キーが要ります）。</translation>
+-    </message>
+         <translation>部品や STEP を並べて、くっつけて、ぶつかりを調べます</translation>
+     </message>
+     <message>
+-- 
+2.43.0
+

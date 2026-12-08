@@ -1,0 +1,200 @@
+From bc26e7de5c4ee80548f82f706ef1eeab904da593 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:18 +0900
+Subject: [PATCH 559/567] App: element maps do not trust counts and indices
+ from damaged files
+
+PostfixCount and NameCount of an element map came from the file and were
+used to size lists before anything was read; the postfixes were read
+without checking the stream. Both lists now grow as entries are read and
+a failed read is an error. An element name of an old style map such as
+"Edge300000000" made a slot for every lower index; indices above 2^23
+are now refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/ComplexGeoData.cpp       | 24 ++++++++++++--
+ src/App/ElementMap.cpp           | 19 +++++++++--
+ tests/src/App/ComplexGeoData.cpp | 54 ++++++++++++++++++++++++++++++++
+ 3 files changed, 92 insertions(+), 5 deletions(-)
+
+diff --git a/src/App/ComplexGeoData.cpp b/src/App/ComplexGeoData.cpp
+index 4317dcae8..bce8bf8a8 100644
+--- a/src/App/ComplexGeoData.cpp
++++ b/src/App/ComplexGeoData.cpp
+@@ -34,6 +34,7 @@
+ #include "ElementNamingUtils.h"
+ 
+ #include <Base/BoundBox.h>
++#include <Base/Exception.h>
+ #include <Base/Placement.h>
+ #include <Base/Reader.h>
+ #include <Base/Rotation.h>
+@@ -528,6 +529,25 @@ void ComplexGeoData::Restore(Base::XMLReader& reader)
+     reader.readEndElement("ElementMap");
+ }
+ 
++namespace
++{
++// An element name read from an old style element map ("Edge12") makes the map hold a slot for every
++// lower index of that type, so a damaged name such as "Edge300000000" would make gigabytes of
++// empty slots. No real shape has this many elements of one type.
++constexpr int maxRestoredElementIndex {1 << 23};
++
++IndexedName checkedRestoredName(const char* name, const std::vector<const char*>& types)
++{
++    IndexedName indexedName(name, types);
++    if (indexedName.getIndex() < 0 || indexedName.getIndex() > maxRestoredElementIndex) {
++        FC_THROWM(Base::BadFormatError,  // NOLINT
++                  "Element name '" << name << "' in the element map has too large an index"
++                                   << " (file is damaged)");
++    }
++    return indexedName;
++}
++}  // namespace
++
+ void ComplexGeoData::readElements(Base::XMLReader& reader, size_t count)
+ {
+     size_t invalid_count = 0;
+@@ -565,7 +585,7 @@ void ComplexGeoData::readElements(Base::XMLReader& reader, size_t count)
+                 }
+             }
+         }
+-        ensureElementMap()->setElementName(IndexedName(reader.getAttribute<const char*>("value"), types),
++        ensureElementMap()->setElementName(checkedRestoredName(reader.getAttribute<const char*>("value"), types),
+                                            MappedName(reader.getAttribute<const char*>("key")),
+                                            Tag,
+                                            &sids);
+@@ -624,7 +644,7 @@ void ComplexGeoData::restoreStream(std::istream& stream, std::size_t count)
+                     FC_ERR("missing hasher");  // NOLINT
+                 }
+             }
+-            _elementMap->setElementName(IndexedName(value.c_str(), types),
++            _elementMap->setElementName(checkedRestoredName(value.c_str(), types),
+                                         MappedName(key),
+                                         Tag,
+                                         &sids);
+diff --git a/src/App/ElementMap.cpp b/src/App/ElementMap.cpp
+index dc58db298..5317d85f2 100644
+--- a/src/App/ElementMap.cpp
++++ b/src/App/ElementMap.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ 
++#include <algorithm>
+ #include <unordered_map>
+ #ifndef FC_DEBUG
+ #include <random>
+@@ -250,11 +251,17 @@ ElementMapPtr ElementMap::restore(::App::StringHasherRef hasherRef, std::istream
+         return map;
+     }
+ 
++    if (count < 0) {
++        FC_THROWM(Base::RuntimeError, msg);  // NOLINT
++    }
++    // The count comes from the file: grow the list as the postfixes are read
+     std::vector<std::string> postfixes;
+-    postfixes.reserve(count);
++    postfixes.reserve(std::min(count, 4096));
+     for (int i = 0; i < count; ++i) {
+         postfixes.emplace_back();
+-        stream >> postfixes.back();
++        if (!(stream >> postfixes.back())) {
++            FC_THROWM(Base::RuntimeError, "Invalid element map: missing postfix");  // NOLINT
++        }
+     }
+ 
+     std::vector<ElementMapPtr> childMaps;
+@@ -385,9 +392,15 @@ ElementMapPtr ElementMap::restore(::App::StringHasherRef hasherRef,
+         boost::io::ios_flags_saver ifs(stream);
+         stream >> std::hex;
+ 
+-        indices.names.resize(outerCount);
++        if (outerCount < 0) {
++            FC_THROWM(Base::RuntimeError, "Invalid element name count");  // NOLINT
++        }
++        // The count comes from the file: grow the list as the names are read
+         for (int j = 0; j < outerCount; ++j) {
+             idx.setIndex(j);
++            if ((int)indices.names.size() <= j) {
++                indices.names.emplace_back();
++            }
+             auto* ref = &indices.names[j];
+             int innerCount = 0;
+             while (true) {
+diff --git a/tests/src/App/ComplexGeoData.cpp b/tests/src/App/ComplexGeoData.cpp
+index ed5155a26..26f91f77d 100644
+--- a/tests/src/App/ComplexGeoData.cpp
++++ b/tests/src/App/ComplexGeoData.cpp
+@@ -8,7 +8,10 @@
+ #include <App/Application.h>
+ #include <App/ComplexGeoData.h>
+ #include <Base/BoundBox.h>
++#include <Base/Exception.h>
++#include <Base/Reader.h>
+ #include <Base/Writer.h>
++#include <sstream>
+ #include <src/App/InitApplication.h>
+ 
+ 
+@@ -470,6 +473,57 @@ TEST_F(ComplexGeoDataTest, saveDocFileWithElementMap)
+ TEST_F(ComplexGeoDataTest, restoreStream)
+ {}
+ 
++namespace
++{
++void restoreFromXml(Data::ComplexGeoData& data, const std::string& xml)
++{
++    std::istringstream stream("<?xml version='1.0' encoding='utf-8'?>\n" + xml);
++    Base::XMLReader reader("Document.xml", stream);
++    data.Restore(reader);
++}
++}  // namespace
++
++// A damaged element name in an old style element map must not make a slot for every lower index
++TEST_F(ComplexGeoDataTest, restoreOldMapWithHugeElementIndex)
++{
++    EXPECT_THROW(
++        restoreFromXml(
++            cgd(),
++            "<ElementMap count='1'><Element key='abc' value='EDGE30000000'/></ElementMap>"
++        ),
++        Base::BadFormatError
++    );
++    // a normal index still works
++    restoreFromXml(cgd(), "<ElementMap count='1'><Element key='abc' value='EDGE3'/></ElementMap>");
++    EXPECT_EQ(cgd().getIndexedName(Data::MappedName("abc")), Data::IndexedName("EDGE", 3));
++}
++
++// The counts of a new style element map come from the file and must not be trusted
++TEST_F(ComplexGeoDataTest, restoreMapWithHugePostfixCount)
++{
++    EXPECT_THROW(
++        restoreFromXml(
++            cgd(),
++            "<ElementMap new='1'></ElementMap>"
++            "<ElementMap2 count='1'>\n0 PostfixCount 100000000\n</ElementMap2>"
++        ),
++        Base::Exception
++    );
++}
++
++TEST_F(ComplexGeoDataTest, restoreMapWithHugeNameCount)
++{
++    EXPECT_THROW(
++        restoreFromXml(
++            cgd(),
++            "<ElementMap new='1'></ElementMap>"
++            "<ElementMap2 count='1'>\n0 PostfixCount 0\nMapCount 1\nElementMap 1 1 1\n"
++            "EDGE ChildCount 0\nNameCount 30000000\n</ElementMap2>"
++        ),
++        Base::Exception
++    );
++}
++
+ TEST_F(ComplexGeoDataTest, traceElement)
+ {  // This test barely scratches the surface; see the ToposhapeExtension traceElement test for more
+     Data::MappedName mappedName;
+-- 
+2.43.0
+

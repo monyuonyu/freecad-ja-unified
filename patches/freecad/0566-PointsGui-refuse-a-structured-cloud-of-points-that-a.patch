@@ -1,0 +1,172 @@
+From f306ebeca5078066104f33826b823c7a5a124af3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 07:20:37 +0900
+Subject: [PATCH 566/567] PointsGui: refuse a structured cloud of points that
+ are not on a grid
+
+"Structured Point Cloud" made a cell for every pair of the different x
+and y values, about the square of the number of points when they are not
+on a regular grid (9.6 GB for 20000 points). The grid size is now checked
+first: more than four cells per point (and at least 2^20) is refused with
+a message and nothing is made. Adds PointsTestsGui.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Points/CMakeLists.txt     |  2 +-
+ src/Mod/Points/Gui/CMakeLists.txt |  1 +
+ src/Mod/Points/Gui/Command.cpp    | 32 ++++++++++++++++++
+ src/Mod/Points/InitGui.py         |  2 ++
+ src/Mod/Points/PointsTestsGui.py  | 56 +++++++++++++++++++++++++++++++
+ 5 files changed, 92 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Points/PointsTestsGui.py
+
+diff --git a/src/Mod/Points/CMakeLists.txt b/src/Mod/Points/CMakeLists.txt
+index 231913dac..89867ccde 100644
+--- a/src/Mod/Points/CMakeLists.txt
++++ b/src/Mod/Points/CMakeLists.txt
+@@ -10,7 +10,7 @@ set(Points_Scripts
+ )
+ 
+ if(BUILD_GUI)
+-    list (APPEND Points_Scripts InitGui.py)
++    list (APPEND Points_Scripts InitGui.py PointsTestsGui.py)
+ endif(BUILD_GUI)
+ 
+ # ************************************************************************************************
+diff --git a/src/Mod/Points/Gui/CMakeLists.txt b/src/Mod/Points/Gui/CMakeLists.txt
+index 0da1f99c8..4f7dde7ca 100644
+--- a/src/Mod/Points/Gui/CMakeLists.txt
++++ b/src/Mod/Points/Gui/CMakeLists.txt
+@@ -47,6 +47,7 @@ SET(PointsGui_SRCS
+ 
+ set(PointsGui_Scripts
+     ../InitGui.py
++    ../PointsTestsGui.py
+ )
+ 
+ SET(PointsGuiIcon_SVG
+diff --git a/src/Mod/Points/Gui/Command.cpp b/src/Mod/Points/Gui/Command.cpp
+index 45b638382..7fe205789 100644
+--- a/src/Mod/Points/Gui/Command.cpp
++++ b/src/Mod/Points/Gui/Command.cpp
+@@ -26,6 +26,7 @@
+ #include <QInputDialog>
+ #include <QMessageBox>
+ #include <algorithm>
++#include <set>
+ 
+ 
+ #include <App/Application.h>
+@@ -421,6 +422,37 @@ void CmdPointsStructure::activated(int iMsg)
+         Points::Feature::getClassTypeId()
+     );
+     for (auto it : docObj) {
++        // The structured cloud has a cell for every pair of the different x and y values. For
++        // points that are not on a regular grid that is about the square of their number
++        // (9.6 GB for 20000 points), so refuse such a cloud before anything is made.
++        if (!it->isDerivedFrom<Points::Structured>()) {
++            const Points::PointKernel& k = static_cast<Points::Feature*>(it)->Points.getValue();
++            std::set<double> countX, countY;
++            for (std::size_t i = 0; i < k.size(); ++i) {
++                Base::Vector3d pnt = k.getPoint(i);
++                countX.insert(pnt.x);
++                countY.insert(pnt.y);
++            }
++            const std::size_t cells = countX.size() * countY.size();
++            const std::size_t maxCells = std::max<std::size_t>(4 * k.size(), std::size_t(1) << 20);
++            if (countX.size() < 2 || countY.size() < 2 || cells > maxCells) {
++                QMessageBox::warning(
++                    Gui::getMainWindow(),
++                    QObject::tr("Structured Point Cloud"),
++                    QObject::tr(
++                        "The points of '%1' do not lie on a regular grid: a structured cloud "
++                        "would need %2 × %3 = %4 cells for %5 points. Nothing was made."
++                    )
++                        .arg(QString::fromStdString(it->Label.getStrValue()))
++                        .arg(qulonglong(countX.size()))
++                        .arg(qulonglong(countY.size()))
++                        .arg(qulonglong(cells))
++                        .arg(qulonglong(k.size()))
++                );
++                continue;
++            }
++        }
++
+         std::string name = it->Label.getValue();
+         name += " (Structured)";
+         Points::Structured* output = doc->addObject<Points::Structured>(name.c_str());
+diff --git a/src/Mod/Points/InitGui.py b/src/Mod/Points/InitGui.py
+index 00be3827e..89acd14a3 100644
+--- a/src/Mod/Points/InitGui.py
++++ b/src/Mod/Points/InitGui.py
+@@ -49,3 +49,5 @@ class PointsWorkbench(Workbench):
+ 
+ 
+ Gui.addWorkbench(PointsWorkbench())
++
++FreeCAD.__unit_test__ += ["PointsTestsGui"]
+diff --git a/src/Mod/Points/PointsTestsGui.py b/src/Mod/Points/PointsTestsGui.py
+new file mode 100644
+index 000000000..37093a0bb
+--- /dev/null
++++ b/src/Mod/Points/PointsTestsGui.py
+@@ -0,0 +1,56 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++import unittest
++
++import FreeCAD
++import FreeCADGui
++import Points
++from PySide import QtCore, QtWidgets
++
++
++class StructureTestCases(unittest.TestCase):
++    """The command "Structured Point Cloud" makes a grid of every pair of the different x
++    and y values. For points that are not on a grid that grid is huge (9.6 GB for 20000
++    points), so the command must refuse it before making anything."""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("PointsStructureTest")
++        self.messages = []
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def _close_message_box(self):
++        box = QtWidgets.QApplication.activeModalWidget()
++        if isinstance(box, QtWidgets.QMessageBox):
++            self.messages.append(box.text())
++            box.accept()
++        else:
++            QtCore.QTimer.singleShot(100, self._close_message_box)
++
++    def _structure(self, points):
++        feature = self.doc.addObject("Points::Feature", "Cloud")
++        feature.Points = Points.Points(points)
++        self.doc.recompute()
++        FreeCADGui.Selection.clearSelection()
++        FreeCADGui.Selection.addSelection(feature)
++        QtCore.QTimer.singleShot(100, self._close_message_box)
++        FreeCADGui.runCommand("Points_Structure")
++        FreeCADGui.Selection.clearSelection()
++        return [o for o in self.doc.Objects if o.isDerivedFrom("Points::Structured")]
++
++    def testScatteredPointsAreRefused(self):
++        # 2000 points with different x and y values: the grid would have 4 million cells
++        points = [FreeCAD.Vector(i * 0.37, (i * 7919) % 2003 * 0.11, 0) for i in range(2000)]
++        made = self._structure(points)
++        self.assertEqual(made, [])
++        self.assertEqual(len(self.messages), 1)
++        self.assertIn("regular grid", self.messages[0])
++
++    def testGridIsStructured(self):
++        points = [FreeCAD.Vector(x, y, 0) for y in range(4) for x in range(5)]
++        made = self._structure(points)
++        self.assertEqual(self.messages, [])
++        self.assertEqual(len(made), 1)
++        self.assertEqual(made[0].Width, 5)
++        self.assertEqual(made[0].Height, 4)
+-- 
+2.43.0
+
