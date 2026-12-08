@@ -1,0 +1,20 @@
+# Issue 18207: alias moved by cut/paste -> cells referring to it break / stale
+import FreeCAD as App
+d = App.newDocument("t")
+fails = []
+s = d.addObject("Spreadsheet::Sheet", "Calc")
+s.set("A1", "5"); s.setAlias("A1", "Var1"); s.set("B4", "=Var1 + 1"); d.recompute()
+print("B4 initial", s.B4, flush=True)
+s.clear("A1"); s.set("C10", "7"); s.setAlias("C10", "Var1"); d.recompute()
+print("after move B4", s.get("B4"), s.State, flush=True)
+if s.get("B4") != 8: fails.append("moved alias: B4=%r (want 8)" % s.get("B4"))
+s.set("C10", "9"); d.recompute()
+print("after change B4", s.get("B4"), flush=True)
+if s.get("B4") != 10: fails.append("moved alias change: B4=%r (want 10)" % s.get("B4"))
+s2 = d.addObject("Spreadsheet::Sheet", "Calc2")
+s2.set("A1", "=Var1 + 1"); s2.set("A5", "5"); s2.setAlias("A5", "Var1"); d.recompute()
+v1 = s2.get("A1")
+s2.set("A5", "6"); d.recompute()
+print("alias-after-ref A1", v1, s2.get("A1"), flush=True)
+if v1 != 6 or s2.get("A1") != 7: fails.append("alias defined after reference: %r,%r (want 6,7)" % (v1, s2.get("A1")))
+print(("REPRODUCED: " + "; ".join(fails)) if fails else "NOT_REPRODUCED")
