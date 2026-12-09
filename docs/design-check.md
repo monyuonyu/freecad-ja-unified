@@ -119,6 +119,40 @@ Belt, Pulley  | box 0 0 0 40 20 10                   # 最小の角 x y z、最�
 
 どちらも「元に戻す」1 回で取り消せます。
 
+## 基板と箱（kicad-plus の基板を入れて調べる）
+
+kicad-plus の `kicad-plus mech export board.kicad_pcb` が書く JSON（形は kicad-plus の docs/mech-bridge.md）を
+箱のモデルに入れて、1 回のコマンドで調べます。モデルのファイルは変えません（この実行だけ入れる）。
+
+```
+FreeCADCmd enclosure.FCStd --board board.mech.json --board-placement 0,0,5,0,0,0 --design-check
+```
+
+- 基板は、外形を厚さで押し出した板（穴を開けたもの。部品の足の穴は開けない）と、背の高い部品・コネクタの
+  箱です。箱の名前は部品番号なので、重なりは `C1` と `Lid` のように出ます。基板の中どうし（板と部品、部品どうし）は
+  「ひとつの物」として調べません。
+- `--board-placement x,y,z,rx,ry,rz`: 基板を置く位置（mm）と回転（度。文書の x・y・z 軸のまわりにこの順）。
+  省くと 0,0,0,0,0,0（基板の原点が文書の原点、基板の裏面が z = 0）。`0,0,5` のように後ろは省けます。
+- 高さの分からない部品（JSON の `unknown_height`、3D モデルも欄 Height も無い）は箱を作らず、名前を 1 行で出します。
+  勝手な高さでは調べません。
+- `--board` だけでも検査が走ります（`--design-check` を付けたときと同じ all）。
+
+取付穴（`kind` が `mounting`・`edge_cuts`、または `mech import` の形で `kind` の無い穴）ごとに、軸の上（5 mm 以内）の
+箱の穴・ボスを探して、ずれを出します。JSON の `board`:
+
+| キー | 中身 |
+|---|---|
+| `holes[].status` | `ok`（中心のずれ 0.1 mm 以内）・`off`（ずれている）・`none`（軸の上に何も無い） |
+| `holes[].offset` | 基板の穴から箱の穴・ボスの中心へのずれ `[x, y]`（**基板の**向きで、mm）と、その長さ `distance` |
+| `holes[].feature` | `hole`（穴）か `boss`（ボス）と、その径 `feature_diameter`。穴の開いたボスは両方の径 |
+| `holes[].gap` | 軸の向きのすき間（基板の面から穴・ボスまで。0 は触れているか貫いている） |
+| `hole_counts` | `ok`・`off`・`none` の数 |
+| `boxes` / `no_box` | 箱を作った部品と、高さが分からず作らなかった部品 |
+
+ずれた穴は警告の扱いです（`--strict` で終了コード 1）。画面では「基板を読み込む」で文書に入れ（STEP があれば
+隠した参考として一緒に）、動かしてから「基板の取付穴」で同じ表を出せます。スクリプトからは
+`BoardMech.add_board(doc, "board.mech.json", placement=...)` と `BoardMech.hole_alignment(doc, board)`。
+
 ## 出荷前の最終確認
 
 完成と判断する前に、除外を一切効かせずに一度調べてください。

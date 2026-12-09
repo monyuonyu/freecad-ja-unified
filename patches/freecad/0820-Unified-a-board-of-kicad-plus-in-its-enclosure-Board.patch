@@ -1,0 +1,1068 @@
+From 1eaa625eee21b6ce8a276a83d5683f7f644d9324 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:36:45 +0900
+Subject: [PATCH 820/821] =?UTF-8?q?Unified:=20a=20board=20of=20kicad-plus?=
+ =?UTF-8?q?=20in=20its=20enclosure=20(BoardMech),=20=E5=9F=BA=E6=9D=BF?=
+ =?UTF-8?q?=E3=82=92=E8=AA=AD=E3=81=BF=E8=BE=BC=E3=82=80=20and=20=E5=9F=BA?=
+ =?UTF-8?q?=E6=9D=BF=E3=81=AE=E5=8F=96=E4=BB=98=E7=A9=B4?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+BoardMech reads the mechanical data of kicad-plus mech export (schema
+kicad-plus/mech-bridge/1): the outline (polygons, the rect of mech import or
+the bbox) extruded to the board's thickness with its holes cut (not the pins),
+the tall components and connectors as boxes labelled by reference, in an
+App::Part marked as one item, at a placement given as x,y,z,rx,ry,rz. Parts of
+unknown height get no box and are named (no height made up); the STEP of the
+same origin is added hidden, as a reference. hole_alignment() finds for each
+mounting hole the hole or boss of the enclosure on its axis: the offset in the
+board's own x and y, the gap along the axis, ok within 0.1 mm.
+
+In the GUI: 基板を読み込む (the import menu; the design menu of the classic
+chrome) and 基板の取付穴 (the table again after the board was moved), in the
+search with their words. Tested on synthetic data written to the schema.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/BoardMech.py                  | 474 ++++++++++++++++++
+ src/Mod/Unified/BoardMechGui.py               | 119 +++++
+ src/Mod/Unified/CMakeLists.txt                |   7 +
+ src/Mod/Unified/CommandAliases.py             |   3 +
+ src/Mod/Unified/CommandCatalog.json           |  28 ++
+ .../translations/UnifiedWording_ja.ts         |  22 +
+ .../Gui/Resources/translations/Unified_ja.ts  |  55 ++
+ src/Mod/Unified/Gui/Workbench.cpp             |   4 +-
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/TestBoardMech.py              | 201 ++++++++
+ 10 files changed, 914 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Unified/BoardMech.py
+ create mode 100644 src/Mod/Unified/BoardMechGui.py
+ create mode 100644 src/Mod/Unified/TestBoardMech.py
+
+diff --git a/src/Mod/Unified/BoardMech.py b/src/Mod/Unified/BoardMech.py
+new file mode 100644
+index 000000000..f616f4cff
+--- /dev/null
++++ b/src/Mod/Unified/BoardMech.py
+@@ -0,0 +1,474 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A circuit board in its enclosure: the mechanical data of kicad-plus (`kicad-plus mech export`,
++schema "kicad-plus/mech-bridge/1", docs/mech-bridge.md of kicad-plus) read into a document.
++
++    board = BoardMech.add_board(doc, "board.mech.json", placement=BoardMech.parse_placement("0,0,5,0,0,0"))
++    rows = BoardMech.hole_alignment(doc, board)
++
++The board is an App::Part (marked as one item for the design check, so its own pieces are not
++checked against each other) holding the outline extruded to the board's thickness with its holes
++cut, and boxes of the tall components and connectors labelled by their reference (C1, J1), so an
++overlap with the enclosure reads "C1, Case". The STEP written with the same origin (`--step`) is
++added hidden, as a reference to look at. Coordinates as in the JSON: mm, y up, the bottom face of
++the board at z = 0, the top at the thickness; the placement given moves the whole board.
++
++hole_alignment() says for each mounting hole of the board where the nearest hole or boss of the
++enclosure on the same axis is: the offset in the board's x and y, and the gap along the axis.
++
++Command line: FreeCADCmd enclosure.FCStd --board board.mech.json [--board-placement x,y,z,rx,ry,rz]
++--design-check (DesignCheck.cli_main calls add_board and puts hole_alignment in "board").
++"""
++
++import json
++import math
++import os
++
++import FreeCAD as App
++
++SCHEMA = "kicad-plus/mech-bridge/1"
++BOARD_PROP = "BoardMechSource"
++HOLES_PROP = "BoardMechHoles"
++# the holes whose alignment with the enclosure is reported (not the pins of parts, nor the
++# positioning holes of connectors); a hole of the "mech import" form has no kind
++ALIGN_KINDS = ("mounting", "edge_cuts", None)
++SEARCH = 5.0  # mm: a hole or boss of the enclosure farther from a board hole's axis is not its own
++TOLERANCE = 0.1  # mm: an offset up to this is aligned
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++# --------------------------------------------------------------------------- reading
++def load(path):
++    """The JSON of the file, checked enough to build from it; ValueError with one plain line
++    when it is not the mechanical data of a board"""
++    try:
++        with open(path, encoding="utf-8-sig") as f:
++            data = json.load(f)
++    except OSError as e:
++        raise ValueError("cannot read %s: %s" % (path, e.strerror or e)) from None
++    except ValueError as e:
++        raise ValueError("%s is not valid JSON: %s" % (path, e)) from None
++    check(data, path)
++    return data
++
++
++def check(data, path="the data"):
++    if not isinstance(data, dict):
++        raise ValueError("%s is not the mechanical data of a board (a JSON object)" % path)
++    schema = data.get("schema")
++    if schema is not None and not str(schema).startswith("kicad-plus/mech-bridge/"):
++        raise ValueError("%s: schema %s, not %s" % (path, schema, SCHEMA))
++    if schema is not None and schema != SCHEMA:
++        App.Console.PrintWarning("%s: schema %s is newer than %s; read as far as it goes\n" % (path, schema, SCHEMA))
++    if data.get("units", "mm") != "mm":
++        raise ValueError("%s: units %s (only mm)" % (path, data.get("units")))
++    outline = data.get("outline") or {}
++    if not (outline.get("polygons") or outline.get("rect") or (data.get("board") or {}).get("bbox")):
++        raise ValueError("%s: no board outline (outline.polygons, outline.rect or board.bbox)" % path)
++
++
++def placement_values(text):
++    """'x,y,z,rx,ry,rz' as 6 numbers; fewer numbers: the rest 0 ('0,0,5' lifts the board 5 mm)"""
++    if text is None or not str(text).strip():
++        return [0.0] * 6
++    try:
++        v = [float(t) for t in str(text).replace(";", ",").split(",") if t.strip()]
++    except ValueError:
++        raise ValueError("--board-placement: %s is not x,y,z,rx,ry,rz (numbers, mm and degrees)" % text) from None
++    if not 1 <= len(v) <= 6:
++        raise ValueError("--board-placement: %s is not x,y,z,rx,ry,rz (up to 6 numbers)" % text)
++    return v + [0.0] * (6 - len(v))
++
++
++def parse_placement(text):
++    """'x,y,z,rx,ry,rz' (mm, degrees about the x, then y, then z axis of the document) as a
++    Placement"""
++    v = placement_values(text)
++    # App.Rotation(yaw, pitch, roll) turns about z, y', x'': the same as about x, then y, then z
++    # of the fixed axes
++    return App.Placement(App.Vector(*v[:3]), App.Rotation(v[5], v[4], v[3]))
++
++
++def thickness_of(data):
++    t = (data.get("board") or {}).get("thickness")
++    return float(t) if t else 1.6
++
++
++# --------------------------------------------------------------------------- shapes
++def _ring_points(ring):
++    pts = []
++    for p in ring:
++        v = App.Vector(float(p[0]), float(p[1]), 0)
++        if not pts or (v - pts[-1]).Length > 1e-6:
++            pts.append(v)
++    if len(pts) > 1 and (pts[0] - pts[-1]).Length <= 1e-6:
++        pts.pop()
++    return pts
++
++
++def _ring_face(ring):
++    import Part
++
++    pts = _ring_points(ring)
++    if len(pts) < 3:
++        return None
++    return Part.Face(Part.makePolygon(pts + [pts[0]]))
++
++
++def outline_face(data):
++    """The board's outline as a flat shape at z = 0 (cutouts removed)"""
++    import Part
++
++    outline = data.get("outline") or {}
++    faces = []
++    for poly in outline.get("polygons") or []:
++        outer = _ring_face(poly.get("outer") or [])
++        if outer is None:
++            continue
++        for ring in poly.get("holes") or []:
++            inner = _ring_face(ring)
++            if inner is not None:
++                outer = outer.cut(inner)
++        faces.extend(outer.Faces)
++    if faces:
++        return Part.makeCompound(faces) if len(faces) > 1 else faces[0]
++    rect = outline.get("rect")
++    if rect:
++        x, y = float(rect.get("x", 0)), float(rect.get("y", 0))
++        w, h = float(rect["width"]), float(rect["height"])
++        face = Part.makePlane(w, h, App.Vector(x, y, 0))
++        r = float(rect.get("corner_radius") or 0)
++        if r > 0:
++            face = _rounded_rect(x, y, w, h, min(r, w / 2 - 1e-3, h / 2 - 1e-3))
++        return face
++    x0, y0, x1, y1 = (float(c) for c in data["board"]["bbox"])
++    return Part.makePlane(x1 - x0, y1 - y0, App.Vector(x0, y0, 0))
++
++
++def _rounded_rect(x, y, w, h, r):
++    import Part
++
++    v = App.Vector
++    c = [v(x + r, y + r, 0), v(x + w - r, y + r, 0), v(x + w - r, y + h - r, 0), v(x + r, y + h - r, 0)]
++    s = math.sqrt(0.5) * r
++    edges = [
++        Part.LineSegment(v(x + r, y, 0), v(x + w - r, y, 0)).toShape(),
++        Part.Arc(v(x + w - r, y, 0), c[1] + v(s, -s, 0), v(x + w, y + r, 0)).toShape(),
++        Part.LineSegment(v(x + w, y + r, 0), v(x + w, y + h - r, 0)).toShape(),
++        Part.Arc(v(x + w, y + h - r, 0), c[2] + v(s, s, 0), v(x + w - r, y + h, 0)).toShape(),
++        Part.LineSegment(v(x + w - r, y + h, 0), v(x + r, y + h, 0)).toShape(),
++        Part.Arc(v(x + r, y + h, 0), c[3] + v(-s, s, 0), v(x, y + h - r, 0)).toShape(),
++        Part.LineSegment(v(x, y + h - r, 0), v(x, y + r, 0)).toShape(),
++        Part.Arc(v(x, y + r, 0), c[0] + v(-s, -s, 0), v(x + r, y, 0)).toShape(),
++    ]
++    return Part.Face(Part.Wire(edges))
++
++
++def _hole_tool(hole, z0, z1):
++    import Part
++
++    x, y = float(hole["x"]), float(hole["y"])
++    slot = hole.get("slot")
++    if slot and len(slot) == 2 and abs(float(slot[0]) - float(slot[1])) > 1e-6:
++        w, h = float(slot[0]), float(slot[1])
++        r = min(w, h) / 2
++        if w > h:
++            a, b = App.Vector(x - w / 2 + r, y, z0), App.Vector(x + w / 2 - r, y, z0)
++            mid = Part.makeBox(w - 2 * r, 2 * r, z1 - z0, App.Vector(a.x, y - r, z0))
++        else:
++            a, b = App.Vector(x, y - h / 2 + r, z0), App.Vector(x, y + h / 2 - r, z0)
++            mid = Part.makeBox(2 * r, h - 2 * r, z1 - z0, App.Vector(x - r, a.y, z0))
++        return mid.fuse([Part.makeCylinder(r, z1 - z0, a), Part.makeCylinder(r, z1 - z0, b)])
++    return Part.makeCylinder(float(hole["diameter"]) / 2, z1 - z0, App.Vector(x, y, z0))
++
++
++def board_shape(data):
++    """The board: the outline extruded to the thickness, the holes (not the pins of parts) cut"""
++    t = thickness_of(data)
++    solid = outline_face(data).extrude(App.Vector(0, 0, t))
++    tools = [_hole_tool(h, -1.0, t + 1.0) for h in data.get("holes") or []
++             if h.get("kind") != "pin" and float(h.get("diameter") or 0) > 0]  # fmt: skip
++    if tools:
++        try:
++            cut = solid.cut(tools)
++            if cut.isValid() and cut.Volume > 0:
++                solid = cut
++        except Exception as e:  # noqa: BLE001  (the plate without its holes is still a plate)
++            App.Console.PrintWarning("board: the holes could not be cut (%s)\n" % e)
++    return solid
++
++
++def component_z(comp, thickness):
++    """(z0, z1) of a component's box, None when its height is not known"""
++    z = comp.get("z")
++    if z and len(z) == 2 and z[1] > z[0]:
++        return float(z[0]), float(z[1])
++    h = comp.get("height")
++    if not h or h <= 0:
++        return None
++    if comp.get("side") == "bottom":
++        return -float(h), 0.0
++    return thickness, thickness + float(h)
++
++
++def component_box(comp, thickness):
++    import Part
++
++    zz = component_z(comp, thickness)
++    bbox = comp.get("bbox")
++    if zz is None or not bbox or len(bbox) != 4:
++        return None
++    x0, y0, x1, y1 = (float(c) for c in bbox)
++    if x1 - x0 <= 1e-6 or y1 - y0 <= 1e-6:
++        return None
++    return Part.makeBox(x1 - x0, y1 - y0, zz[1] - zz[0], App.Vector(x0, y0, zz[0]))
++
++
++# --------------------------------------------------------------------------- the document
++def _prop(obj, kind, name, value, doc_text):
++    if name not in obj.PropertiesList:
++        obj.addProperty(kind, name, "Board", QT_TRANSLATE_NOOP("App::Property", doc_text))
++    setattr(obj, name, value)
++
++
++def add_board(doc, source, placement=None, base_dir=None, step=True, label=None):
++    """The board into doc: source is the path of the JSON or its data (dict). Returns the
++    App::Part; its BoardMechSkipped property names the parts without a box (height unknown)"""
++    import Part
++
++    import DesignCheck
++
++    if isinstance(source, dict):
++        data = source
++        check(data)
++        path = ""
++    else:
++        path = os.path.abspath(source)
++        data = load(path)
++        base_dir = base_dir or os.path.dirname(path)
++    t = thickness_of(data)
++    stem = os.path.splitext(os.path.basename(data.get("source") or path or "board"))[0]
++    if stem.endswith(".mech"):
++        stem = stem[:-5]
++    board = doc.addObject("App::Part", "Board")
++    board.Label = label or ("基板 %s" % stem if stem else "基板")
++    board.Placement = placement or App.Placement()
++    DesignCheck.set_one_item(board)
++    _prop(board, "App::PropertyString", BOARD_PROP, path or data.get("source") or "",
++          "The mechanical data of the board (kicad-plus mech export) this was made from")
++    _prop(board, "App::PropertyLength", "BoardThickness", t, "Thickness of the board")
++    holes = [{k: h.get(k) for k in ("ref", "x", "y", "diameter", "kind", "plated", "slot")}
++             for h in data.get("holes") or [] if h.get("kind") in ALIGN_KINDS]  # fmt: skip
++    _prop(board, "App::PropertyString", HOLES_PROP, json.dumps(holes, ensure_ascii=False),
++          "The mounting holes of the board (board coordinates, mm) for the alignment with the enclosure")
++
++    plate = doc.addObject("Part::Feature", "BoardPlate")
++    plate.Label = "%s PCB" % stem if stem else "PCB"
++    plate.Shape = board_shape(data)
++    board.addObject(plate)
++
++    skipped = []
++    for key, name, title in (("tall_components", "BoardTall", "背の高い部品"), ("connectors", "BoardConnectors", "コネクタ")):
++        comps = data.get(key) or []
++        if not comps:
++            continue
++        group = doc.addObject("App::DocumentObjectGroup", name)
++        group.Label = title
++        board.addObject(group)
++        for comp in comps:
++            shape = component_box(comp, t)
++            if shape is None:
++                skipped.append(comp.get("ref") or "?")
++                continue
++            o = doc.addObject("Part::Feature", "BoardPart")
++            o.Label = comp.get("ref") or "?"
++            o.Shape = shape
++            _prop(o, "App::PropertyString", "Reference", comp.get("ref") or "", "Reference of the part on the board")
++            _prop(o, "App::PropertyString", "Value", comp.get("value") or "", "Value of the part")
++            _prop(o, "App::PropertyString", "Footprint", comp.get("footprint") or "", "Footprint of the part")
++            _prop(o, "App::PropertyString", "BoardSide", comp.get("side") or "top", "Side of the board: top or bottom")
++            _prop(o, "App::PropertyString", "HeightSource", comp.get("height_source") or "",
++                  "Where the height came from (the Height field or the 3D model)")
++            group.addObject(o)
++    unknown = [r for r in data.get("unknown_height") or [] if r not in skipped]
++    _prop(board, "App::PropertyStringList", "BoardMechSkipped", skipped + unknown,
++          "Parts of the board without a box: their height is not known")
++
++    step_file = (data.get("step") or {}).get("file")
++    if step and step_file and base_dir:
++        step_path = os.path.join(base_dir, step_file)
++        if os.path.isfile(step_path):
++            try:
++                shape = Part.read(step_path)
++                ref = doc.addObject("Part::Feature", "BoardStep")
++                ref.Label = "%s STEP" % stem if stem else "STEP"
++                ref.Shape = shape
++                board.addObject(ref)
++                ref.Visibility = False  # to look at; the check uses the boxes
++            except Exception as e:  # noqa: BLE001
++                App.Console.PrintWarning("board: %s could not be read (%s)\n" % (step_path, e))
++    _colors(plate, board)
++    doc.recompute()
++    return board
++
++
++def _colors(plate, board):
++    if not App.GuiUp:
++        return
++    try:
++        plate.ViewObject.ShapeColor = (0.1, 0.45, 0.2)
++        for group, color in (("BoardTall", (0.35, 0.35, 0.4)), ("BoardConnectors", (0.75, 0.75, 0.8))):
++            for g in board.Group:
++                if g.Name.startswith(group):
++                    for o in g.Group:
++                        o.ViewObject.ShapeColor = color
++    except Exception:  # noqa: BLE001  (colors only)
++        pass
++
++
++def board_members(board):
++    return {board.Name} | {o.Name for o in board.OutListRecursive}
++
++
++def boards(doc):
++    return [o for o in doc.Objects if o.isDerivedFrom("App::Part") and BOARD_PROP in o.PropertiesList]
++
++
++# --------------------------------------------------------------------------- holes of the enclosure
++def _axis_features(shape, axis):
++    """The round faces of shape whose axis is parallel to axis: (location, radius, 'hole'|'boss', face)"""
++    import Part
++
++    out = []
++    for face in shape.Faces:
++        s = face.Surface
++        if not isinstance(s, Part.Cylinder):
++            continue
++        d = App.Vector(s.Axis)
++        if d.cross(axis).Length > 1e-3:
++            continue
++        loc = App.Vector(s.Center)
++        u0, u1, v0, v1 = face.ParameterRange
++        u, v = (u0 + u1) / 2, (v0 + v1) / 2
++        p = face.valueAt(u, v)
++        n = face.normalAt(u, v)
++        r = p - loc
++        r = r - axis * r.dot(axis)
++        out.append((loc, s.Radius, "hole" if r.dot(n) < 0 else "boss", face))
++    return out
++
++
++def _span(face, axis, origin):
++    """The extent of face along axis, measured from origin"""
++    vals = []
++    for e in face.Edges:
++        for p in e.discretize(8):
++            vals.append((p - origin).dot(axis))
++    return (min(vals), max(vals)) if vals else (0.0, 0.0)
++
++
++def hole_alignment(doc, board, search=SEARCH, tolerance=TOLERANCE):
++    """For each mounting hole of the board: the hole or boss of the enclosure on its axis.
++
++    A row: ref, x, y, diameter (board coordinates), at (the hole's centre on the bottom face, in
++    the document), status ("ok": offset within tolerance, "off": farther, "none": nothing round
++    and parallel within search mm), and when found: part (label), feature ("hole" or "boss"),
++    feature_diameter, offset [dx, dy] (from the board hole to the feature, in the board's x and
++    y), distance, gap (along the axis, from the board's faces to the feature: 0 when it touches
++    or goes through, else the space between)"""
++    import DesignCheck
++
++    rows = []
++    try:
++        holes = json.loads(getattr(board, HOLES_PROP, "") or "[]")
++    except ValueError:
++        holes = []
++    if not holes:
++        return rows
++    pl = board.getGlobalPlacement() if hasattr(board, "getGlobalPlacement") else board.Placement
++    rot = pl.Rotation
++    axis = rot.multVec(App.Vector(0, 0, 1))
++    t = float(getattr(board, "BoardThickness", 1.6))
++    mine = board_members(board)
++    shapes = DesignCheck.parts(doc)
++    feats = []
++    for name, shape in shapes.items():
++        if name in mine:
++            continue
++        o = doc.getObject(name)
++        for loc, radius, kind, face in _axis_features(shape, axis):
++            feats.append((o.Label if o else name, loc, radius, kind, face))
++    for h in holes:
++        local = App.Vector(float(h["x"]), float(h["y"]), 0)
++        at = pl.multVec(local)
++        row = {"ref": h.get("ref"), "x": h["x"], "y": h["y"], "diameter": h.get("diameter"),
++               "kind": h.get("kind"), "at": [round(c, 4) for c in at], "status": "none"}  # fmt: skip
++        found = []
++        for label, loc, radius, kind, face in feats:
++            off = loc - at
++            off = off - axis * off.dot(axis)  # from the board hole's axis to the feature's
++            dist = off.Length
++            if dist > search:
++                continue
++            z0, z1 = _span(face, axis, at)
++            gap = max(0.0, z0 - t, -z1)  # above the top face, or below the bottom face
++            # what holds the board (a boss under it, the hole it goes into) before a hole of a lid
++            # far above on the same axis; then the nearest axis, a hole before its boss
++            found.append((gap > 1.0, round(dist, 3), round(gap, 3), 0 if kind == "hole" else 1, radius, label,
++                          kind, off))  # fmt: skip
++        if found:
++            found.sort(key=lambda f: f[:5])
++            _, dist, gap, _, radius, label, kind, off = found[0]
++            d = rot.inverted().multVec(off)
++            row.update({"part": label, "feature": kind, "feature_diameter": round(2 * radius, 4),
++                        "offset": [round(d.x, 4), round(d.y, 4)], "distance": round(off.Length, 4),
++                        "gap": round(gap, 4), "status": "ok" if off.Length <= tolerance else "off"})  # fmt: skip
++            # a boss with a hole in it: say both
++            for f in found[1:]:
++                if f[5] == label and abs(f[1] - dist) <= 0.01 and f[6] != kind:
++                    row["boss_diameter" if f[6] == "boss" else "hole_diameter"] = round(2 * f[4], 4)
++                    break
++        rows.append(row)
++    return rows
++
++
++def alignment_counts(rows):
++    return {s: sum(1 for r in rows if r["status"] == s) for s in ("ok", "off", "none")}
++
++
++def alignment_lines(rows, translate=lambda c, t: t):
++    """One line a hole, for the console and the report"""
++    out = []
++    for r in rows:
++        name = r.get("ref") or "(%g, %g)" % (r["x"], r["y"])
++        if r["status"] == "none":
++            out.append(translate("BoardMech", "{0} φ{1}: no hole or boss of the enclosure on its axis "
++                                              "(within {2} mm)").format(name, _g(r["diameter"]), _g(SEARCH)))
++            continue
++        what = translate("BoardMech", "hole") if r["feature"] == "hole" else translate("BoardMech", "boss")
++        text = translate("BoardMech", "{0} φ{1}: {2} φ{3} of {4}, offset x {5}, y {6} mm ({7} mm)").format(
++            name, _g(r["diameter"]), what, _g(r["feature_diameter"]), r["part"], _g(r["offset"][0]),
++            _g(r["offset"][1]), _g(r["distance"]))
++        text += translate("BoardMech", ", aligned") if r["status"] == "ok" else translate("BoardMech", ", off")
++        if r.get("gap"):
++            text += translate("BoardMech", ", {0} mm away along the axis").format(_g(r["gap"]))
++        out.append(text)
++    return out
++
++
++def _g(v):
++    if v is None:
++        return "?"
++    v = round(float(v), 3)
++    return ("%.3f" % v).rstrip("0").rstrip(".") if v != int(v) else "%d" % v
++
++
++# --------------------------------------------------------------------------- import
++def insert(filename, docname=None):
++    """File > Import of a .mech.json, and scripts: the board into the document (a new one if none)"""
++    doc = App.getDocument(docname) if docname else App.ActiveDocument
++    if doc is None:
++        doc = App.newDocument()
++    return add_board(doc, filename)
+diff --git a/src/Mod/Unified/BoardMechGui.py b/src/Mod/Unified/BoardMechGui.py
+new file mode 100644
+index 000000000..0360698fa
+--- /dev/null
++++ b/src/Mod/Unified/BoardMechGui.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""基板を読み込む（Unified_ImportBoard）: the mechanical data of kicad-plus (BoardMech.py) into
++the open document, then the mounting holes against the enclosure's holes and bosses.
++
++The board comes in at its own origin (the bottom face at z = 0); move it with the placement
++tools, and the design check sees it as one item (its parts are not checked against each other)
++with its boxes named by reference.
++"""
++
++import os
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtWidgets
++
++import BoardMech
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++translate = App.Qt.translate
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def report(doc, board):
++    """The alignment of the holes, in the report view and as text for a message"""
++    rows = BoardMech.hole_alignment(doc, board)
++    lines = BoardMech.alignment_lines(rows, translate)
++    for line in lines:
++        App.Console.PrintMessage("%s: %s\n" % (board.Label, line))
++    return rows, lines
++
++
++def import_board(path, doc=None):
++    doc = doc or App.ActiveDocument or App.newDocument()
++    doc.openTransaction(translate("BoardMech", "Import board"))
++    try:
++        board = BoardMech.add_board(doc, path)
++    finally:
++        doc.commitTransaction()
++    doc.recompute()
++    return board
++
++
++class ImportBoardCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "Part_Box",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_ImportBoard", "Import Board"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_ImportBoard",
++                "The board of kicad-plus (mech export, .mech.json): the outline at its thickness with its holes, "
++                "and boxes of the tall parts and connectors named by reference, to check against the enclosure. "
++                "Says how far each mounting hole is from the hole or boss of the enclosure",
++            ),
++        }
++
++    def IsActive(self):
++        return not Gui.Control.activeDialog()
++
++    def Activated(self):
++        mw = Gui.getMainWindow()
++        path, _ = QtWidgets.QFileDialog.getOpenFileName(
++            mw, translate("BoardMech", "Import board"), "",
++            translate("BoardMech", "Board mechanical data (*.mech.json *.json)"))  # fmt: skip
++        if not path:
++            return
++        try:
++            board = import_board(path)
++        except ValueError as e:
++            QtWidgets.QMessageBox.warning(mw, translate("BoardMech", "Import board"), str(e))
++            return
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(board)
++        Gui.SendMsgToActiveView("ViewFit")
++        rows, lines = report(board.Document, board)
++        text = translate("BoardMech", "{0}: {1} boxes of parts. Move the board into place, then check the "
++                                      "design and the mounting holes.").format(
++            board.Label, sum(1 for o in board.OutListRecursive if hasattr(o, "Reference")))  # fmt: skip
++        if board.BoardMechSkipped:
++            text += "\n" + translate("BoardMech", "No box (height unknown): {0}").format(", ".join(board.BoardMechSkipped))
++        if any(r["status"] != "none" for r in rows):
++            text += "\n\n" + "\n".join(lines[:20])
++        QtWidgets.QMessageBox.information(mw, translate("BoardMech", "Import board"), text)
++
++
++class BoardHolesCommand:
++    """The mounting holes of the boards in the document against the enclosure, after moving them"""
++
++    def GetResources(self):
++        return {
++            "Pixmap": "Part_Cylinder",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_BoardHoles", "Board Mounting Holes"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_BoardHoles",
++                "For each mounting hole of the imported boards: the hole or boss of the enclosure on its axis, "
++                "how far off it is (x, y of the board) and the gap along the axis",
++            ),
++        }
++
++    def IsActive(self):
++        return App.ActiveDocument is not None and bool(BoardMech.boards(App.ActiveDocument))
++
++    def Activated(self):
++        doc = App.ActiveDocument
++        doc.recompute()
++        parts = []
++        for board in BoardMech.boards(doc):
++            rows, lines = report(doc, board)
++            c = BoardMech.alignment_counts(rows)
++            parts.append(translate("BoardMech", "{0}: {1} aligned, {2} off, {3} with nothing on the axis").format(
++                board.Label, c["ok"], c["off"], c["none"]) + "\n" + "\n".join(lines))  # fmt: skip
++        QtWidgets.QMessageBox.information(Gui.getMainWindow(), translate("BoardMech", "Board mounting holes"),
++                                          "\n\n".join(parts))  # fmt: skip
++
++
++Gui.addCommand("Unified_ImportBoard", ImportBoardCommand())
++Gui.addCommand("Unified_BoardHoles", BoardHolesCommand())
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 6932dcec5..8d96b0071 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -97,6 +97,13 @@ endif(BUILD_GUI)
+ 
+ # Placing a screw with its washer and nut, and the clearance and tapped holes in the parts
+ # (ねじを置く): JIS tables in FastenerData.json, tested headless ("FreeCADCmd -t TestFastener")
++# A board of kicad-plus (mech export) in its enclosure: read, checked with the design check
++# (--board), the mounting holes against the enclosure's ("FreeCADCmd -t TestBoardMech")
++list(APPEND Unified_Scripts BoardMech.py TestBoardMech.py)
++if(BUILD_GUI)
++    list(APPEND Unified_Scripts BoardMechGui.py)
++endif(BUILD_GUI)
++
+ list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts FastenerGui.py)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 60c743411..3fcf193f5 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -155,5 +155,8 @@ ALIASES = {
+     "Std_Redo": ["やり直し", "リドゥ", "Redo"],
+     "Unified_AIChat": ["AI", "チャット", "相談", "Claude"],
+     "Unified_DesignCheck": ["検査", "設計の検査", "チェック", "DRC", "Check"],
++    "Unified_ImportBoard": ["基板を読み込む", "基板", "プリント基板", "KiCad", "kicad-plus", "mech", "基板と箱",
++                            "ケースと基板", "筐体", "Board", "PCB"],
++    "Unified_BoardHoles": ["基板の取付穴", "取付穴", "穴の位置合わせ", "ボス", "基板の穴", "Mounting holes"],
+     "Unified_DesignCheckOneItem": ["1 つの品物", "ひとつの品物", "干渉を調べない", "重なりを除く", "One item"],
+ }
+diff --git a/src/Mod/Unified/CommandCatalog.json b/src/Mod/Unified/CommandCatalog.json
+index 60482a277..5fd6946f8 100644
+--- a/src/Mod/Unified/CommandCatalog.json
++++ b/src/Mod/Unified/CommandCatalog.json
+@@ -52151,6 +52151,20 @@
+ "wb": ""
+ },
+ {
++"ctx": "Unified_BoardHoles",
++"en": "Board Mounting Holes",
++"en_raw": "Board Mounting Holes",
++"icon": "Part_Cylinder",
++"ja": "基板の取付穴",
++"module": "",
++"module_wb": "",
++"name": "Unified_BoardHoles",
++"places": [],
++"tip_en": "For each mounting hole of the imported boards: the hole or boss of the enclosure on its axis, how far off it is (x, y of the board) and the gap along the axis",
++"tip_ja": "読み込んだ基板の取付穴ごとに、軸の上にある箱の穴・ボスと、そのずれ（基板の x・y）、軸の向きのすき間を出します",
++"wb": ""
++},
++{
+ "ctx": "Unified_DesignCheck",
+ "en": "Design check",
+ "en_raw": "Design check",
+@@ -52277,6 +52291,20 @@
+ "wb": ""
+ },
+ {
++"ctx": "Unified_ImportBoard",
++"en": "Import Board",
++"en_raw": "Import Board",
++"icon": "Part_Box",
++"ja": "基板を読み込む",
++"module": "",
++"module_wb": "",
++"name": "Unified_ImportBoard",
++"places": [],
++"tip_en": "The board of kicad-plus (mech export, .mech.json): the outline at its thickness with its holes, and boxes of the tall parts and connectors named by reference, to check against the enclosure. Says how far each mounting hole is from the hole or boss of the enclosure",
++"tip_ja": "kicad-plus の基板（mech export の .mech.json）を読み込みます。外形を厚さで押し出した板と穴、背の高い部品・コネクタの箱（名前は部品番号）で、箱との重なりを調べられます。取付穴ごとに、箱の穴・ボスとのずれも出します",
++"wb": ""
++},
++{
+ "ctx": "Unified_InsertHere",
+ "en": "Insert Here",
+ "en_raw": "Insert Here",
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 9b084dd98..6139288f6 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11909,6 +11909,28 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>選んだ穴に合うねじを入れます。太さは穴の径（下穴・キリ穴）から、長さは締める厚さから決め、穴の軸に合わせて置きます</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_ImportBoard</name>
++    <message>
++        <source>Import Board</source>
++        <translation>基板を読み込む</translation>
++    </message>
++    <message>
++        <source>The board of kicad-plus (mech export, .mech.json): the outline at its thickness with its holes, and boxes of the tall parts and connectors named by reference, to check against the enclosure. Says how far each mounting hole is from the hole or boss of the enclosure</source>
++        <translation>kicad-plus の基板（mech export の .mech.json）を読み込みます。外形を厚さで押し出した板と穴、背の高い部品・コネクタの箱（名前は部品番号）で、箱との重なりを調べられます。取付穴ごとに、箱の穴・ボスとのずれも出します</translation>
++    </message>
++</context>
++<context>
++    <name>Unified_BoardHoles</name>
++    <message>
++        <source>Board Mounting Holes</source>
++        <translation>基板の取付穴</translation>
++    </message>
++    <message>
++        <source>For each mounting hole of the imported boards: the hole or boss of the enclosure on its axis, how far off it is (x, y of the board) and the gap along the axis</source>
++        <translation>読み込んだ基板の取付穴ごとに、軸の上にある箱の穴・ボスと、そのずれ（基板の x・y）、軸の向きのすき間を出します</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_PlaceFastener</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index ec8af492c..3f6f1a9d6 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1073,6 +1073,61 @@
+         <translation>{0}。</translation>
+     </message>
+ </context>
++<context>
++    <name>BoardMech</name>
++    <message>
++        <source>{0} φ{1}: no hole or boss of the enclosure on its axis (within {2} mm)</source>
++        <translation>{0} φ{1}: 軸の上（{2} mm 以内）に箱の穴もボスも無い</translation>
++    </message>
++    <message>
++        <source>hole</source>
++        <translation>穴</translation>
++    </message>
++    <message>
++        <source>boss</source>
++        <translation>ボス</translation>
++    </message>
++    <message>
++        <source>{0} φ{1}: {2} φ{3} of {4}, offset x {5}, y {6} mm ({7} mm)</source>
++        <translation>{0} φ{1}: {4} の{2} φ{3}、ずれ x {5}・y {6} mm（{7} mm）</translation>
++    </message>
++    <message>
++        <source>, aligned</source>
++        <translation>、合っている</translation>
++    </message>
++    <message>
++        <source>, off</source>
++        <translation>、ずれている</translation>
++    </message>
++    <message>
++        <source>, {0} mm away along the axis</source>
++        <translation>、軸の向きに {0} mm 離れている</translation>
++    </message>
++    <message>
++        <source>Import board</source>
++        <translation>基板を読み込む</translation>
++    </message>
++    <message>
++        <source>Board mechanical data (*.mech.json *.json)</source>
++        <translation>基板の機構データ (*.mech.json *.json)</translation>
++    </message>
++    <message>
++        <source>{0}: {1} boxes of parts. Move the board into place, then check the design and the mounting holes.</source>
++        <translation>{0}: 部品の箱 {1} 個。基板を置き場所へ動かしてから、設計の検査と基板の取付穴で確かめてください。</translation>
++    </message>
++    <message>
++        <source>No box (height unknown): {0}</source>
++        <translation>箱を作らなかった部品（高さが分からない）: {0}</translation>
++    </message>
++    <message>
++        <source>{0}: {1} aligned, {2} off, {3} with nothing on the axis</source>
++        <translation>{0}: 合っている {1}・ずれている {2}・軸の上に何も無い {3}</translation>
++    </message>
++    <message>
++        <source>Board mounting holes</source>
++        <translation>基板の取付穴</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_DesignCheck</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index e8b08a992..abc3db8ee 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -160,6 +160,8 @@ Gui::MenuItem* Workbench::classicMenuBar() const
+           << "Separator"
+           << "Unified_DesignCheck"
+           << "Unified_DesignCheckOneItem"
++          << "Unified_ImportBoard"
++          << "Unified_BoardHoles"
+           << "Unified_AIChat"
+           << "Part_CheckGeometry";
+ 
+@@ -455,7 +457,7 @@ Gui::MenuItem* Workbench::setupMenuBar() const
+     auto exportMenu = new Gui::MenuItem;
+     exportMenu->setCommand("Unified Import Export");
+     // Out by purpose; any format at the end
+-    *exportMenu << "Std_Import" << "Separator"
++    *exportMenu << "Std_Import" << "Unified_ImportBoard" << "Separator"
+                 << "Unified_Export3DPrint" << "Unified_ExportCAD" << "Unified_Export2D"
+                 << "Std_ViewScreenShot" << "Std_Export" << "Separator"
+                 << "Std_Print" << "Std_PrintPreview" << "Std_PrintPdf";
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index df52df782..5b3aa5d3f 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -58,6 +58,8 @@ class UnifiedWorkbench(Workbench):
+         import DesignCheckGui
+         # ねじを置く: ボルト・座金・ナットと、相手の部品のキリ穴・タップ穴（Fastener.py）
+         load_optional("FastenerGui")
++        # 基板を読み込む: kicad-plus の基板の機構データ（.mech.json）と、箱の穴・ボスとの位置合わせ
++        load_optional("BoardMechGui")
+         # AI チャット（右のドック）。AI が実行するコードは毎回、利用者の承認を取ってから
+         import AIChatGui  # noqa: F401  (Unified_AIChat, Unified_AIChatAsk)
+ 
+diff --git a/src/Mod/Unified/TestBoardMech.py b/src/Mod/Unified/TestBoardMech.py
+new file mode 100644
+index 000000000..425e4c6c1
+--- /dev/null
++++ b/src/Mod/Unified/TestBoardMech.py
+@@ -0,0 +1,201 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# A board of kicad-plus (mech export, docs/mech-bridge.md of kicad-plus) in its enclosure: the
++# board read into the document, the check with --board, the mounting holes against the bosses.
++# Synthetic data written by hand to the schema "kicad-plus/mech-bridge/1":
++#   FreeCADCmd -t TestBoardMech
++
++import json
++import math
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++import Part
++
++import BoardMech
++import DesignCheck
++
++V = App.Vector
++HOLES = [(4, 4), (76, 4), (76, 46), (4, 46)]
++
++
++def board_data():
++    """80 x 50 x 1.6 with a 10 x 10 cutout, 4 mounting holes φ3.2, a slot, a pin; C1 tall on top,
++    U1 under, J1 a connector at the edge, U3 of unknown height"""
++    return {
++        "schema": "kicad-plus/mech-bridge/1",
++        "units": "mm",
++        "source": "test.kicad_pcb",
++        "origin": {"kind": "bbox", "kicad": [100.0, 150.0]},
++        "board": {"thickness": 1.6, "bbox": [0.0, 0.0, 80.0, 50.0]},
++        "outline": {
++            "polygons": [{"outer": [[0, 0], [80, 0], [80, 50], [0, 50], [0, 0]],
++                          "holes": [[[30, 20], [40, 20], [40, 30], [30, 30]]]}],  # fmt: skip
++            "edges": [],
++        },
++        "holes": [{"ref": "H%d" % (i + 1), "pad": "", "x": x, "y": y, "diameter": 3.2, "plated": False,
++                   "kind": "mounting"} for i, (x, y) in enumerate(HOLES)]  # fmt: skip
++        + [{"ref": "J1", "pad": "", "x": 10.0, "y": 25.0, "diameter": 1.0, "slot": [3.0, 1.0], "kind": "npth"},
++           {"ref": "U1", "pad": "1", "x": 60.0, "y": 25.0, "diameter": 0.8, "kind": "pin"}],  # fmt: skip
++        "tall_components": [
++            {"ref": "C1", "value": "470uF", "footprint": "CP_Radial_D10.0mm", "side": "top", "rotation": 0.0,
++             "x": 55.0, "y": 25.0, "bbox": [50.0, 20.0, 60.0, 30.0], "height": 16.5,
++             "height_source": "3D model", "z": [1.6, 18.1]},
++            {"ref": "U1", "value": "REG", "footprint": "TO-220", "side": "bottom", "rotation": 0.0,
++             "x": 20.0, "y": 10.0, "bbox": [15.0, 8.0, 25.0, 12.0], "height": 4.0, "height_source": "Height"},
++            {"ref": "U3", "value": "?", "footprint": "X", "side": "top", "rotation": 0.0, "x": 65.0, "y": 40.0,
++             "bbox": [63.0, 38.0, 67.0, 42.0], "height": None, "height_source": None},
++        ],
++        "min_height": 3.0,
++        "connectors": [
++            {"ref": "J1", "value": "USB_C", "footprint": "USB_C", "side": "top", "rotation": 90.0, "x": 0.5,
++             "y": 25.0, "bbox": [-1.2, 20.5, 7.3, 29.5], "height": 3.3, "height_source": "3D model",
++             "z": [1.6, 4.9]},
++        ],
++        "unknown_height": ["U3"],
++    }  # fmt: skip
++
++
++def write(folder, data, name="board.mech.json"):
++    path = os.path.join(folder, name)
++    with open(path, "w", encoding="utf-8") as f:
++        json.dump(data, f, ensure_ascii=False)
++    return path
++
++
++def enclosure(doc, placement=App.Placement(), off=None, boss_top=10.0):
++    """A floor 2 mm thick with bosses φ6 (hole φ2.5) up to boss_top under the board's holes (board
++    coordinates through placement); off: {hole index: (dx, dy) in the document}"""
++    floor = doc.addObject("Part::Feature", "Floor")
++    shape = Part.makeBox(120, 120, 2, V(-20, -35, 0))
++    for i, (x, y) in enumerate(HOLES):
++        c = placement.multVec(V(x, y, 0))
++        dx, dy = (off or {}).get(i, (0, 0))
++        at = V(c.x + dx, c.y + dy, 2)
++        boss = Part.makeCylinder(3, boss_top - 2, at).cut(Part.makeCylinder(1.25, boss_top, at))
++        shape = shape.fuse(boss)
++    floor.Shape = shape.removeSplitter()
++    floor.Label = "Case"
++    return floor
++
++
++class ReadTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("boardread")
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def test_board_and_boxes(self):
++        board = BoardMech.add_board(self.doc, write(self.tmp, board_data()))
++        self.assertEqual(board.Label, "基板 test")
++        self.assertTrue(getattr(board, DesignCheck.ONE_ITEM_PROP))
++        plate = [o for o in board.Group if o.Name.startswith("BoardPlate")][0]
++        # the outline less the cutout, the 4 holes and the slot; not the pin
++        slot = 2 * 1.0 + math.pi * 0.5 ** 2
++        area = 80 * 50 - 100 - 4 * math.pi * 1.6 ** 2 - slot
++        self.assertAlmostEqual(plate.Shape.Volume, area * 1.6, places=2)
++        self.assertAlmostEqual(plate.Shape.BoundBox.ZMax, 1.6, places=6)
++        boxes = {o.Label: o for o in board.OutListRecursive if hasattr(o, "Reference")}
++        self.assertEqual(sorted(boxes), ["C1", "J1", "U1"])
++        c1 = boxes["C1"].Shape.BoundBox
++        self.assertEqual((c1.XMin, c1.YMin, c1.ZMin, c1.XMax, c1.YMax, c1.ZMax), (50, 20, 1.6, 60, 30, 18.1))
++        u1 = boxes["U1"].Shape.BoundBox  # under the board, from its height
++        self.assertEqual((u1.ZMin, u1.ZMax), (-4, 0))
++        self.assertEqual(boxes["J1"].Value, "USB_C")
++        self.assertEqual(list(board.BoardMechSkipped), ["U3"])
++        # the pieces of the board are one item: no overlaps among them (J1 over the edge, C1 on it)
++        self.assertEqual(DesignCheck.interference_report(self.doc)["count"], 0)
++
++    def test_rect_form_and_placement(self):
++        data = {"units": "mm", "outline": {"rect": {"x": 0, "y": 0, "width": 80, "height": 50, "corner_radius": 3}},
++                "holes": [{"x": 4, "y": 4, "diameter": 3.2}]}  # fmt: skip
++        pl = BoardMech.parse_placement("10,20,5,0,0,90")
++        board = BoardMech.add_board(self.doc, data, placement=pl)
++        plate = board.Group[0]
++        area = 80 * 50 - (4 - math.pi) * 9 - math.pi * 1.6 ** 2
++        self.assertAlmostEqual(plate.Shape.Volume, area * 1.6, places=2)
++        bb = DesignCheck.parts(self.doc)[plate.Name].BoundBox  # turned about z: x from -40 to 10
++        self.assertAlmostEqual(bb.XMin, -40, places=6)
++        self.assertAlmostEqual(bb.YMax, 100, places=6)
++        self.assertAlmostEqual(bb.ZMin, 5, places=6)
++
++    def test_placement_order(self):
++        pl = BoardMech.parse_placement("0,0,0,90,0,90")  # about x, then about z
++        self.assertTrue(pl.multVec(V(0, 1, 0)).isEqual(V(0, 0, 1), 1e-9))
++        self.assertTrue(pl.multVec(V(1, 0, 0)).isEqual(V(0, 1, 0), 1e-9))
++        self.assertTrue(BoardMech.parse_placement("0,0,5").Base.isEqual(V(0, 0, 5), 1e-12))
++        with self.assertRaises(ValueError):
++            BoardMech.parse_placement("a,b")
++
++    def test_not_a_board(self):
++        with self.assertRaises(ValueError):
++            BoardMech.load(write(self.tmp, {"units": "inch", "outline": {"rect": {"width": 1, "height": 1}}}))
++        with self.assertRaises(ValueError):
++            BoardMech.load(write(self.tmp, {"schema": "something/else", "outline": {}}))
++        with self.assertRaises(ValueError):
++            BoardMech.load(os.path.join(self.tmp, "missing.json"))
++
++    def test_step_kept_hidden(self):
++        data = board_data()
++        Part.makeBox(80, 50, 1.6).exportStep(os.path.join(self.tmp, "board.step"))
++        data["step"] = {"file": "board.step", "origin": "same", "z0": "board bottom"}
++        board = BoardMech.add_board(self.doc, write(self.tmp, data))
++        step = [o for o in board.Group if o.Name.startswith("BoardStep")]
++        self.assertEqual(len(step), 1)
++        self.assertFalse(step[0].Visibility)
++        self.assertNotIn(step[0].Name, DesignCheck.parts(self.doc))  # the check uses the boxes
++
++
++class HoleAlignmentTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("boardholes")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_on_bosses(self):
++        pl = BoardMech.parse_placement("0,0,10")
++        enclosure(self.doc, pl, off={3: (0.3, -0.2)})
++        board = BoardMech.add_board(self.doc, board_data(), placement=pl)
++        rows = {r["ref"]: r for r in BoardMech.hole_alignment(self.doc, board)}
++        self.assertEqual(sorted(rows), ["H1", "H2", "H3", "H4"])  # mounting holes only
++        for ref in ("H1", "H2", "H3"):
++            self.assertEqual(rows[ref]["status"], "ok", rows[ref])
++            self.assertEqual((rows[ref]["feature"], rows[ref]["feature_diameter"], rows[ref]["boss_diameter"]),
++                             ("hole", 2.5, 6.0))  # fmt: skip
++            self.assertEqual(rows[ref]["gap"], 0)  # the board sits on the boss
++            self.assertEqual(rows[ref]["part"], "Case")
++        h4 = rows["H4"]
++        self.assertEqual(h4["status"], "off")
++        self.assertAlmostEqual(h4["offset"][0], 0.3, places=4)
++        self.assertAlmostEqual(h4["offset"][1], -0.2, places=4)
++        self.assertEqual(BoardMech.alignment_counts(rows.values()), {"ok": 3, "off": 1, "none": 0})
++        self.assertIn("H4 φ3.2: hole φ2.5 of Case, offset x 0.3, y -0.2 mm (0.361 mm), off",
++                      BoardMech.alignment_lines([h4]))  # fmt: skip
++
++    def test_turned_board_offsets_in_its_own_axes(self):
++        pl = BoardMech.parse_placement("100,0,12,0,0,90")
++        enclosure(self.doc, pl, off={0: (0.5, 0)})
++        board = BoardMech.add_board(self.doc, board_data(), placement=pl)
++        rows = {r["ref"]: r for r in BoardMech.hole_alignment(self.doc, board)}
++        # 0.5 mm along the document's x is along -y of the board turned by 90°
++        self.assertAlmostEqual(rows["H1"]["offset"][0], 0, places=4)
++        self.assertAlmostEqual(rows["H1"]["offset"][1], -0.5, places=4)
++        # the bosses end 2 mm under the board
++        self.assertAlmostEqual(rows["H2"]["gap"], 2.0, places=3)
++        self.assertEqual(rows["H2"]["status"], "ok")
++
++    def test_nothing_there(self):
++        board = BoardMech.add_board(self.doc, board_data())
++        rows = BoardMech.hole_alignment(self.doc, board)
++        self.assertEqual({r["status"] for r in rows}, {"none"})
++        self.assertIn("no hole or boss of the enclosure", BoardMech.alignment_lines(rows)[0])
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

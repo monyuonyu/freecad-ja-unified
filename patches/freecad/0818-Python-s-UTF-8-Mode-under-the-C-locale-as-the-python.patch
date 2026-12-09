@@ -1,0 +1,147 @@
+From b10368e129d9a1c3835d1fb265daddba34f165fb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:29:08 +0900
+Subject: [PATCH 818/821] Python's UTF-8 Mode under the C locale, as the python
+ program has it
+
+FreeCAD starts Python from an isolated config, which leaves the UTF-8 Mode
+off under LANG=C (the python program turns it on there by itself, PEP 540).
+File names were then encoded in ASCII: os.makedirs of a Japanese folder name
+raised UnicodeEncodeError and a PDF written by TechDraw as a Japanese name was
+said not written (TestPartsShelf, TestDrawingPdf under LANG=C). The mode is
+now on when LC_CTYPE is C or POSIX; another locale is left as it is, and
+PYTHONUTF8=0 or 1 says it whatever the locale.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Base/Interpreter.cpp         | 45 ++++++++++++++++++++++++++++++++
+ src/Mod/Unified/TestCliExport.py | 42 +++++++++++++++++++++++++++++
+ 2 files changed, 87 insertions(+)
+
+diff --git a/src/Base/Interpreter.cpp b/src/Base/Interpreter.cpp
+index 227a9d430..cac29ffc3 100644
+--- a/src/Base/Interpreter.cpp
++++ b/src/Base/Interpreter.cpp
+@@ -24,6 +24,9 @@
+  ***************************************************************************/
+ 
+ #include <cassert>
++#include <clocale>
++#include <cstdlib>
++#include <cstring>
+ #include <sstream>
+ #include <boost/regex.hpp>
+ 
+@@ -611,10 +614,42 @@ std::string InterpreterSingleton::getPythonPath()
+     return result;
+ }
+ 
++namespace
++{
++// Python's UTF-8 Mode under the C / POSIX locale (LANG=C, LC_ALL=C, a service, a container, ssh
++// without the locale variables). The python program turns it on there by itself (PEP 540), but an
++// embedded interpreter started from an isolated config does not: file names were then encoded in
++// ASCII, so os.makedirs("ブラケット") raised UnicodeEncodeError and os.path.isfile() said False
++// for a PDF that TechDraw had written as "部品図.pdf" (field report 2026-12). With the mode on,
++// file names, open() and the standard streams are UTF-8, as they are in every UTF-8 locale.
++// Another locale (ja_JP.eucJP, Windows' code pages) is left as it is. PYTHONUTF8=1 or 0, as for
++// python, turns it on or off whatever the locale.
++bool wantPythonUtf8Mode()
++{
++    if (const char* env = getenv("PYTHONUTF8")) {
++        if (strcmp(env, "1") == 0) {
++            return true;
++        }
++        if (strcmp(env, "0") == 0) {
++            return false;
++        }
++    }
++#ifdef FC_OS_WIN32
++    return false;
++#else
++    const char* ctype = setlocale(LC_CTYPE, nullptr);
++    return !ctype || strcmp(ctype, "C") == 0 || strcmp(ctype, "POSIX") == 0;
++#endif
++}
++}  // namespace
++
+ #if PY_VERSION_HEX < 0x030b0000
+ std::string InterpreterSingleton::init(int argc, char* argv[])
+ {
+     if (!Py_IsInitialized()) {
++        if (wantPythonUtf8Mode()) {
++            Py_UTF8Mode = 1;
++        }
+         Py_SetProgramName(Py_DecodeLocale(argv[0], nullptr));
+         // There is a serious bug in VS from 2010 until 2013 where the file descriptor for stdin,
+         // stdout or stderr returns a valid value for GUI applications (i.e. subsystem = Windows)
+@@ -658,6 +693,16 @@ namespace
+ void initInterpreter(int argc, char* argv[])
+ {
+     PyStatus status;
++    if (wantPythonUtf8Mode()) {
++        // before the arguments are decoded (PyConfig_SetBytesArgv pre-initializes otherwise)
++        PyPreConfig preconfig;
++        PyPreConfig_InitIsolatedConfig(&preconfig);
++        preconfig.utf8_mode = 1;
++        status = Py_PreInitialize(&preconfig);
++        if (PyStatus_Exception(status)) {
++            throw Base::RuntimeError("Failed to pre-initialize Python");
++        }
++    }
+     PyConfig config;
+     PyConfig_InitIsolatedConfig(&config);
+     config.isolated = 0;
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index cf195d43f..6f2cb697c 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -809,3 +809,45 @@ class NoShapeTest(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class CLocaleTest(unittest.TestCase):
++    """Under LANG=C, Python's UTF-8 Mode is on as for the python program (PEP 540): Japanese file
++    and folder names worked only in a UTF-8 locale (field report 2026-12: os.makedirs("ブラケット")
++    raised UnicodeEncodeError, a PDF written as 部品図.pdf was said not written)"""
++
++    CODE = "import sys; print('MODE', sys.flags.utf8_mode, sys.getfilesystemencoding())"
++
++    def mode(self, **env):
++        base = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k not in ("LANG", "PYTHONUTF8")}
++        proc = subprocess.run([DrawingPdf._freecadcmd(), "-c", self.CODE], capture_output=True, timeout=120,
++                              stdin=subprocess.DEVNULL, env=dict(base, **env))  # fmt: skip
++        out = proc.stdout.decode("utf-8", "replace")
++        self.assertIn("MODE", out, out + proc.stderr.decode("utf-8", "replace"))
++        return out[out.index("MODE"):].split()[1:3]
++
++    def test_c_locale(self):
++        self.assertEqual(self.mode(LANG="C"), ["1", "utf-8"])
++        self.assertEqual(self.mode(LC_ALL="POSIX"), ["1", "utf-8"])
++        self.assertEqual(self.mode(), ["1", "utf-8"])  # no locale variables at all
++
++    def test_utf8_locale_unchanged(self):
++        self.assertEqual(self.mode(LANG="C.UTF-8"), ["0", "utf-8"])
++
++    def test_pythonutf8_says(self):
++        self.assertEqual(self.mode(LANG="C", PYTHONUTF8="0")[0], "0")
++        self.assertEqual(self.mode(LANG="C.UTF-8", PYTHONUTF8="1")[0], "1")
++
++    def test_japanese_names(self):
++        folder = tempfile.mkdtemp(prefix="names-")
++        try:
++            path = os.path.join(folder, "ブラケット", "部品図.step")
++            code = ("import os, Part; os.makedirs(os.path.dirname(%r)); Part.makeBox(1, 2, 3).exportStep(%r); "
++                    "print('FOUND', os.path.isfile(%r))" % (path, path, path))  # fmt: skip
++            env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "PYTHONUTF8"}
++            proc = subprocess.run([DrawingPdf._freecadcmd(), "-c", code], capture_output=True, timeout=120,
++                                  stdin=subprocess.DEVNULL, env=dict(env, LANG="C"))  # fmt: skip
++            self.assertIn("FOUND True", proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))
++            self.assertTrue(os.path.isfile(path))
++        finally:
++            shutil.rmtree(folder, ignore_errors=True)
+-- 
+2.43.0
+

@@ -499,6 +499,12 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 - **バックアップと起動**:
   - git の管理下では `*.FCBak` を作らない（設定で変えられる。置き場所のフォルダも選べる）。
   - `--update` は `freecad-plus` と `freecadcmd-plus` の両方を同じ版に切り替える。
+- **基板と箱の干渉を 1 コマンドで**: kicad-plus の `mech export` で書き出した JSON を読み、基板の外形・取付穴・背の高い部品を部品番号つきで置く。
+  - コマンドの形: `freecadcmd-plus 箱.FCStd --board 基板.mech.json --board-placement x,y,z,rx,ry,rz --design-check`
+  - 取付穴ごとに、箱の穴・ボスとのずれを出す。
+  - 画面では「基板を読み込む」「基板の取付穴」。
+- 「ねじを置く」を道具の列と Ctrl+K の検索に入れた
+- C ロケール（LANG=C の ssh・サービス・コンテナ）でも、日本語のファイル名・フォルダ名が壊れない。Python の UTF-8 Mode を入れる
 - 設計の検査の説明を書いた → [docs/design-check.md](docs/design-check.md)
 
 ## 0.10.0 の変更
