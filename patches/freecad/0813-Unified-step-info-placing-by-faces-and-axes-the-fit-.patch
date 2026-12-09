@@ -1,0 +1,2403 @@
+From 13d265ea5a784b20519e67a9bd0bcbf7ccd6693c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:12:02 +0900
+Subject: [PATCH 813/817] Unified: --step-info, placing by faces and axes, the
+ fit check, --mass, progress by default
+
+From the field report of 2026-12-09 (FreeCAD 3, 5, 8, the common items,
+wish-list 7; synthetic test parts only):
+
+- --step-info part.step: the size, the principal axes, the round faces
+  (axis, radius, length, hole or boss), the flat faces by direction and
+  the likely mounting faces (the largest, those with holes), with the
+  face names; --json, or -o info.json (StepTools.info / text).
+- StepTools.read / insert: a STEP read once per process for the same
+  path, modification time and size (Part.read is unchanged). A plate of
+  158 faces: 172 ms a read, 0.05 ms from the cache.
+- MatePlace.place(obj, face_on=, axis_to= | parallel=, offset=, ref=, at=):
+  the smallest rotation that puts the face against the target face and
+  the axis on the target axis; what stays free goes as near `at` as it
+  can; the residual is returned (constraints that cannot both hold keep
+  the face exact and say so). --place place.json places and saves.
+- MatePlace.fit_check / --fit-check "TNut,Rail": the penetration (volume,
+  depth, box), the gap, and per mating pair the gap or penetration of
+  facing flat faces and the radial gap of coaxial round faces. A T-nut
+  turned 90 degrees in its slot shows its ends 4 mm in the slot's walls;
+  a penetration ends in exit code 1.
+- --mass [out.json] [--json] [--mass-density map.json]: each part's
+  material, density, mass and centre of gravity, by group and in all.
+  Materials from MassReport.set_material (MaterialName), Density or Mass
+  properties, the material, a code in the label (SUS304), else steel,
+  named as assumed; a table of 40 common materials.
+- The progress and the seconds of each step on stderr by default for
+  --render, --export-web, --export-drawings, --design-check and the
+  others (CliProgress); --quiet turns it off. stdout is unchanged.
+- --json: the JSON of these on stdout; with --design-check it changes
+  nothing (its output is JSON).
+- --web-small for --export-web, --install-launchers and --no-launchers
+  for the update.
+- --help: a section of common flows (a maker's STEP placed and checked,
+  drawings, check and fix and check again, mass, updates), apart from the
+  design check's section.
+
+Tests: TestFieldReport (16), TestUpdate (launchers), TestCliExport
+(the progress lines are not the error line).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp            | 216 ++++++++-
+ src/Mod/Part/PartViews.py          |  32 +-
+ src/Mod/Unified/CMakeLists.txt     |   5 +
+ src/Mod/Unified/CliProgress.py     |  74 ++++
+ src/Mod/Unified/MassReport.py      | 309 +++++++++++++
+ src/Mod/Unified/MatePlace.py       | 677 +++++++++++++++++++++++++++++
+ src/Mod/Unified/StepTools.py       | 343 +++++++++++++++
+ src/Mod/Unified/TestCliExport.py   |   4 +-
+ src/Mod/Unified/TestFieldReport.py | 445 +++++++++++++++++++
+ 9 files changed, 2085 insertions(+), 20 deletions(-)
+ create mode 100644 src/Mod/Unified/CliProgress.py
+ create mode 100644 src/Mod/Unified/MassReport.py
+ create mode 100644 src/Mod/Unified/MatePlace.py
+ create mode 100644 src/Mod/Unified/StepTools.py
+ create mode 100644 src/Mod/Unified/TestFieldReport.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index d7357fd01..c90fc9097 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -41,6 +41,8 @@
+ # include <boost/scope_exit.hpp>
+ # include <chrono>
+ #include <format>
++#include <iomanip>
++#include <iostream>
+ # include <optional>
+ # include <memory>
+ # include <utility>
+@@ -2602,6 +2604,76 @@ static std::string designCheckHelp(const std::string& prog)
+     return str.str();
+ }
+ 
++// The section of --help with flows to copy (field report 2026-12-09, common items): a STEP of a
++// maker placed and checked, the drawings, the check, fix and check again. Kept apart from the
++// design check's own section
++static std::string commonFlowsHelp(const std::string& prog)
++{
++    std::stringstream str;
++    if (helpInJapanese()) {
++        str << "よくある使い方（そのまま貼って使える流れ）:\n"
++               "  出力の形: --design-check は JSON（--json を付けなくてよい。付けても同じ）。--step-info・--mass・\n"
++               "    --place・--fit-check は文の一覧で、--json で JSON。進行と所要時間は標準エラーに出る（--quiet で消す）\n"
++               "  1. メーカーの STEP を取り込んで置き、はまっているか確かめる:\n"
++               "    " << prog << " --step-info tnut.step                  外形・主軸・円筒面・平面・取付面の候補（面の名前つき）\n"
++               "    " << prog << " --step-info tnut.step -o tnut.json     同じものを JSON のファイルに\n"
++               "    place.json: [{\"object\": \"TNut\", \"face_on\": [\"TNut.Face1\", \"Rail.Face4\"],\n"
++               "                 \"parallel\": [\"TNut.Edge2\", [1, 0, 0]], \"ref\": \"center\", \"at\": [30, 10, 0],\n"
++               "                 \"fit\": [\"Rail\"]}]\n"
++               "    " << prog << " model.FCStd --place place.json         面と軸で置いて保存（最小の回転、残りの誤差を出す）\n"
++               "    " << prog << " model.FCStd --fit-check \"TNut,Rail\"   接触・すきま・食い込み（食い込みは終了コード 1）\n"
++               "    スクリプトでは: StepTools.insert(\"tnut.step\", doc)（同じファイルは 1 回だけ読む）、\n"
++               "      MatePlace.place(obj, face_on=(..., ...), axis_to=(..., ...))、MatePlace.fit_check(obj, [rail])\n"
++               "  2. 図面を出す:\n"
++               "    " << prog << " model.FCStd --export-drawings out/sheet.pdf --check-layout   ページごとに PDF\n"
++               "    " << prog << " model.FCStd --render out/iso.png --view iso,front --colors \"Frame*=#909090\"\n"
++               "    " << prog << " model.FCStd --export-web out/model.html --web-small 40    小さい部品を粗く（軽く）\n"
++               "  3. 調べる → 直す → もう一度調べる:\n"
++               "    " << prog << " model.FCStd --design-check --design-check-out check1.json\n"
++               "    （モデルを直して保存。重なりの直し方は上の「設計の検査」）\n"
++               "    " << prog << " model.FCStd --design-check --design-check-out check2.json\n"
++               "    " << prog << " model.FCStd --design-check --no-ignore --strict --design-check-out final.json\n"
++               "  4. 重さと重心:\n"
++               "    " << prog << " model.FCStd --mass                     部品ごと・まとまりごと・全体（材質が無い部品は鋼とみなして名前を出す）\n"
++               "    " << prog << " model.FCStd --mass mass.json --mass-density materials.json\n"
++               "  5. 更新:\n"
++               "    " << prog << " --check-update                         新しい版があるか（gh が無くてよい。あれば終了コード 10）\n"
++               "    " << prog << " --update ~/opt/freecad-plus            取ってきて確かめ、ランチャー（freecad-plus・freecadcmd-plus）を切り替える\n\n";
++    }
++    else {
++        str << "Common flows (to copy and paste):\n"
++               "  Output: --design-check writes JSON (no --json needed; given, it changes nothing). --step-info,\n"
++               "    --mass, --place and --fit-check write text, --json makes it JSON. The progress and the seconds\n"
++               "    of each step go to stderr (--quiet: none)\n"
++               "  1. A maker's STEP: what it is like, placed by faces and axes, checked:\n"
++               "    " << prog << " --step-info tnut.step                  size, principal axes, round and flat faces, mounting faces\n"
++               "    " << prog << " --step-info tnut.step -o tnut.json     the same as a JSON file\n"
++               "    place.json: [{\"object\": \"TNut\", \"face_on\": [\"TNut.Face1\", \"Rail.Face4\"],\n"
++               "                 \"parallel\": [\"TNut.Edge2\", [1, 0, 0]], \"ref\": \"center\", \"at\": [30, 10, 0],\n"
++               "                 \"fit\": [\"Rail\"]}]\n"
++               "    " << prog << " model.FCStd --place place.json         placed and saved (smallest rotation, residual said)\n"
++               "    " << prog << " model.FCStd --fit-check \"TNut,Rail\"   contact, gap, penetration (exit code 1 on penetration)\n"
++               "    In scripts: StepTools.insert(\"tnut.step\", doc) (a file is read once), MatePlace.place(obj,\n"
++               "      face_on=(..., ...), axis_to=(..., ...)), MatePlace.fit_check(obj, [rail])\n"
++               "  2. Drawings and pictures:\n"
++               "    " << prog << " model.FCStd --export-drawings out/sheet.pdf --check-layout\n"
++               "    " << prog << " model.FCStd --render out/iso.png --view iso,front --colors \"Frame*=#909090\"\n"
++               "    " << prog << " model.FCStd --export-web out/model.html --web-small 40    small parts coarser (lighter)\n"
++               "  3. Check, fix, check again:\n"
++               "    " << prog << " model.FCStd --design-check --design-check-out check1.json\n"
++               "    (fix the model and save it; the design check's section above says more)\n"
++               "    " << prog << " model.FCStd --design-check --design-check-out check2.json\n"
++               "    " << prog << " model.FCStd --design-check --no-ignore --strict --design-check-out final.json\n"
++               "  4. Mass and centre of gravity:\n"
++               "    " << prog << " model.FCStd --mass                     each part, each group, the whole\n"
++               "    " << prog << " model.FCStd --mass mass.json --mass-density materials.json\n"
++               "  5. Updates:\n"
++               "    " << prog << " --check-update                         a newer release? (no gh needed; exit code 10 if so)\n"
++               "    " << prog << " --update ~/opt/freecad-plus            download, check, switch the launchers\n\n";
++    }
++    return str.str();
++}
++
+ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::program_options::variables_map& vm)
+ {
+     // Declare a group of options that will be
+@@ -2661,7 +2733,9 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("deflection", boost::program_options::value<std::string>(), "Tessellation tolerance for --render/--export-* in model units (larger is coarser and faster; default from the size of the model)")
+     ("max-seconds", boost::program_options::value<std::string>(), "Stop --export-svg/--export-polygons/--export-pptx after this many seconds and write what is done (the nearest faces) with a warning")
+     ("colors", boost::program_options::value<std::string>(), "Colours of parts for --render/--export-svg/--export-polygons/--export-pptx/--export-web: 'Frame*=#808080;Screw*=200,40,40' or a JSON file {\"pattern\": \"#rrggbb\"} (labels or names; * and ? match any characters; a later pattern wins)")
+-    ("progress", "Progress of --render/--export-*/--design-check on stderr")
++    ("progress", "Progress of --render/--export-*/--design-check on stderr, with the seconds of each step (on by default since 0.10.1; --quiet turns it off)")
++    ("quiet", "進行と所要時間（標準エラー）を出さない。--render・--export-web・--export-drawings・--design-check・--mass などは既定で出す")
++    ("json", "--step-info・--mass・--place・--fit-check の結果を JSON で標準出力に。--design-check はもともと JSON（付けても同じ）")
+     ("export-svg", boost::program_options::value<std::string>(), "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)")
+     ("export-polygons", boost::program_options::value<std::string>(), "Write the visible face polygons and edges of the view as JSON (hidden parts removed, sorted far to near)")
+     ("export-pptx", boost::program_options::value<std::string>(), "Write a PowerPoint file with one slide: the visible faces of the view as freeform shapes and the visible edges as lines")
+@@ -2669,6 +2743,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("export-web", boost::program_options::value<std::string>(), "Write a 3D view to turn in a browser as one HTML file (WebGL, no libraries, works offline and on phones); --deflection sets the triangles' error in mm")
+     ("web-exclude", boost::program_options::value<std::string>(), "With --export-web: leave out these parts (labels or names of parts or of their groups, comma separated; * and ?)")
+     ("web-simplify", boost::program_options::value<std::string>(), "With --export-web: draw these parts as cylinders or boxes, without edges (patterns as --web-exclude; fasteners: bolts, nuts, washers, screws). A page over 30 MB is warned of (some antivirus programs stop it)")
++    ("web-small", boost::program_options::value<std::string>(), "--export-web で小さい部品（ねじなど）を粗い三角形で書く: 大きさの上限 mm（外形の対角）[,粗さの倍率]。既定は auto（模型の対角の 3 %、倍率 6）、0 で切る。例: --web-small 40,8")
+     ("export-drawings", boost::program_options::value<std::string>(), "Write the drawing pages (TechDraw) as PDF: one page to this file, more to <name>_<page>.pdf")
+     ("check-layout", "With --export-drawings: warn of views, texts and dimensions out of the sheet's frame or on its title block")
+     ("line-width", boost::program_options::value<std::string>(), "Visible lines of --export-drawings in mm (hidden lines and dimensions half of it; default: the views' own widths, or the line group of the preferences)")
+@@ -2687,12 +2762,21 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("no-check-on-save", "Do not check the overlaps of the parts when a document is saved (on by default: one line a pair on stderr)")
+     ("interference", "Report overlapping solids of the visible objects (the solids only; --design-check interference is the check of the parts: their names, where they overlap, the pairs kept in the file, the parts not checked)")
+     ("interference-report", boost::program_options::value<std::string>(), "Like --interference and also write the pairs as JSON to this file");
++    boost::program_options::options_description unified_parts("Maker's parts, placing, mass (freecad-plus)");
++    unified_parts.add_options()
++    ("step-info", boost::program_options::value<std::string>(), "STEP（IGES・BREP も）の外形・主軸・円筒面（軸・半径・長さ）・向きごとの平面・取付面の候補を一覧に（-o info.json で JSON のファイル、--json で標準出力に JSON）。面の名前は MatePlace.place にそのまま渡せる")
++    ("place", boost::program_options::value<std::string>(), "面と軸の拘束で部品を置いて保存: JSON [{\"object\": \"TNut\", \"face_on\": [\"TNut.Face10\", \"Rail.Face7\"], \"axis_to\" または \"parallel\": [...], \"offset\": 0, \"ref\", \"at\", \"fit\": [\"Rail\"]}]。最小の回転を選び、残りの誤差を出す")
++    ("fit-check", boost::program_options::value<std::string>(), "部品が溝・穴に思ったとおり収まっているか: \"TNut,Rail\"（先の部品を後ろの部品に対して。; で複数）。向かい合う面のすきま・食い込み、軸の合う円筒のすきま、食い込みの体積。食い込みがあれば終了コード 1")
++    ("mass", boost::program_options::value<std::string>()->implicit_value("-"), "部品ごとの材質・密度・質量・重心、まとまりごとと全体の質量と重心（--mass mass.json で JSON のファイルにも、--json で標準出力に JSON）")
++    ("mass-density", boost::program_options::value<std::string>(), "--mass の材質・密度を名前で: JSON {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": {\"mass\": 1.2}}");
+     boost::program_options::options_description unified_scripts("Scripts and updates (freecad-plus)");
+     unified_scripts.add_options()
+     ("hidden", "GUI only: do not show the main window and exit after processing the input files; for running scripts that need the GUI (e.g. saving images)")
+     ("gui-script", boost::program_options::value<std::string>(), "Run a Python script that needs the GUI (e.g. TechDraw's view providers) without a screen: its output and errors as from any script, exit code 1 on an exception; arguments after --")
+     ("check-update", "Say whether a newer release of freecad-plus is out: the newest, its file for this system, the address and the SHA256 (exit code 10 when newer)")
+-    ("update", boost::program_options::value<std::string>(), "Download the newest release's file for this system into this folder and check its SHA256 (the one running is left as it is)");
++    ("update", boost::program_options::value<std::string>(), "Download the newest release's file for this system into this folder and check its SHA256; on Linux it then becomes the version the launchers freecad-plus and freecadcmd-plus (~/.local/bin) start, and the launchers of earlier versions found there are pointed at it too (--no-launchers: download only)")
++    ("install-launchers", boost::program_options::value<std::string>()->implicit_value(""), "Linux: make the launchers freecad-plus and freecadcmd-plus in ~/.local/bin start this AppImage (or a given AppImage or squashfs-root folder), through one link so that they never start different versions; launchers of earlier versions found there are pointed at it too")
++    ("no-launchers", "With --update: download only, leave the launchers as they are");
+     boost::program_options::options_description hidden("Hidden options");
+     hidden.add_options()
+     ("input-file", boost::program_options::value< std::vector<std::string> >(), "input file")
+@@ -2758,13 +2842,13 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     // 0000659: SIGABRT on startup in boost::program_options (Boost 1.49)
+     // Add some text to the constructor
+     boost::program_options::options_description cmdline_options("Command-line options");
+-    cmdline_options.add(generic).add(config).add(unified_files).add(unified_checks).add(unified_scripts).add(hidden);
++    cmdline_options.add(generic).add(config).add(unified_files).add(unified_checks).add(unified_parts).add(unified_scripts).add(hidden);
+ 
+     boost::program_options::options_description config_file_options("Config");
+-    config_file_options.add(config).add(unified_files).add(unified_checks).add(unified_scripts).add(hidden);
++    config_file_options.add(config).add(unified_files).add(unified_checks).add(unified_parts).add(unified_scripts).add(hidden);
+ 
+     boost::program_options::options_description visible("Allowed options");
+-    visible.add(generic).add(config).add(unified_files).add(unified_checks).add(unified_scripts);
++    visible.add(generic).add(config).add(unified_files).add(unified_checks).add(unified_parts).add(unified_scripts);
+ 
+     boost::program_options::positional_options_description p;
+     p.add("input-file", -1);
+@@ -2848,6 +2932,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "Errors are one line on standard error; the output (JSON, \"Wrote ...\") on standard output.\n\n";
+         str << visible << '\n';
+         str << designCheckHelp(prog);
++        str << commonFlowsHelp(prog);
+         str << "In scripts (freecad-plus; help(module) says more):\n"
+                "  DesignCheck.interference_report(doc)      overlaps as a dict: pairs, where, parts checked and not\n"
+                "  DesignCheck.set_allowed_pairs(doc, \"A, B\")  pairs overlapping on purpose, kept in the file\n"
+@@ -2865,7 +2950,10 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "      the plan's options (points: bands / points / both / none; mm); importDWG.last_report\n"
+                "      says what was written and what not (DwgPlan.summary(report) as text)\n"
+                "  Part.findInterferences(shapes, centers=True)   overlaps of shapes, fast, in threads\n"
+-               "  Update.check()                            whether a newer release is out\n\n";
++               "  Update.check()                            whether a newer release is out\n"
++               "  StepTools.info(\"a.step\") / read / insert   a maker's STEP: what it is like; read once per process\n"
++               "  MatePlace.place(obj, face_on=, axis_to=)    placed by faces and axes; MatePlace.fit_check(obj, others)\n"
++               "  MassReport.report(doc) / set_material(obj, \"A5052\")   mass and centre of gravity\n\n";
+         throw Base::ProgramInformation(str.str());
+     }
+ 
+@@ -3004,6 +3092,12 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"ignore-pairs", "DesignCheckIgnorePairs"},
+         {"sweep", "DesignCheckSweep"},
+         {"design-check-out", "DesignCheckOut"},
++        {"web-small", "WebSmall"},
++        {"step-info", "StepInfo"},
++        {"place", "PlaceSpec"},
++        {"fit-check", "FitCheck"},
++        {"mass", "MassReport"},
++        {"mass-density", "MassDensity"},
+     };
+     for (const auto& [option, key] : viewOptions) {
+         if (vm.contains(option)) {
+@@ -3040,8 +3134,23 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if (vm.contains("check-layout")) {
+         mConfig["DrawingCheckLayout"] = "1";
+     }
+-    if (vm.contains("progress")) {
+-        mConfig["RenderProgress"] = "1";
++    // the progress of the long operations and the seconds of each step on stderr: on by default
++    // (field report 2026-12-09: 15 minutes without a word), --quiet turns it off
++    mConfig["RenderProgress"] = vm.contains("quiet") && !vm.contains("progress") ? "0" : "1";
++    if (vm.contains("json")) {
++        mConfig["CliJson"] = "1";
++    }
++    if (vm.contains("step-info") && vm.contains("output")) {
++        // --step-info part.step -o info.json: the JSON of the information, not an export
++        mConfig["StepInfoOut"] = vm["output"].as<std::string>();
++        mConfig.erase("SaveFile");
++    }
++    if (vm.contains("install-launchers")) {
++        mConfig["InstallLaunchers"] = vm["install-launchers"].as<std::string>();
++        mConfig["InstallLaunchersAsked"] = "1";
++    }
++    if (vm.contains("no-launchers")) {
++        mConfig["NoLaunchers"] = "1";
+     }
+     if (vm.contains("no-check-on-save")) {
+         mConfig["NoCheckOnSave"] = "1";
+@@ -3563,11 +3672,14 @@ bool isScriptFile(const Base::FileInfo& file)
+ // ends in SystemExit(1). Other errors (a bug) keep their traceback.
+ void runCliMain(const char* module)
+ {
++    // the step and its seconds on stderr (CliProgress; on unless --quiet)
+     std::string code = std::string("def _fc_cli_main():\n"
+                                    "    import FreeCAD\n"
++                                   "    import CliProgress\n"
+                                    "    import ") + module + "\n"
+         "    try:\n"
+-        "        " + module + ".cli_main()\n"
++        "        with CliProgress.step(CliProgress.label_of('" + module + "')):\n"
++        "            " + module + ".cli_main()\n"
+         "    except (OSError, ValueError, RuntimeError) as e:\n"
+         "        if isinstance(e, OSError) and e.filename:\n"
+         "            msg = '%s: %s' % (e.filename, e.strerror or e)\n"
+@@ -3728,6 +3840,42 @@ void Application::processCmdLineFiles()
+     const std::list<std::string> files = getCmdLineFiles();
+     std::list<std::string> failed;
+ 
++    // --step-info part.step: the file is the option's, nothing is opened
++    if (mConfig.contains("StepInfo")) {
++        mConfig["RunMode"] = "Exit";
++        try {
++            runCliMain("StepTools");
++        }
++        catch (const Base::SystemExitException&) {
++            throw;
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("StepTools", e);
++            Base::PyGILStateLocker lock;
++            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
++            throw Base::SystemExitException();
++        }
++        return;
++    }
++
++    // --install-launchers [AppImage]: asked alone, before any file
++    if (mConfig.contains("InstallLaunchersAsked")) {
++        mConfig["RunMode"] = "Exit";
++        try {
++            Base::Interpreter().runString("import Update\nUpdate.cli_install()\n");
++        }
++        catch (const Base::SystemExitException&) {
++            throw;
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("Update", e);
++            Base::PyGILStateLocker lock;
++            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
++            throw Base::SystemExitException();
++        }
++        return;
++    }
++
+     // --check-update / --update: asked alone, before any file
+     if (mConfig.contains("CheckUpdate") || mConfig.contains("UpdateDir")) {
+         mConfig["RunMode"] = "Exit";
+@@ -3799,7 +3947,8 @@ void Application::processCmdLineFiles()
+         // before anything is opened; run the command once a file
+         static const char* oneModelKeys[] = {"DesignCheck", "RenderFile", "RenderList", "InterferenceReport",
+                                              "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
+-                                             "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile"};
++                                             "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile",
++                                             "PlaceSpec", "FitCheck", "MassReport"};
+         const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
+                                        [](const char* key) { return mConfig.contains(key); });
+         std::vector<std::string> models;
+@@ -3820,7 +3969,20 @@ void Application::processCmdLineFiles()
+             PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+             throw Base::SystemExitException();
+         }
++        // the opening of the model said with its seconds when a long operation follows (the
++        // progress, on unless --quiet; stderr, stdout stays the output's)
++        const bool sayOpening = asked && mConfig["RenderProgress"] == "1" && mConfig["RunMode"] == "Exit"
++            && !models.empty();
++        const auto openStart = std::chrono::steady_clock::now();
++        if (sayOpening) {
++            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName() << " を開く …" << std::endl;
++        }
+         const std::list<std::string> processed = processFiles(files);
++        if (sayOpening) {
++            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - openStart).count();
++            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName() << " を開いた "
++                      << std::fixed << std::setprecision(1) << secs << " 秒" << std::endl;
++        }
+         if (files.empty()) {
+             if (mConfig["RunMode"] == "Exit")
+                 mConfig["RunMode"] = "Cmd";
+@@ -3846,6 +4008,24 @@ void Application::processCmdLineFiles()
+     }
+ 
+     const std::map<std::string, std::string>& cfg = Application::Config();
++
++    // --place / --fit-check: before -o, so that what is written is the part where it was put
++    if (cfg.contains("PlaceSpec") || cfg.contains("FitCheck")) {
++        try {
++            runCliMain("MatePlace");
++        }
++        catch (const Base::SystemExitException&) {
++            failed.emplace_back(cfg.contains("PlaceSpec") ? "--place" : "--fit-check");
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("MatePlace", e);
++            failed.emplace_back("--place");
++        }
++        catch (const Base::Exception&) {
++            failed.emplace_back("--place");
++        }
++    }
++
+     const auto it = cfg.find("SaveFile");
+     if (it != cfg.end()) {
+         std::string output = it->second;
+@@ -4014,6 +4194,22 @@ void Application::processCmdLineFiles()
+         }
+     }
+ 
++    if (cfg.contains("MassReport")) {
++        try {
++            runCliMain("MassReport");
++        }
++        catch (const Base::SystemExitException&) {
++            failed.emplace_back("--mass");
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("MassReport", e);
++            failed.emplace_back("--mass");
++        }
++        catch (const Base::Exception&) {
++            failed.emplace_back("--mass");
++        }
++    }
++
+     if (cfg.contains("ExportPlates")) {
+         try {
+             runCliMain("PlateCut");
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index bc5ccfb5c..0d0d53a37 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1297,7 +1297,7 @@ def cli_view_options(doc):
+         kw["sectionColor"] = "part" if color == "part" else tuple(_numbers(color, 3, "section-color"))
+     if _config("RenderMaxSeconds"):
+         kw["maxSeconds"] = float(_config("RenderMaxSeconds"))
+-    if _config("RenderProgress"):
++    if _config("RenderProgress") == "1":  # "0" with --quiet
+         kw["progress"] = True
+     return kw
+ 
+@@ -1460,6 +1460,18 @@ class _OptionErrors:
+         raise RuntimeError(msg if msg.startswith("--") else "%s: %s" % (self.option, msg)) from None
+ 
+ 
++def _step(label):
++    """The step's start and seconds on stderr (CliProgress; on unless --quiet)"""
++    try:
++        import CliProgress
++
++        return CliProgress.step(label)
++    except ImportError:  # Part without the Unified module
++        import contextlib
++
++        return contextlib.nullcontext()
++
++
+ def cli_main():
+     """Run the command line options of this module (see the module docstring)."""
+     doc = App.ActiveDocument
+@@ -1478,13 +1490,13 @@ def cli_main():
+     render_list = _config("RenderList")
+     replaced = []
+     if render_list:
+-        with _OptionErrors("--render-list", render_list):
++        with _OptionErrors("--render-list", render_list), _step("絵 %s" % render_list):
+             for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
+                                    colors=colors, replaced=replaced, **view_kw):  # fmt: skip
+                 print(_wrote(out, replaced))
+     if png:
+         views = [_view_arg(v) for v in _split_views(view)]
+-        with _OptionErrors("--render", png):
++        with _OptionErrors("--render", png), _step("絵 %s" % png):
+             for out in render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
+                               deflection=deflection, colors=colors, replaced=replaced, **view_kw):  # fmt: skip
+                 print(_wrote(out, replaced))
+@@ -1496,8 +1508,9 @@ def cli_main():
+         modes = {"svg": _edge_mode(edges, "all"), "poly": _edge_mode(edges, "all"),
+                  "pptx": _edge_mode(edges, "outline")}  # fmt: skip
+         need_edges = any(modes[k] == "all" for k, out in (("svg", svg), ("poly", poly), ("pptx", pptx)) if out)
+-        data = project(doc, view=_view_arg(_split_views(view)[0]), edges=need_edges, deflection=deflection,
+-                       colors=colors, **view_kw)  # fmt: skip
++        with _step("隠れ線の処理"):
++            data = project(doc, view=_view_arg(_split_views(view)[0]), edges=need_edges, deflection=deflection,
++                           colors=colors, **view_kw)  # fmt: skip
+         if not data.get("complete", True):
+             App.Console.PrintWarning("Warning: %s\n" % data.get("warning", "incomplete"))
+ 
+@@ -1524,16 +1537,17 @@ def cli_main():
+         split = lambda v: [x.strip() for x in (v or "").split(",") if x.strip()]  # noqa: E731
+         if os.path.exists(web):
+             replaced.append(web)
+-        with _OptionErrors("--export-web", web):
++        with _OptionErrors("--export-web", web), _step("3D のページ %s" % web):
+             PartWebView.export(doc, web, deflection=deflection, exclude=split(_config("WebExclude")),
+-                               simplify=split(_config("WebSimplify")), colors=colors)  # fmt: skip
+-        print(_wrote(web, replaced))
++                               simplify=split(_config("WebSimplify")), colors=colors,
++                               small=PartWebView.parse_small(_config("WebSmall")))  # fmt: skip
++        print(_wrote(web, replaced, PartWebView.last_summary()))
+     drawings = _config("ExportDrawings")
+     if drawings:
+         import DrawingPdf
+ 
+         width = _config("DrawingLineWidth")
+-        with _OptionErrors("--export-drawings", drawings):
++        with _OptionErrors("--export-drawings", drawings), _step("図面 %s" % drawings):
+             for name in DrawingPdf.export(doc, drawings, line_width=float(width) if width else None,
+                                           check_layout=bool(_config("DrawingCheckLayout"))):  # fmt: skip
+                 print("Wrote %s" % name)
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 8c7fba546..6932dcec5 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -44,6 +44,11 @@ set(Unified_Scripts
+     TestUnifiedFiles.py
+     TestDrawingAuto.py
+     FirstSteps.py
++    CliProgress.py
++    StepTools.py
++    MatePlace.py
++    MassReport.py
++    TestFieldReport.py
+ )
+ 
+ # The FreeCAD commit a release is made from ("この版について"): written by the release build
+diff --git a/src/Mod/Unified/CliProgress.py b/src/Mod/Unified/CliProgress.py
+new file mode 100644
+index 000000000..72b37e080
+--- /dev/null
++++ b/src/Mod/Unified/CliProgress.py
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The progress of the long command line operations, on standard error (field report 2026-12-09:
++a run of 15 minutes showed nothing, stuck or working could not be told).
++
++    with CliProgress.step("絵 a.png"):
++        ...
++
++prints "進行: 絵 a.png …" when the step starts and "進行: 絵 a.png 3.2 秒（開始から 12.5 秒）"
++when it ends. On by default for --render, --export-web, --export-drawings, --design-check and the
++other options that work on a model; --quiet turns it off (the configuration key RenderProgress is
++"1" or "0"). Standard output is left alone: the JSON written there stays JSON.
++"""
++
++import contextlib
++import os
++import sys
++import time
++
++import FreeCAD as App
++
++_T0 = time.monotonic()
++
++
++def _process_seconds():
++    """Seconds since the process started (Linux: from /proc), else since this module was loaded"""
++    try:
++        with open("/proc/self/stat", encoding="ascii") as f:
++            fields = f.read().rsplit(")", 1)[1].split()
++        start = int(fields[19]) / os.sysconf("SC_CLK_TCK")
++        with open("/proc/uptime", encoding="ascii") as f:
++            up = float(f.read().split()[0])
++        if up >= start:
++            return up - start
++    except (OSError, ValueError, IndexError, AttributeError):
++        pass
++    return time.monotonic() - _T0
++
++
++def enabled():
++    """Whether the progress is to be said (on unless --quiet)"""
++    try:
++        return App.ConfigGet("RenderProgress") == "1"
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def say(text):
++    """One line on standard error when the progress is on"""
++    if enabled():
++        sys.stderr.write("進行: %s\n" % text)
++        sys.stderr.flush()
++
++
++@contextlib.contextmanager
++def step(label, start_line=True):
++    """A step of the run: its start and its seconds on standard error (when the progress is on)"""
++    if not label:
++        yield
++        return
++    t = time.monotonic()
++    if start_line:
++        say("%s …" % label)
++    yield  # a step that fails says nothing more: its error is the line that follows
++    say("%s %.1f 秒（開始から %.1f 秒）" % (label, time.monotonic() - t, _process_seconds()))
++
++
++# what the options of runCliMain are called in the progress lines (None: its steps say themselves)
++LABELS = {"DesignCheck": "設計の検査", "PlateCut": "板の切り出し図", "MjcfExport": "MuJoCo のモデル",
++          "PartViews": None, "MassReport": "質量と重心", "MatePlace": "面と軸で置く",
++          "StepTools": "STEP の情報"}  # fmt: skip
++
++
++def label_of(module):
++    return LABELS.get(module, module)
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+new file mode 100644
+index 000000000..a2a81ebdd
+--- /dev/null
++++ b/src/Mod/Unified/MassReport.py
+@@ -0,0 +1,309 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The mass and the centre of gravity of each part, of each group and of the whole (field report
++2026-12-09, wish-list 7: they were worked out by a script of one's own).
++
++    FreeCADCmd model.FCStd --mass                     a table: part, material, density, mass,
++                                                      centre of gravity; each group; the total
++    FreeCADCmd model.FCStd --mass --json              the same as JSON on standard output
++    FreeCADCmd model.FCStd --mass mass.json           the JSON in a file (the table on stdout)
++    FreeCADCmd model.FCStd --mass --mass-density map.json   densities or materials by name:
++                      {"Frame*": "A6063", "Plate_*": 2700, "Motor*": {"mass": 1.2}}
++
++    MassReport.set_material(obj, "SUS304")           the material kept on the part (property
++                                                     MaterialName; Density for a number in kg/m³)
++    MassReport.report(doc, given=None) -> dict       {"parts", "groups", "total"}
++    MassReport.text(report) -> str
++
++The density of a part, in this order: a pattern of `given` (labels or names, * and ?), the
++part's Mass (kg) or Density (kg/m³) property, its MaterialName (a name of MATERIALS: SUS304,
++A5052, POM...), its material (ShapeMaterial, as MjcfExport), the material named in its label
++(「架台_SUS304」, "Plate A5052"), else steel (7850 kg/m³), said as assumed. The parts are those
++the design check sees (visible bodies, shapes outside bodies, links). A group is the outermost
++group or App::Part a part is in, else the part's name before "_".
++"""
++
++import fnmatch
++import json
++import re
++import unicodedata
++
++import FreeCAD as App
++
++V = App.Vector
++
++# kg/m³: common materials of machine parts (handbook values; a maker's sheet wins)
++MATERIALS = {
++    "steel": 7850, "SS400": 7850, "S45C": 7850, "SPCC": 7850, "SECC": 7850, "SGCC": 7850, "SCM435": 7850,
++    "SUS304": 7930, "SUS303": 7930, "SUS316": 7980, "SUS430": 7700, "SUS": 7930,
++    "A1050": 2710, "A2017": 2790, "A5052": 2680, "A6061": 2700, "A6063": 2690, "A7075": 2800, "aluminium": 2700,
++    "C3604": 8500, "brass": 8500, "C1100": 8890, "copper": 8890,
++    "cast iron": 7200, "FC200": 7200,
++    "POM": 1410, "ABS": 1050, "PC": 1200, "PA6": 1140, "MC nylon": 1160, "PMMA": 1190, "acrylic": 1190,
++    "PE": 950, "UHMW-PE": 940, "PP": 900, "PVC": 1400, "PTFE": 2170, "PEEK": 1320,
++    "PLA": 1240, "PETG": 1270, "NBR": 1000, "rubber": 1100, "urethane": 1200, "wood": 600,
++}  # fmt: skip
++ALIASES = {"鉄": "steel", "鋼": "steel", "スチール": "steel", "ステンレス": "SUS304", "アルミ": "aluminium",
++           "真鍮": "brass", "黄銅": "brass", "銅": "copper", "鋳鉄": "cast iron", "ジュラコン": "POM",
++           "アクリル": "acrylic", "ナイロン": "MC nylon", "ゴム": "rubber", "ウレタン": "urethane", "木": "wood",
++           "aluminum": "aluminium", "stainless": "SUS304", "iron": "steel"}  # fmt: skip
++DEFAULT = "steel"
++
++
++def _norm(text):
++    return unicodedata.normalize("NFKC", str(text)).strip()
++
++
++def material_density(name):
++    """(canonical name, kg/m³) of a material name (SUS304, a5052, アルミ...), or None"""
++    key = _norm(name)
++    low = {k.lower(): k for k in MATERIALS}
++    if key.lower() in low:
++        k = low[key.lower()]
++        return k, float(MATERIALS[k])
++    if key in ALIASES:
++        k = ALIASES[key]
++        return k, float(MATERIALS[k])
++    if key.lower() in ALIASES:
++        k = ALIASES[key.lower()]
++        return k, float(MATERIALS[k])
++    return None
++
++
++def _material_in_label(label):
++    """A material code written in a label (架台_SUS304, Plate A5052-t3): the longest one found"""
++    text = _norm(label).upper()
++    found = None
++    for k in MATERIALS:
++        if len(k) < 3 or not re.search(r"[0-9]", k):
++            continue  # codes only (SUS304, A5052); words like "steel" are not guessed from labels
++        if re.search(r"(?<![A-Z0-9])%s(?![0-9])" % re.escape(k.upper()), text):
++            if found is None or len(k) > len(found):
++                found = k
++    return found
++
++
++def set_material(obj, material):
++    """Keep the material of a part on it: a name (MaterialName) or kg/m³ (Density)"""
++    if isinstance(material, (int, float)):
++        if "Density" not in obj.PropertiesList:
++            obj.addProperty("App::PropertyFloat", "Density", "Mass", "kg/m³ (MassReport)")
++        obj.Density = float(material)
++        return obj
++    if material_density(material) is None:
++        raise ValueError("知らない材質: %s（MassReport.MATERIALS の名前か、密度 kg/m³ の数）" % material)
++    if "MaterialName" not in obj.PropertiesList:
++        obj.addProperty("App::PropertyString", "MaterialName", "Mass", "材質の名前（MassReport.MATERIALS）")
++    obj.MaterialName = str(material)
++    return obj
++
++
++def load_given(path):
++    """{pattern: material name | kg/m³ | {"mass": kg} | {"density": kg/m³}} from a JSON file;
++    MjcfExport's {"density": {...}, "mass": {...}} is read too"""
++    with open(path, encoding="utf-8-sig") as f:
++        data = json.load(f)
++    if not isinstance(data, dict):
++        raise ValueError("--mass-density: %s is not a JSON object {\"pattern\": material}" % path)
++    if set(data) <= {"density", "mass"} and all(isinstance(v, dict) for v in data.values()):
++        out = {}
++        for p, v in data.get("density", {}).items():
++            out[p] = float(v)
++        for p, v in data.get("mass", {}).items():
++            out[p] = {"mass": float(v)}
++        return out
++    return data
++
++
++def _from_given(obj, given):
++    names = [obj.Label, obj.Name]
++    for pattern, value in reversed(list((given or {}).items())):  # a later pattern wins
++        if not any(fnmatch.fnmatchcase(n, pattern) for n in names):
++            continue
++        if isinstance(value, dict):
++            if "mass" in value:
++                return {"mass": float(value["mass"]), "from": "指定 %s" % pattern}
++            if "density" in value:
++                return {"density": float(value["density"]), "from": "指定 %s" % pattern}
++            if "material" in value:
++                value = value["material"]
++        if isinstance(value, (int, float)):
++            return {"density": float(value), "from": "指定 %s" % pattern}
++        m = material_density(value)
++        if m is None:
++            raise ValueError("--mass-density: 知らない材質 %r（%s）" % (value, pattern))
++        return {"material": m[0], "density": m[1], "from": "指定 %s" % pattern}
++    return None
++
++
++def density_of(obj, given=None):
++    """{"material", "density" kg/m³ | "mass" kg, "from"} for a part (see the module)"""
++    hit = _from_given(obj, given)
++    if hit:
++        return hit
++    linked = obj.getLinkedObject(True) if hasattr(obj, "getLinkedObject") else obj
++    for o in (obj, linked):
++        for prop, kind in (("Mass", "mass"), ("Density", "density")):
++            v = getattr(o, prop, None)
++            if v is None or prop not in o.PropertiesList:
++                continue
++            try:
++                unit = "kg" if kind == "mass" else "kg/m^3"
++                value = App.Units.Quantity(v).getValueAs(unit).Value if hasattr(v, "Unit") else float(v)
++            except Exception:  # noqa: BLE001
++                continue
++            if value > 0:
++                return {kind: value, "from": "プロパティ %s" % prop}
++        name = getattr(o, "MaterialName", "") if "MaterialName" in o.PropertiesList else ""
++        if name:
++            m = material_density(name)
++            if m is None:
++                raise ValueError("%s: 知らない材質 %r（MaterialName）" % (obj.Label, name))
++            return {"material": m[0], "density": m[1], "from": "MaterialName"}
++    try:
++        import MjcfExport
++
++        rho, where = MjcfExport._density(obj, 0.0)
++        if rho > 0 and where.startswith("material"):
++            return {"material": where.split(" ", 1)[1], "density": rho, "from": "材料（ShapeMaterial）"}
++    except Exception:  # noqa: BLE001
++        pass
++    code = _material_in_label(obj.Label)
++    if code:
++        return {"material": code, "density": float(MATERIALS[code]), "from": "ラベル"}
++    return {"material": DEFAULT, "density": float(MATERIALS[DEFAULT]), "from": "仮定（材質の指定なし）"}
++
++
++def _parts(doc):
++    import DesignCheck
++
++    return {n: (doc.getObject(n), s) for n, s in DesignCheck.parts(doc).items() if s.Solids}
++
++
++def _group_of(obj):
++    """The outermost group or App::Part obj is in, else the label before "_" """
++    top = None
++    o = obj
++    seen = set()
++    while o is not None and o.Name not in seen:
++        seen.add(o.Name)
++        up = None
++        try:
++            up = o.getParentGeoFeatureGroup()
++        except Exception:  # noqa: BLE001
++            pass
++        if up is None or up.isDerivedFrom("PartDesign::Body"):
++            try:
++                up = o.getParentGroup() or up
++            except Exception:  # noqa: BLE001
++                pass
++        if up is not None and up.isDerivedFrom("PartDesign::Body"):
++            up = None
++        if up is not None:
++            top = up
++        o = up
++    if top is not None:
++        return top.Label
++    return obj.Label.split("_")[0] if "_" in obj.Label else obj.Label
++
++
++def report(doc=None, given=None):
++    """{"parts": [{"name", "label", "group", "material", "density", "from", "volume" mm³,
++    "mass" kg, "center" mm}], "groups": [{"group", "parts", "mass", "center"}], "total": {"mass",
++    "center", "parts", "assumed" (parts given steel for want of a material)}}"""
++    import MjcfExport
++
++    doc = doc or App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--mass: no document is open")
++    rows = []
++    for name, (obj, shape) in _parts(doc).items():
++        vol, com, _ = MjcfExport._mass_properties(shape)
++        d = density_of(obj, given)
++        if "mass" in d:
++            mass, rho = d["mass"], (d["mass"] / (vol * 1e-9) if vol > 0 else 0.0)
++        else:
++            rho = d["density"]
++            mass = rho * vol * 1e-9  # mm³ -> m³
++        rows.append({"name": name, "label": obj.Label, "group": _group_of(obj), "material": d.get("material", ""),
++                     "density": round(rho, 3), "from": d["from"], "volume": round(vol, 3), "mass": mass,
++                     "center": [round(c, 3) + 0.0 for c in com]})  # fmt: skip
++    groups = {}
++    for r in rows:
++        g = groups.setdefault(r["group"], {"group": r["group"], "parts": 0, "mass": 0.0, "_m": V()})
++        g["parts"] += 1
++        g["mass"] += r["mass"]
++        g["_m"] += V(*r["center"]) * r["mass"]
++    total_mass = sum(r["mass"] for r in rows)
++    total_m = V()
++    for r in rows:
++        total_m += V(*r["center"]) * r["mass"]
++    out_groups = []
++    for g in sorted(groups.values(), key=lambda g: -g["mass"]):
++        c = g.pop("_m") * (1.0 / g["mass"]) if g["mass"] > 0 else V()
++        g["center"] = [round(v, 3) + 0.0 for v in c]
++        g["mass"] = round(g["mass"], 6)
++        out_groups.append(g)
++    for r in rows:
++        r["mass"] = round(r["mass"], 6)
++    center = total_m * (1.0 / total_mass) if total_mass > 0 else V()
++    assumed = [r["label"] for r in rows if r["from"].startswith("仮定")]
++    return {"parts": rows, "groups": out_groups,
++            "total": {"mass": round(total_mass, 6), "center": [round(v, 3) + 0.0 for v in center],
++                      "parts": len(rows), "assumed": assumed}}  # fmt: skip
++
++
++def _kg(m):
++    return "%.3f kg" % m if m >= 0.1 else "%.1f g" % (m * 1000)
++
++
++def _xyz(c):
++    return "(%s)" % ", ".join("%g" % v for v in c)
++
++
++def text(rep, limit=200):
++    lines = ["部品ごと（%d 個）:" % len(rep["parts"])]
++    for r in sorted(rep["parts"], key=lambda r: -r["mass"])[:limit]:
++        mat = r["material"] or "—"
++        lines.append("  %-24s %-10s %6g kg/m³  %10s  重心 %s  [%s]" % (r["label"], mat, r["density"], _kg(r["mass"]),
++                                                                    _xyz(r["center"]), r["from"]))  # fmt: skip
++    if len(rep["parts"]) > limit:
++        lines.append("  …ほか %d 個（JSON にすべて）" % (len(rep["parts"]) - limit))
++    lines.append("まとまりごと:")
++    for g in rep["groups"]:
++        lines.append("  %-24s %3d 個  %10s  重心 %s" % (g["group"], g["parts"], _kg(g["mass"]), _xyz(g["center"])))
++    t = rep["total"]
++    lines.append("全体: %s（%d 個）重心 %s mm" % (_kg(t["mass"]), t["parts"], _xyz(t["center"])))
++    if t["assumed"]:
++        lines.append("材質の指定が無く鋼（7850 kg/m³）とした: %s%s" % (", ".join(t["assumed"][:10]),
++                                                              " ほか %d 個" % (len(t["assumed"]) - 10) if len(t["assumed"]) > 10 else ""))  # fmt: skip
++        lines.append("  （MassReport.set_material(部品, \"A5052\") か --mass-density で指定）")
++    return "\n".join(lines)
++
++
++def cli_main():
++    """--mass [out.json] [--json] [--mass-density map.json]"""
++    import os
++
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--mass: no document is open (give a .FCStd or .step file)")
++    doc.recompute()
++    dmap = App.ConfigGet("MassDensity")
++    try:
++        given = load_given(dmap) if dmap else None
++    except OSError as e:
++        raise RuntimeError("--mass-density: cannot read %s: %s" % (dmap, e.strerror or e)) from None
++    rep = report(doc, given)
++    if not rep["parts"]:
++        raise RuntimeError("--mass: no solid parts in %s" % doc.Label)
++    out = App.ConfigGet("MassReport")
++    if out and out not in ("-", "1"):
++        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++        with open(out, "w", encoding="utf-8") as f:
++            json.dump(rep, f, ensure_ascii=False, indent=1)
++    if App.ConfigGet("CliJson") == "1":
++        print(json.dumps(rep, ensure_ascii=False, indent=1))
++    else:
++        print(text(rep))
++        if out and out not in ("-", "1"):
++            print("Wrote %s" % out)
+diff --git a/src/Mod/Unified/MatePlace.py b/src/Mod/Unified/MatePlace.py
+new file mode 100644
+index 000000000..00b7545cc
+--- /dev/null
++++ b/src/Mod/Unified/MatePlace.py
+@@ -0,0 +1,677 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Placing a part by its faces and axes, and checking that it sits as meant (field report
++2026-12-09, FreeCAD 3: a T-nut's rotation was found by trial, Rot(V(1,1,1), 240), and it stayed
++turned 90° in its slot, in the slot's walls, without anyone noticing).
++
++    MatePlace.place(obj, face_on=(obj_face, target_face), axis_to=(obj_axis, target_axis),
++                    offset=0.0, at=None) -> result
++        「この面をこの面に、この軸をこの軸に」: the part turned by the smallest rotation that puts
++        its face against the target face (the normals opposite, the face offset mm off it; a
++        negative offset sinks it in) and its axis on the target axis (either way along it), and
++        moved so. What the constraints leave free (a slide along a slot, a turn about a bolt's
++        axis) is kept as near the target as it goes: the part's face centre as near `at` (default:
++        the target face's centre) as the constraints allow. Returns {"rotation_deg", "move",
++        "residual": {"face_angle_deg", "face_distance", "axis_angle_deg", "axis_distance"},
++        "free": [...], "placement"}; a residual above zero means the two constraints do not fit
++        together (the face is kept exact, the axis comes as near as it can).
++    MatePlace.fit_check(obj, others, search=2.0, tolerance=0.01) -> [result per other]
++        Whether obj sits as meant against each other part: the volume it sinks into the other
++        (penetration, with its depth and where), the gap, and the mating faces: flat faces
++        facing each other (their gap; negative: one is in the other) and round faces on one axis
++        (the radial gap of a pin in a hole).
++
++    FreeCADCmd model.FCStd --place place.json [--json]     the entries in order, then saved
++    FreeCADCmd model.FCStd --fit-check "TNut,Rail" [--json]
++
++The faces and axes: "Label.Face3" or "Name.Face3" (a path below a part: "Asm.Nut.Face3"),
++(obj, "Face3"), a face or edge (global coordinates), or for a target axis (point, direction) /
++{"point": [x, y, z], "dir": [x, y, z]}. An axis is a round face (its axis), a circle or arc (its
++centre and normal) or a straight edge. The face names of a STEP file are said by
++`FreeCADCmd --step-info part.step` (StepTools).
++
++place.json: [{"object": "TNut", "face_on": ["TNut.Face10", "Rail.Face7"],
++              "axis_to": ["TNut.Face11", "Rail.Edge12"], "offset": 0, "fit": ["Rail"]}, ...]
++"""
++
++import json
++import math
++import re
++
++import FreeCAD as App
++
++V = App.Vector
++ELEMENT = re.compile(r"^(Face|Edge|Vertex)\d+$")
++
++
++class MateError(ValueError):
++    """A face or axis that cannot be used, said for the user"""
++
++
++# ------------------------------------------------------------------ references
++
++
++def _doc_of(*objs):
++    for o in objs:
++        if isinstance(o, App.DocumentObject):
++            return o.Document
++    return App.ActiveDocument
++
++
++def find_object(doc, name):
++    """The object named or labelled name (also written loosely: PartViews.find_objects)"""
++    o = doc.getObject(name)
++    if o is not None:
++        return o
++    hit = doc.getObjectsByLabel(name)
++    if len(hit) == 1:
++        return hit[0]
++    if len(hit) > 1:
++        raise MateError("「%s」という名前の物が %d 個ある（内部名で書く: %s）" % (name, len(hit), ", ".join(o.Name for o in hit)))
++    try:
++        import PartViews
++
++        found = PartViews.find_objects(doc, name, option="place")
++        if len(found) == 1:
++            return found[0]
++    except ValueError as e:
++        raise MateError(str(e)) from None
++    raise MateError("「%s」という物は無い" % name)
++
++
++def _parent_placement(obj):
++    """The placement of what obj is in (App::Parts, a body): global = this * obj.Placement"""
++    try:
++        return obj.getGlobalPlacement().multiply(obj.Placement.inverse())
++    except Exception:  # noqa: BLE001
++        return App.Placement()
++
++
++def _global_element(root, sub):
++    shape = root.getSubObject(sub)
++    if shape is None or not hasattr(shape, "isNull") or shape.isNull():
++        raise MateError("%s に %s は無い" % (root.Label, sub))
++    shape = shape.copy()
++    shape.Placement = _parent_placement(root).multiply(shape.Placement)
++    return shape
++
++
++def resolve(ref, doc=None):
++    """A face, an edge (global) or an axis (point, direction) of a reference (see the module)"""
++    import Part
++
++    if isinstance(ref, Part.Shape):
++        return ref
++    if isinstance(ref, App.Vector):
++        return (V(), V(ref))
++    if isinstance(ref, (tuple, list)) and len(ref) == 3 and all(isinstance(c, (int, float)) for c in ref):
++        return (V(), V(*ref))  # a direction
++    if isinstance(ref, dict):
++        if "point" in ref and ("dir" in ref or "direction" in ref):
++            return (V(*ref["point"]), V(*(ref.get("dir") or ref.get("direction"))))
++        raise MateError("軸は {\"point\": [...], \"dir\": [...]} で書く: %r" % ref)
++    if isinstance(ref, (tuple, list)) and len(ref) == 2:
++        a, b = ref
++        if isinstance(a, App.DocumentObject) and isinstance(b, str):
++            return _global_element(a, b)
++        if isinstance(a, str) and isinstance(b, str) and ELEMENT.match(b.split(".")[-1]):
++            return _global_element(find_object(doc or App.ActiveDocument, a), b)
++        try:
++            return (V(*a), V(*b))
++        except Exception:  # noqa: BLE001
++            pass
++    if isinstance(ref, str):
++        doc = doc or App.ActiveDocument
++        if doc is None:
++            raise MateError("文書が開いていない")
++        head, _, elem = ref.rpartition(".")
++        if not head or not ELEMENT.match(elem):
++            raise MateError("面・辺は「名前.Face3」のように書く: %r" % ref)
++        path = head.split(".")
++        root = find_object(doc, path[0])
++        return _global_element(root, ".".join([p for p in path[1:]] + [elem]) if len(path) > 1 else elem)
++    raise MateError("面・軸として使えない: %r" % (ref,))
++
++
++def plane_of(shape):
++    """(centre, normal out of the material) of a flat face"""
++    face = shape.Faces[0] if not hasattr(shape, "Surface") and shape.Faces else shape
++    if not hasattr(face, "Surface") or face.Surface.TypeId != "Part::GeomPlane":
++        raise MateError("平らな面ではない（face_on は平面どうし）")
++    u0, u1, v0, v1 = face.ParameterRange
++    n = V(face.normalAt((u0 + u1) / 2, (v0 + v1) / 2)).normalize()
++    return face.CenterOfMass, n
++
++
++def axis_of(shape):
++    """(point, direction) of a round face, a circle or arc, a straight edge, or (point, dir)"""
++    if isinstance(shape, tuple):
++        p, d = shape
++        if d.Length < 1e-12:
++            raise MateError("軸の向きが 0")
++        return V(p), V(d).normalize()
++    if hasattr(shape, "Surface"):
++        s = shape.Surface
++        if s.TypeId in ("Part::GeomCylinder", "Part::GeomCone"):
++            return V(s.Center if hasattr(s, "Center") else s.Apex), V(s.Axis).normalize()
++        if s.TypeId == "Part::GeomPlane":
++            # a flat face with one round hole or a round outline: that circle's axis
++            circles = [e for e in shape.Edges if e.Curve.TypeId == "Part::GeomCircle"]
++            if circles:
++                c = max(circles, key=lambda e: e.Curve.Radius).Curve
++                return V(c.Center), V(c.Axis).normalize()
++        raise MateError("軸の無い面（円筒・円錐の面、円の辺、直線の辺を選ぶ）")
++    if hasattr(shape, "Curve"):
++        c = shape.Curve
++        if c.TypeId in ("Part::GeomCircle", "Part::GeomArcOfCircle", "Part::GeomEllipse"):
++            return V(c.Center), V(c.Axis).normalize()
++        if c.TypeId in ("Part::GeomLine", "Part::GeomLineSegment"):
++            a, b = shape.Vertexes[0].Point, shape.Vertexes[-1].Point
++            return a, (b - a).normalize()
++        raise MateError("軸の無い辺（円・円弧・直線）")
++    if shape.Faces:
++        return axis_of(shape.Faces[0])
++    if shape.Edges:
++        return axis_of(shape.Edges[0])
++    raise MateError("軸にならない形")
++
++
++def reference_point(ref, doc=None, box=None):
++    """A point: "center" (of box), a point given, or the point of a vertex, a circle or round
++    face (its centre), a flat face (its centre)"""
++    if isinstance(ref, str) and ref == "center":
++        if box is None:
++            raise MateError("ref=\"center\" には形が要る")
++        return box.Center
++    if isinstance(ref, App.Vector):
++        return V(ref)
++    if isinstance(ref, (tuple, list)) and len(ref) == 3 and all(isinstance(c, (int, float)) for c in ref):
++        return V(*ref)
++    shape = resolve(ref, doc)
++    if isinstance(shape, tuple):
++        return shape[0]
++    if shape.ShapeType == "Vertex":
++        return shape.Point
++    if hasattr(shape, "Surface") and shape.Surface.TypeId == "Part::GeomPlane":
++        return shape.CenterOfMass
++    return axis_of(shape)[0]
++
++
++# ------------------------------------------------------------------ the rotation
++
++
++def _rot(a, b):
++    """The smallest rotation turning direction a onto b"""
++    a, b = V(a).normalize(), V(b).normalize()
++    if a.getAngle(b) < 1e-12:
++        return App.Rotation()
++    if abs(a.getAngle(b) - math.pi) < 1e-9:
++        helper = V(1, 0, 0) if abs(a.x) < 0.9 else V(0, 1, 0)
++        return App.Rotation(a.cross(helper).normalize(), 180)
++    return App.Rotation(a, b)
++
++
++def _frame_rot(u1, u2, w1, w2):
++    """The rotation turning u1 onto w1 exactly and u2 as near w2 as it goes (u1, u2 not parallel)"""
++    import numpy
++
++    def frame(a, b):
++        e1 = V(a).normalize()
++        e2 = V(b) - e1 * V(b).dot(e1)
++        if e2.Length < 1e-9:
++            return None
++        e2.normalize()
++        e3 = e1.cross(e2)
++        return numpy.array([[e1.x, e2.x, e3.x], [e1.y, e2.y, e3.y], [e1.z, e2.z, e3.z]])
++
++    fu, fw = frame(u1, u2), frame(w1, w2)
++    if fu is None or fw is None:
++        return None
++    m = fw.dot(fu.T)
++    mat = App.Matrix(m[0][0], m[0][1], m[0][2], 0, m[1][0], m[1][1], m[1][2], 0, m[2][0], m[2][1], m[2][2], 0)
++    return App.Rotation(mat)
++
++
++def _angle_deg(r):
++    return math.degrees(r.Angle)
++
++
++def solve_rotation(face=None, axis=None):
++    """The smallest rotation for the constraints: face = (obj normal, target normal), axis =
++    (obj direction, target direction). The obj normal goes opposite to the target's; the axis
++    either way. Returns (rotation, free) where free says what the constraints leave"""
++    tol = 1e-6
++    if face and axis:
++        n_o, n_t = face
++        d_o, d_t = axis
++        options = []
++        for s in (1, -1):
++            if abs(abs(n_o.normalize().dot(d_o.normalize())) - 1) < tol:
++                # the axis is the face's normal (a bolt in a hole on the face): the turn about it is free
++                r = _rot(n_o, -n_t)
++            else:
++                r = _frame_rot(n_o, d_o, -n_t, d_t * s)
++            if r is not None:
++                options.append(r)
++        # the target's axis along its normal but the part's not: they cannot both hold; the face
++        # is kept exact and the residual says the axis
++        r = min(options, key=_angle_deg) if options else _rot(n_o, -n_t)
++        parallel = abs(abs(n_o.normalize().dot(d_o.normalize())) - 1) < tol
++        return r, (["軸まわりの回転（最小の回転を選んだ）"] if parallel else ["軸に沿った位置"])
++    if face:
++        n_o, n_t = face
++        return _rot(n_o, -n_t), ["法線まわりの回転（最小の回転を選んだ）", "面に沿った位置"]
++    if axis:
++        d_o, d_t = axis
++        r = min((_rot(d_o, d_t), _rot(d_o, -d_t)), key=_angle_deg)
++        return r, ["軸まわりの回転（最小の回転を選んだ）", "軸に沿った位置"]
++    raise MateError("face_on か axis_to のどちらかは要る")
++
++
++# ------------------------------------------------------------------ placing
++
++
++def _placeable(obj):
++    """The object to move for obj: a feature of a body moves its body"""
++    try:
++        body = obj.getParentGeoFeatureGroup()
++    except Exception:  # noqa: BLE001
++        body = None
++    if body is not None and body.isDerivedFrom("PartDesign::Body"):
++        return body
++    if not hasattr(obj, "Placement"):
++        raise MateError("%s は動かせない（Placement が無い）" % obj.Label)
++    return obj
++
++
++def _lstsq_near(rows, rhs, x0):
++    """The x nearest x0 with rows · x = rhs (least squares when they do not all hold)"""
++    import numpy
++
++    if not rows:
++        return V(x0)
++    a = numpy.array(rows, dtype=float)
++    b = numpy.array(rhs, dtype=float)
++    x0 = numpy.array([x0.x, x0.y, x0.z])
++    dx = numpy.linalg.pinv(a, rcond=1e-9).dot(b - a.dot(x0))
++    x = x0 + dx
++    return V(*x)
++
++
++def _line_distance(p, d, q, e):
++    """Distance between the lines (p, d) and (q, e)"""
++    n = d.cross(e)
++    if n.Length < 1e-9:
++        w = q - p
++        return (w - d * w.dot(d)).Length
++    return abs((q - p).dot(n.normalize()))
++
++
++def _residual(obj, face_refs, axis_refs, offset, doc):
++    out = {}
++    if face_refs:
++        c, n = plane_of(resolve(face_refs[0], doc))
++        pt, nt = plane_of(resolve(face_refs[1], doc))
++        out["face_angle_deg"] = round(math.degrees(n.getAngle(-nt)), 6)
++        out["face_distance"] = round(nt.dot(c - pt) - offset, 6)
++    if axis_refs:
++        p, d = axis_of(resolve(axis_refs[0], doc))
++        q, e = axis_of(resolve(axis_refs[1], doc))
++        ang = math.degrees(d.getAngle(e))
++        out["axis_angle_deg"] = round(min(ang, 180 - ang), 6)
++        out["axis_distance"] = round(_line_distance(p, d, q, e), 6)
++    return out
++
++
++def place(obj, face_on=None, axis_to=None, offset=0.0, at=None, parallel=None, ref=None, apply=True):
++    """Turn and move obj so that face_on = (its face, target face) lie against each other
++    (offset: the gap in mm, negative sinks it in) and axis_to = (its axis, target axis) are one
++    line; the smallest rotation that does it. parallel = (its edge or axis, a target edge, axis or
++    direction): the directions only, the lines not (a T-nut along a slot: its long edge parallel
++    to the slot, its shoulder on the slot's lip). What the constraints leave free is settled by
++    bringing the part's reference point `ref` as near `at` as they allow: ref is "center" (the
++    middle of the part's box), a vertex, face, circle or axis of the part (its point), or a
++    point; by default the face's centre (face_on) or a point of its axis; at defaults to the
++    target face's centre (face_on), else where ref is now. See the module. Returns the result dict"""
++    doc = _doc_of(obj)
++    mover = _placeable(obj)
++    if face_on is None and axis_to is None and parallel is None:
++        raise MateError("face_on・axis_to・parallel のどれかは要る")
++    if axis_to is not None and parallel is not None:
++        raise MateError("axis_to と parallel は一緒に使えない（軸は 1 本）")
++    face = axis = None
++    if face_on is not None:
++        c_o, n_o = plane_of(resolve(face_on[0], doc))
++        p_t, n_t = plane_of(resolve(face_on[1], doc))
++        face = (n_o, n_t)
++    if axis_to is not None:
++        a_o, d_o = axis_of(resolve(axis_to[0], doc))
++        a_t, d_t = axis_of(resolve(axis_to[1], doc))
++        axis = (d_o, d_t)
++    if parallel is not None:
++        axis = (axis_of(resolve(parallel[0], doc))[1], axis_of(resolve(parallel[1], doc))[1])
++    rot, free = solve_rotation(face, axis)
++    if parallel is not None:
++        free = ["面に沿った位置"] if face else ["位置（向きだけ合わせた）"]
++    # the point turned about (the reference), and where it goes: as near `at` as the constraints allow
++    gbox = global_shape(mover).BoundBox if hasattr(mover, "Shape") else None
++    if ref is not None:
++        c = reference_point(ref, doc, gbox)
++    elif face:
++        c = c_o
++    elif axis_to is None:
++        c = gbox.Center if gbox is not None else V()
++    else:
++        center = gbox.Center if gbox is not None else a_o
++        c = a_o + d_o * (center - a_o).dot(d_o)
++    rows, rhs = [], []
++    if face:
++        # weighted: when the two cannot both hold, the face is kept and the axis gives way
++        w = 1000.0
++        rows.append([n_t.x * w, n_t.y * w, n_t.z * w])
++        rhs.append((n_t.dot(p_t) + float(offset) - n_t.dot(rot.multVec(c_o - c))) * w)
++    if axis_to is not None:
++        e = V(d_t).normalize()
++        a_rot = rot.multVec(a_o - c)  # the axis point relative to c, turned
++        target = a_t - a_rot
++        for k in range(3):
++            row = [(1.0 if k == j else 0.0) - e[k] * e[j] for j in range(3)]
++            rows.append(row)
++            rhs.append(sum(row[j] * target[j] for j in range(3)))
++    if at is not None:
++        x0 = V(*at) if not isinstance(at, App.Vector) else at
++    elif face and ref is None:
++        x0 = p_t
++    else:
++        x0 = c
++    x = _lstsq_near(rows, rhs, x0)
++    # P' = R (P - c) + x
++    move = App.Placement(x - rot.multVec(c), rot)
++    before = mover.getGlobalPlacement() if hasattr(mover, "getGlobalPlacement") else mover.Placement
++    after = move.multiply(before)
++    result = {"object": mover.Label, "rotation_deg": round(_angle_deg(rot), 6),
++              "rotation_axis": [round(k, 6) + 0.0 for k in rot.Axis] if _angle_deg(rot) > 1e-9 else None,
++              "move": [round(v, 6) + 0.0 for v in (after.Base - before.Base)], "free": free}  # fmt: skip
++    if not apply:
++        result["placement"] = after
++        return result
++    old = App.Placement(mover.Placement)
++    mover.Placement = _parent_placement(mover).inverse().multiply(after)
++    doc.recompute()
++    try:
++        result["residual"] = _residual(mover, face_on, axis_to, float(offset), doc)
++        if parallel is not None:
++            d = axis_of(resolve(parallel[0], doc))[1]
++            e = axis_of(resolve(parallel[1], doc))[1]
++            ang = math.degrees(d.getAngle(e))
++            result["residual"]["parallel_angle_deg"] = round(min(ang, 180 - ang), 6)
++    except MateError:
++        mover.Placement = old
++        raise
++    result["placement"] = {"base": [round(v, 6) + 0.0 for v in mover.Placement.Base],
++                           "axis": [round(v, 6) for v in mover.Placement.Rotation.Axis],
++                           "angle_deg": round(math.degrees(mover.Placement.Rotation.Angle), 6)}  # fmt: skip
++    worst = max([abs(v) for v in result["residual"].values()] or [0.0])
++    result["ok"] = worst < 1e-4
++    return result
++
++
++# ------------------------------------------------------------------ checking the fit
++
++
++def global_shape(obj):
++    """obj's shape where it is in the model"""
++    import Part
++
++    s = Part.getShape(obj)
++    s = s.copy()
++    s.Placement = _parent_placement(obj).multiply(s.Placement)
++    return s
++
++
++def _planes(shape):
++    out = []
++    for i, f in enumerate(shape.Faces, 1):
++        if f.Surface.TypeId == "Part::GeomPlane":
++            c, n = plane_of(f)
++            out.append(("Face%d" % i, f, c, n))
++    return out
++
++
++def _round(shape):
++    out = []
++    for i, f in enumerate(shape.Faces, 1):
++        if f.Surface.TypeId == "Part::GeomCylinder":
++            s = f.Surface
++            out.append(("Face%d" % i, f, V(s.Center), V(s.Axis).normalize(), s.Radius, f.Orientation == "Reversed"))
++    return out
++
++
++def _overlap(fa, fb, n, d):
++    """(area, centre) of the part of fa that fb covers when fb is moved d along n onto fa's plane"""
++    try:
++        moved = fb.copy()
++        moved.translate(n * d)
++        common = fa.common(moved)
++        if common.Area <= 1e-6:
++            return 0.0, None
++        return common.Area, common.CenterOfMass
++    except Exception:  # noqa: BLE001
++        return 0.0, None
++
++
++def fit_pair(sa, sb, search=2.0, tolerance=0.01):
++    """How shape sa sits against shape sb: see fit_check"""
++    out = {"penetration_volume": 0.0, "penetration_depth": 0.0, "gap": None, "mating": []}
++    try:
++        common = sa.common(sb)
++        vol = common.Volume if common.Solids else 0.0
++    except Exception:  # noqa: BLE001
++        common, vol = None, None
++    if vol is None:
++        out["penetration_volume"] = None
++    elif vol > tolerance ** 3:
++        bb = common.BoundBox
++        out["penetration_volume"] = round(vol, 4)
++        out["penetration_depth"] = round(min(bb.XLength, bb.YLength, bb.ZLength), 4)
++        out["penetration_box"] = [round(v, 3) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)]
++    try:
++        out["gap"] = round(sa.distToShape(sb)[0], 6)
++    except Exception:  # noqa: BLE001
++        out["gap"] = None
++    # flat faces facing each other, near enough to be meant to touch; and, when one part is in the
++    # other, the faces that went in (a T-nut turned in its slot: its ends in the slot's walls), as
++    # deep as the part in common is: the space between them is in both parts
++    deep = search
++    if out["penetration_volume"]:
++        bb = common.BoundBox
++        deep = max(search, bb.XLength, bb.YLength, bb.ZLength)
++    pb = _planes(sb)
++    for na, fa, ca, nva in _planes(sa):
++        box = fa.BoundBox
++        box.enlarge(deep)
++        for nb, fb, cb, nvb in pb:
++            if not box.intersect(fb.BoundBox) or nva.getAngle(-nvb) > math.radians(0.5):
++                continue
++            d = nvb.dot(ca - cb)  # > 0: a gap, < 0: a in b
++            if d > search + 1e-9 or d < -deep - 1e-9:
++                continue
++            area, centre = _overlap(fa, fb, nvb, d)
++            if area <= 1e-6:
++                continue
++            if d < -search - 1e-9 or (d < -tolerance and out["penetration_volume"]):
++                # deeper than a near miss: counted only when the space between is in both parts
++                pts = [centre - nvb * (d * k / 10.0) for k in range(1, 10)]
++                try:
++                    if not all(sa.isInside(p, tolerance, False) and sb.isInside(p, tolerance, False) for p in pts):
++                        continue
++                except Exception:  # noqa: BLE001
++                    continue
++            out["mating"].append({"a": na, "b": nb, "kind": "plane", "gap": round(d, 4), "area": round(area, 3),
++                                  "normal": [round(v, 4) for v in nvb]})  # fmt: skip
++    # round faces on one axis: a pin in a hole
++    rb = _round(sb)
++    for na, fa, pa, da, ra, hole_a in _round(sa):
++        for nb, fb, pb_, db, rbr, hole_b in rb:
++            if da.getAngle(db) > math.radians(0.5) and da.getAngle(-db) > math.radians(0.5):
++                continue
++            if _line_distance(pa, da, pb_, db) > tolerance:
++                continue
++            if hole_a == hole_b:
++                continue
++            if not fa.BoundBox.intersect(fb.BoundBox):
++                continue
++            gap = (rbr - ra) if hole_b else (ra - rbr)  # the hole's radius less the pin's
++            if abs(gap) > search:
++                continue
++            out["mating"].append({"a": na, "b": nb, "kind": "cylinder", "gap": round(gap, 4),
++                                  "diameter": round(2 * min(ra, rbr), 4)})  # fmt: skip
++    out["mating"].sort(key=lambda m: m["gap"])
++    pen = out["penetration_volume"]
++    if pen:
++        out["verdict"] = "食い込み"
++    elif any(abs(m["gap"]) <= tolerance for m in out["mating"]) or (out["gap"] is not None and out["gap"] <= tolerance):
++        out["verdict"] = "接触"
++    else:
++        out["verdict"] = "すきま"
++    return out
++
++
++def fit_check(obj, others, search=2.0, tolerance=0.01):
++    """How obj sits against each of others: [{"a", "b", "verdict" (接触 / すきま / 食い込み),
++    "penetration_volume" (mm³), "penetration_depth" (mm, the thinnest side of the common part),
++    "gap" (mm, 0 when touching or in), "mating": [{"a": face, "b": face, "kind": plane |
++    cylinder, "gap" (mm; negative: in the other), "area" | "diameter"}]}]. search: how far apart
++    faces may be to count as mating"""
++    doc = _doc_of(obj)
++    if isinstance(obj, str):
++        obj = find_object(doc, obj)
++    sa = global_shape(obj)
++    out = []
++    for o in others:
++        if isinstance(o, str):
++            o = find_object(doc, o)
++        r = fit_pair(sa, global_shape(o), search, tolerance)
++        r = dict({"a": obj.Label, "b": o.Label}, **r)
++        out.append(r)
++    return out
++
++
++def fit_text(results):
++    lines = []
++    for r in results:
++        head = "%s と %s: %s" % (r["a"], r["b"], r["verdict"])
++        if r["penetration_volume"]:
++            head += "（%g mm³ 食い込む、深さ %g mm）" % (r["penetration_volume"], r["penetration_depth"])
++        elif r["gap"] is not None and r["verdict"] == "すきま":
++            head += "（いちばん近い所で %g mm）" % r["gap"]
++        lines.append(head)
++        for m in r["mating"]:
++            if m["kind"] == "plane":
++                what = "食い込み %g mm" % -m["gap"] if m["gap"] < -1e-9 else ("すきま %g mm" % m["gap"] if m["gap"] > 1e-9 else "接触")
++                lines.append("  面 %s ⇔ %s: %s（向かい合う面積 %g mm²）" % (m["a"], m["b"], what, m["area"]))
++            else:
++                what = "しめしろ %g mm" % -m["gap"] if m["gap"] < -1e-9 else ("すきま %g mm（半径で）" % m["gap"] if m["gap"] > 1e-9 else "ぴったり")
++                lines.append("  円筒 %s ⇔ %s: Ø%g、%s" % (m["a"], m["b"], m["diameter"], what))
++        if not r["mating"]:
++            lines.append("  はめ合う面は見つからない（%g mm 以内に向かい合う面が無い）" % 2.0)
++    return "\n".join(lines)
++
++
++def place_text(r):
++    lines = ["%s: %g° 回して %s 動かした" % (r["object"], r["rotation_deg"], "(%s)" % ", ".join("%g" % v for v in r["move"]))]
++    res = r.get("residual", {})
++    if res:
++        parts = []
++        if "face_angle_deg" in res:
++            parts.append("面の角度 %g°・面の距離 %g mm" % (res["face_angle_deg"], res["face_distance"]))
++        if "axis_angle_deg" in res:
++            parts.append("軸の角度 %g°・軸の距離 %g mm" % (res["axis_angle_deg"], res["axis_distance"]))
++        if "parallel_angle_deg" in res:
++            parts.append("向きの角度 %g°" % res["parallel_angle_deg"])
++        lines.append("  残りの誤差: %s%s" % ("、".join(parts), "" if r.get("ok") else "（2 つの拘束が合わない）"))
++    if r.get("free"):
++        lines.append("  拘束で決まらないもの: %s" % "、".join(r["free"]))
++    return "\n".join(lines)
++
++
++# ------------------------------------------------------------------ the command line
++
++
++def _entries(path):
++    try:
++        with open(path, encoding="utf-8-sig") as f:
++            data = json.load(f)
++    except OSError as e:
++        raise RuntimeError("--place: cannot read %s: %s" % (path, e.strerror or e)) from None
++    except ValueError as e:
++        raise ValueError("--place: %s is not valid JSON: %s" % (path, e)) from None
++    if isinstance(data, dict):
++        data = data.get("place") or [data]
++    known = {"object", "face_on", "axis_to", "parallel", "offset", "at", "ref", "fit"}
++    for k, e in enumerate(data, 1):
++        if not isinstance(e, dict) or "object" not in e:
++            raise ValueError("--place: entry %d has no \"object\"" % k)
++        unknown = set(e) - known
++        if unknown:
++            raise ValueError("--place: entry %d: unknown keys %s (known: %s)" % (k, sorted(unknown), sorted(known)))
++    return data
++
++
++def _fit_groups(spec):
++    groups = []
++    for g in spec.split(";"):
++        names = [n.strip() for n in g.split(",") if n.strip()]
++        if len(names) < 2:
++            raise ValueError("--fit-check: give the part and what it sits in: \"TNut,Rail\" (got %r)" % g)
++        groups.append(names)
++    return groups
++
++
++def cli_main():
++    """--place place.json and --fit-check "A,B[,C][;D,E]" on the open document"""
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--place / --fit-check: no document is open (give a .FCStd or .step file)")
++    as_json = App.ConfigGet("CliJson") == "1"
++    report = {}
++    spec = App.ConfigGet("PlaceSpec")
++    failed = False
++    if spec:
++        placed = []
++        for e in _entries(spec):
++            try:
++                obj = find_object(doc, e["object"])
++                r = place(obj, face_on=e.get("face_on"), axis_to=e.get("axis_to"), parallel=e.get("parallel"),
++                          offset=e.get("offset", 0.0), at=e.get("at"), ref=e.get("ref"))  # fmt: skip
++            except MateError as err:
++                raise ValueError("--place: %s: %s" % (e["object"], err)) from None
++            if e.get("fit"):
++                r["fit"] = fit_check(obj, [find_object(doc, n) for n in e["fit"]])
++                failed = failed or any(f["verdict"] == "食い込み" for f in r["fit"])
++            placed.append(r)
++            if not as_json:
++                print(place_text(r))
++                if r.get("fit"):
++                    print(fit_text(r["fit"]))
++        report["placed"] = placed
++        if doc.FileName and doc.FileName.lower().endswith(".fcstd"):
++            doc.save()
++            report["saved"] = doc.FileName
++            if not as_json:
++                print("保存した: %s" % doc.FileName)
++    fit = App.ConfigGet("FitCheck")
++    if fit:
++        results = []
++        for names in _fit_groups(fit):
++            try:
++                results += fit_check(find_object(doc, names[0]), [find_object(doc, n) for n in names[1:]])
++            except MateError as err:
++                raise ValueError("--fit-check: %s" % err) from None
++        report["fit"] = results
++        failed = failed or any(f["verdict"] == "食い込み" for f in results)
++        if not as_json:
++            print(fit_text(results))
++    if as_json:
++        print(json.dumps(report, ensure_ascii=False, indent=1))
++    if failed:
++        raise SystemExit(1)
+diff --git a/src/Mod/Unified/StepTools.py b/src/Mod/Unified/StepTools.py
+new file mode 100644
+index 000000000..94d9f319f
+--- /dev/null
++++ b/src/Mod/Unified/StepTools.py
+@@ -0,0 +1,343 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A maker's STEP file before it is placed: what it is like, and reading it once (field report
++2026-12-09, FreeCAD 3 and 5: every maker's STEP has its own axes and origin, and the rotations
++were found by trial; the same T-nut was read some tens of times in one script).
++
++    FreeCADCmd --step-info part.step               the overall size, the principal axes, the round
++                                                   faces (axis, radius, length), the flat faces by
++                                                   direction, the likely mounting faces
++    FreeCADCmd --step-info part.step --json        the same as JSON on standard output
++    FreeCADCmd --step-info part.step -o info.json  the JSON in a file (a line on standard output)
++
++    StepTools.info(path_or_shape) -> dict           what --step-info says
++    StepTools.text(info) -> str                     the same as text
++    StepTools.read(path) -> Part.Shape              Part.read, once per file and process
++    StepTools.insert(path, doc=None, name=None)     a Part::Feature with the shape read once
++
++read(): the same path, modification time and size gives the shape read before (its geometry is
++shared; a new Placement on the shape returned does not move the one kept). Part.read itself is
++not changed. clear_cache() forgets them; cache_info() says how many reads were saved.
++The faces are named as in the shape read (Face12): the names to give MatePlace.place().
++"""
++
++import json
++import math
++import os
++
++import FreeCAD as App
++
++V = App.Vector
++
++# ------------------------------------------------------------------ the cache
++
++_cache = {}  # real path -> (mtime_ns, size, shape)
++_stats = {"reads": 0, "hits": 0}
++
++
++def _key(path):
++    real = os.path.realpath(path)
++    st = os.stat(real)
++    return real, st.st_mtime_ns, st.st_size
++
++
++def read(path, copy=False):
++    """The shape of a STEP (or IGES, BREP) file, read once per process for the same path,
++    modification time and size. copy: a deep copy (the geometry not shared)"""
++    import Part
++
++    real, mtime, size = _key(path)
++    hit = _cache.get(real)
++    if hit is not None and hit[0] == mtime and hit[1] == size:
++        _stats["hits"] += 1
++        shape = hit[2]
++    else:
++        shape = Part.read(real)
++        _stats["reads"] += 1
++        _cache[real] = (mtime, size, shape)
++    return shape.copy() if copy else Part.Shape(shape)
++
++
++def clear_cache():
++    _cache.clear()
++    _stats.update(reads=0, hits=0)
++
++
++def cache_info():
++    """{"files", "reads" (from the disk), "hits" (given from the cache)}"""
++    return {"files": len(_cache), "reads": _stats["reads"], "hits": _stats["hits"]}
++
++
++def insert(path, doc=None, name=None, placement=None):
++    """A Part::Feature holding the shape of path (read once per process; without the file's
++    colours, unlike Import.insert). Returns the object"""
++    doc = doc or App.ActiveDocument or App.newDocument()
++    base = name or os.path.splitext(os.path.basename(path))[0]
++    obj = doc.addObject("Part::Feature", "Step")
++    obj.Label = base
++    obj.Shape = read(path)
++    if placement is not None:
++        obj.Placement = placement
++    return obj
++
++
++# ------------------------------------------------------------------ what a shape is like
++
++ANGLE_TOL = math.radians(0.5)
++NAMES = ((V(1, 0, 0), "+X"), (V(-1, 0, 0), "-X"), (V(0, 1, 0), "+Y"), (V(0, -1, 0), "-Y"),
++         (V(0, 0, 1), "+Z"), (V(0, 0, -1), "-Z"))  # fmt: skip
++
++
++def _r(x, n=3):
++    x = round(float(x), n)
++    return 0.0 if x == 0 else x
++
++
++def _vec(v, n=4):
++    return [_r(v.x, n), _r(v.y, n), _r(v.z, n)]
++
++
++def direction_name(v, tol_deg=1.0):
++    """"+X" ... "-Z" when v is along an axis of the model, else "" """
++    v = V(v).normalize()
++    for d, name in NAMES:
++        if v.getAngle(d) <= math.radians(tol_deg):
++            return name
++    return ""
++
++
++def _canonical(d):
++    """The same line direction for d and -d: the largest component made positive"""
++    d = V(d).normalize()
++    k = max(range(3), key=lambda i: abs(d[i]))
++    return d * -1 if d[k] < 0 else d
++
++
++def principal_axes(shape):
++    """[(axis, moment)] of the solids of shape, the smallest moment first (the first axis is the
++    long direction of a long part), and the centre of mass. None when the shape has no volume"""
++    import numpy
++
++    solids = shape.Solids
++    if not solids:
++        return None, None
++    total, com, tensor = 0.0, V(), numpy.zeros((3, 3))
++    parts = []
++    for s in solids:
++        v = s.Volume
++        if v <= 0:
++            continue
++        m = s.MatrixOfInertia
++        parts.append((v, s.CenterOfMass, numpy.array([[m.A11, m.A12, m.A13], [m.A21, m.A22, m.A23],
++                                                      [m.A31, m.A32, m.A33]])))  # fmt: skip
++        total += v
++    if not parts:
++        return None, None
++    for v, c, _ in parts:
++        com += c * (v / total)
++    for v, c, t in parts:
++        d = numpy.array([c.x - com.x, c.y - com.y, c.z - com.z])
++        tensor += t + v * (numpy.dot(d, d) * numpy.eye(3) - numpy.outer(d, d))
++    w, vecs = numpy.linalg.eigh(tensor)
++    axes = []
++    for k in range(3):
++        a = _canonical(V(*vecs[:, k]))
++        axes.append((a, float(w[k])))
++    return axes, com
++
++
++def _cylinders(shape):
++    """The round faces grouped by axis line and radius"""
++    groups = []
++    for i, f in enumerate(shape.Faces, 1):
++        s = f.Surface
++        if s.TypeId != "Part::GeomCylinder":
++            continue
++        d = _canonical(s.Axis)
++        c = V(s.Center)
++        # the point of the axis nearest the origin: the same line gives the same point
++        p = c - d * c.dot(d)
++        ts = [(vx.Point - p).dot(d) for vx in f.Vertexes] or [0.0]
++        try:
++            u0, u1, v0, v1 = f.ParameterRange
++            # the length along the axis from the surface's parameters (a full ring has 1 vertex)
++            sign = 1.0 if V(s.Axis).dot(d) > 0 else -1.0
++            ts += [(c - p).dot(d) + sign * v0, (c - p).dot(d) + sign * v1]
++            sweep = abs(u1 - u0)
++        except Exception:  # noqa: BLE001
++            sweep = 2 * math.pi
++        hole = f.Orientation == "Reversed"
++        for g in groups:
++            if (g["axis"].getAngle(d) < ANGLE_TOL and (g["point"] - p).Length < 1e-4
++                    and abs(g["radius"] - s.Radius) < 1e-4 and g["hole"] == hole):
++                g["faces"].append("Face%d" % i)
++                g["t"] += ts
++                g["sweep"] += sweep
++                break
++        else:
++            groups.append({"axis": d, "point": p, "radius": s.Radius, "faces": ["Face%d" % i], "t": ts,
++                           "hole": hole, "sweep": sweep})  # fmt: skip
++    out = []
++    for g in groups:
++        t0, t1 = min(g["t"]), max(g["t"])
++        start, end = g["point"] + g["axis"] * t0, g["point"] + g["axis"] * t1
++        out.append({"axis": _vec(g["axis"]), "axis_name": direction_name(g["axis"]),
++                    "point": _vec(start, 3), "end": _vec(end, 3), "radius": _r(g["radius"]),
++                    "diameter": _r(2 * g["radius"]), "length": _r(t1 - t0), "faces": g["faces"],
++                    "kind": "hole" if g["hole"] else "boss",
++                    "full": g["sweep"] >= 2 * math.pi - 1e-3})  # fmt: skip
++    out.sort(key=lambda c: (-c["length"] * c["radius"], c["faces"][0]))
++    return out
++
++
++def _holes_of(face):
++    """The round holes in a flat face: [diameter] of its inner wires that are circles"""
++    out = []
++    outer = face.OuterWire
++    for w in face.Wires:
++        if w.isSame(outer):
++            continue
++        edges = w.Edges
++        if edges and all(e.Curve.TypeId == "Part::GeomCircle" for e in edges):
++            out.append(_r(2 * edges[0].Curve.Radius))
++    return out
++
++
++def _planes(shape):
++    """The flat faces: each with its normal (out of the material), area, holes; and grouped by
++    direction"""
++    faces = []
++    for i, f in enumerate(shape.Faces, 1):
++        if f.Surface.TypeId != "Part::GeomPlane":
++            continue
++        try:
++            u0, u1, v0, v1 = f.ParameterRange
++            n = f.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
++        except Exception:  # noqa: BLE001
++            continue
++        n = V(n).normalize()
++        c = f.CenterOfMass
++        faces.append({"face": "Face%d" % i, "normal": n, "area": f.Area, "center": c,
++                      "offset": c.dot(n), "holes": _holes_of(f)})  # fmt: skip
++    groups = []
++    for p in faces:
++        for g in groups:
++            if g["normal"].getAngle(p["normal"]) < ANGLE_TOL:
++                g["faces"].append(p)
++                break
++        else:
++            groups.append({"normal": p["normal"], "faces": [p]})
++    out = []
++    for g in groups:
++        fs = sorted(g["faces"], key=lambda p: -p["area"])
++        out.append({"normal": _vec(g["normal"]), "normal_name": direction_name(g["normal"]),
++                    "count": len(fs), "area": _r(sum(p["area"] for p in fs), 2),
++                    "faces": [{"face": p["face"], "area": _r(p["area"], 2), "center": _vec(p["center"], 3),
++                               "offset": _r(p["offset"]), "holes": p["holes"]} for p in fs]})  # fmt: skip
++    out.sort(key=lambda g: -g["area"])
++    return faces, out
++
++
++def info(source, mounting=4):
++    """What --step-info says of a file (a path) or a shape, as a dict: "size", "box",
++    "principal_axes", "center_of_mass", "volume", "cylinders", "planes" (by direction),
++    "mounting" (the largest flat faces and the flat faces with holes)"""
++    if isinstance(source, str):
++        shape = read(source)
++        name = source
++    else:
++        shape, name = source, ""
++    bb = shape.BoundBox
++    data = {"file": name, "solids": len(shape.Solids), "faces": len(shape.Faces),
++            "box": {"min": _vec(V(bb.XMin, bb.YMin, bb.ZMin), 3), "max": _vec(V(bb.XMax, bb.YMax, bb.ZMax), 3)},
++            "size": [_r(bb.XLength), _r(bb.YLength), _r(bb.ZLength)]}  # fmt: skip
++    axes, com = principal_axes(shape)
++    data["volume"] = _r(sum(s.Volume for s in shape.Solids), 3) if shape.Solids else None
++    data["center_of_mass"] = _vec(com, 3) if com is not None else None
++    if axes:
++        # the length of the part along each axis: the spread of its vertices
++        pts = [v.Point for v in shape.Vertexes] or [bb.Center]
++        data["principal_axes"] = []
++        for a, m in axes:
++            ts = [(p - com).dot(a) for p in pts]
++            data["principal_axes"].append({"axis": _vec(a), "axis_name": direction_name(a),
++                                           "length": _r(max(ts) - min(ts)), "moment": _r(m, 1)})  # fmt: skip
++    else:
++        data["principal_axes"] = []
++    data["cylinders"] = _cylinders(shape)
++    flat, groups = _planes(shape)
++    data["planes"] = groups
++    biggest = sorted(flat, key=lambda p: -p["area"])[:mounting]
++    with_holes = [p for p in flat if p["holes"] and p not in biggest]
++    data["mounting"] = [{"face": p["face"], "normal": _vec(p["normal"]), "normal_name": direction_name(p["normal"]),
++                         "area": _r(p["area"], 2), "center": _vec(p["center"], 3), "holes": p["holes"],
++                         "why": "広い面" if p in biggest and not p["holes"]
++                         else ("広い面・穴 %d 個" % len(p["holes"]) if p in biggest else "穴 %d 個" % len(p["holes"]))}
++                        for p in biggest + sorted(with_holes, key=lambda p: -len(p["holes"]))]  # fmt: skip
++    return data
++
++
++def _xyz(v):
++    return "(%s)" % ", ".join("%g" % c for c in v)
++
++
++def _dir(v, name):
++    return "%s%s" % (_xyz(v), " = %s" % name if name else "")
++
++
++def text(data, limit=12):
++    """What info() found, as lines for people"""
++    lines = []
++    if data.get("file"):
++        lines.append("STEP: %s（立体 %d、面 %d）" % (data["file"], data["solids"], data["faces"]))
++    sx, sy, sz = data["size"]
++    lines.append("外形: X %g × Y %g × Z %g mm（%s 〜 %s）" % (sx, sy, sz, _xyz(data["box"]["min"]), _xyz(data["box"]["max"])))
++    if data.get("volume") is not None:
++        lines.append("体積: %g mm³、重心 %s" % (data["volume"], _xyz(data["center_of_mass"])))
++    if data["principal_axes"]:
++        lines.append("主軸（慣性の主軸。1 が長手）:")
++        for k, a in enumerate(data["principal_axes"], 1):
++            lines.append("  %d. %s  長さ %g mm" % (k, _dir(a["axis"], a["axis_name"]), a["length"]))
++    cyl = data["cylinders"]
++    lines.append("円筒面: %d 組%s" % (len(cyl), "（大きい順に %d 組）" % limit if len(cyl) > limit else ""))
++    for c in cyl[:limit]:
++        lines.append("  %s Ø%g（半径 %g）長さ %g  軸 %s  始点 %s  %s%s" % (
++            "穴" if c["kind"] == "hole" else "軸", c["diameter"], c["radius"], c["length"],
++            _dir(c["axis"], c["axis_name"]), _xyz(c["point"]), ",".join(c["faces"][:4]),
++            "…" if len(c["faces"]) > 4 else ""))  # fmt: skip
++    pl = data["planes"]
++    lines.append("平面: %d 方向" % len(pl))
++    for g in pl[:limit]:
++        top = g["faces"][0]
++        lines.append("  法線 %s  %d 面、計 %g mm²（最大 %s %g mm²）" % (
++            _dir(g["normal"], g["normal_name"]), g["count"], g["area"], top["face"], top["area"]))  # fmt: skip
++    lines.append("取付面の候補（広い面と、穴のある面）:")
++    for m in data["mounting"]:
++        holes = "  穴 Ø%s" % ", Ø".join("%g" % h for h in m["holes"][:6]) if m["holes"] else ""
++        lines.append("  %s  法線 %s  %g mm²  中心 %s  %s%s" % (
++            m["face"], _dir(m["normal"], m["normal_name"]), m["area"], _xyz(m["center"]), m["why"], holes))  # fmt: skip
++    lines.append("面の名前（Face12 など）は MatePlace.place() にそのまま渡せる")
++    return "\n".join(lines)
++
++
++def cli_main():
++    """FreeCADCmd --step-info part.step [--json | -o info.json]"""
++    path = App.ConfigGet("StepInfo")
++    if not os.path.isfile(path):
++        raise RuntimeError("--step-info: no such file: %s" % path)
++    try:
++        data = info(path)
++    except Exception as e:  # noqa: BLE001  (a file the reader refuses)
++        raise RuntimeError("--step-info: cannot read %s: %s" % (path, e)) from None
++    if not data["faces"]:
++        raise RuntimeError("--step-info: %s has no faces (not a 3D model, or the reader found nothing)" % path)
++    out = App.ConfigGet("StepInfoOut")
++    if out:
++        folder = os.path.dirname(os.path.abspath(out))
++        os.makedirs(folder, exist_ok=True)
++        with open(out, "w", encoding="utf-8") as f:
++            json.dump(data, f, ensure_ascii=False, indent=1)
++        print("Wrote %s（円筒面 %d 組、平面 %d 方向）" % (out, len(data["cylinders"]), len(data["planes"])))
++    elif App.ConfigGet("CliJson") == "1":
++        print(json.dumps(data, ensure_ascii=False, indent=1))
++    else:
++        print(text(data))
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 6e50b1ef3..cf195d43f 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -614,7 +614,9 @@ class CommandLineMessagesTest(unittest.TestCase):
+             self.assertNotIn("Traceback", log)
+             if option != "-o":
+                 self.assertIn("%s: cannot write" % option, log)
+-                self.assertEqual(len(log.strip().splitlines()), 1, log)
++                # the progress lines ("進行: ...", on by default, --quiet: none) are not the error
++                errors = [x for x in log.strip().splitlines() if not x.startswith("進行: ")]
++                self.assertEqual(len(errors), 1, log)
+ 
+     def test_folders_made_for_a_file_not_written_are_removed(self):
+         made = os.path.join(self.tmp, "made")
+diff --git a/src/Mod/Unified/TestFieldReport.py b/src/Mod/Unified/TestFieldReport.py
+new file mode 100644
+index 000000000..e7e0599a7
+--- /dev/null
++++ b/src/Mod/Unified/TestFieldReport.py
+@@ -0,0 +1,445 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The field report of 2026-12-09 (FreeCAD 3, 5, 6, 7, 8, wish-list 7; synthetic parts only):
++#   FreeCADCmd -t TestFieldReport
++# --step-info, placing by faces and axes, the fit check, reading a STEP once, the progress on
++# stderr, small parts coarser in --export-web, the backups (*.FCBak), --help, --mass.
++
++import json
++import math
++import os
++import shutil
++import subprocess
++import tempfile
++import time
++import unittest
++
++import FreeCAD as App
++import Part
++
++import DrawingPdf
++import MassReport
++import MatePlace
++import StepTools
++
++V = App.Vector
++
++
++def run(*args, env=None):
++    """FreeCADCmd args: (exit code, stdout, stderr)"""
++    e = dict(os.environ)
++    e.update(env or {})
++    proc = subprocess.run([DrawingPdf._freecadcmd()] + list(args), capture_output=True, timeout=300,
++                          stdin=subprocess.DEVNULL, env=e)  # fmt: skip
++    return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
++
++
++def tnut_shape():
++    """A T-nut as a maker might give it: 20 long (its own z after the turn), a base 10 wide and a
++    neck 6 wide, an M5 hole; turned 240° about (1, 1, 1), so that nothing is along the axes one
++    would guess"""
++    base = Part.makeBox(20, 10, 4, V(-10, -5, 0))
++    neck = Part.makeBox(20, 6, 2, V(-10, -3, 4))
++    nut = base.fuse(neck).removeSplitter().cut(Part.makeCylinder(2.5, 10, V(0, 0, -1)))
++    nut.rotate(V(0, 0, 0), V(1, 1, 1), 240)
++    return nut
++
++
++def rail_shape():
++    """A rail 100 long along x with a T-slot on top: the cavity 12 wide (y 4..16, z 10..14), the
++    opening 6 wide (y 7..13)"""
++    rail = Part.makeBox(100, 20, 20)
++    return rail.cut(Part.makeBox(100, 12, 4, V(0, 4, 10))).cut(Part.makeBox(100, 6, 6, V(0, 7, 14))).removeSplitter()
++
++
++def face_with(shape, normal, z=None):
++    """The name of the flat face with this outward normal (and centre height z)"""
++    for i, f in enumerate(shape.Faces, 1):
++        if f.Surface.TypeId == "Part::GeomPlane":
++            c, n = MatePlace.plane_of(f)
++            if n.getAngle(normal) < 1e-6 and (z is None or abs(c.z - z) < 1e-6):
++                return "Face%d" % i
++    raise AssertionError("no face with normal %s" % normal)
++
++
++def shoulder_face(shape):
++    """The T-nut's shoulder: a flat face of 40 mm² on the base's top (the side of the neck)"""
++    for i, f in enumerate(shape.Faces, 1):
++        if f.Surface.TypeId == "Part::GeomPlane" and abs(f.Area - 40) < 1e-6:
++            return "Face%d" % i
++    raise AssertionError("no shoulder")
++
++
++def edge_along(shape, d):
++    for i, e in enumerate(shape.Edges, 1):
++        if e.Curve.TypeId == "Part::GeomLine":
++            dd = (e.Vertexes[1].Point - e.Vertexes[0].Point).normalize()
++            if abs(abs(dd.dot(d)) - 1) < 1e-6 and e.Length > 19:
++                return "Edge%d" % i
++    raise AssertionError("no edge along %s" % d)
++
++
++class Base(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.step = os.path.join(self.tmp, "tnut.step")
++        tnut_shape().exportStep(self.step)
++        self.doc = App.newDocument("FieldReport")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def rail_and_nut(self):
++        rail = self.doc.addObject("Part::Feature", "Rail")
++        rail.Shape = rail_shape()
++        nut = StepTools.insert(self.step, self.doc, "TNut")
++        self.doc.recompute()
++        return rail, nut
++
++
++class StepInfoTest(Base):
++    def test_info_of_a_tnut(self):
++        d = StepTools.info(self.step)
++        self.assertEqual(sorted(d["size"]), [6.0, 10.0, 20.0])
++        # the long direction is the first principal axis, along z after the maker's turn
++        self.assertEqual(d["principal_axes"][0]["axis_name"], "+Z")
++        self.assertAlmostEqual(d["principal_axes"][0]["length"], 20.0, places=3)
++        holes = [c for c in d["cylinders"] if c["kind"] == "hole"]
++        self.assertEqual(len(holes), 1)
++        self.assertAlmostEqual(holes[0]["diameter"], 5.0, places=6)
++        self.assertEqual(holes[0]["axis_name"], "+Y")
++        self.assertAlmostEqual(holes[0]["length"], 6.0, places=6)
++        # flat faces by direction: 6 directions; the faces with the hole are mounting faces
++        self.assertEqual(len(d["planes"]), 6)
++        with_hole = [m for m in d["mounting"] if m["holes"]]
++        self.assertEqual(sorted(m["normal_name"] for m in with_hole), ["+Y", "-Y"])
++        self.assertIn("取付面の候補", StepTools.text(d))
++
++    def test_command_line(self):
++        code, out, err = run("--step-info", self.step)
++        self.assertEqual(code, 0, err)
++        self.assertIn("円筒面: 1 組", out)
++        self.assertIn("穴 Ø5", out)
++        code, out, err = run("--step-info", self.step, "--json")
++        self.assertEqual(code, 0, err)
++        self.assertEqual(json.loads(out)["cylinders"][0]["diameter"], 5.0)
++        dest = os.path.join(self.tmp, "info.json")
++        code, out, err = run("--step-info", self.step, "-o", dest)
++        self.assertEqual(code, 0, err)
++        with open(dest, encoding="utf-8") as f:
++            self.assertEqual(len(json.load(f)["planes"]), 6)
++        code, out, err = run("--step-info", os.path.join(self.tmp, "none.step"))
++        self.assertEqual(code, 1)
++        self.assertIn("no such file", err)
++
++
++class StepCacheTest(Base):
++    def test_read_once(self):
++        StepTools.clear_cache()
++        a = StepTools.read(self.step)
++        b = StepTools.read(self.step)
++        self.assertEqual(StepTools.cache_info(), {"files": 1, "reads": 1, "hits": 1})
++        self.assertTrue(a.isPartner(b))
++        # a Placement on the shape given does not move the one kept
++        a.Placement = App.Placement(V(100, 0, 0), App.Rotation())
++        self.assertAlmostEqual(StepTools.read(self.step).BoundBox.XMin, b.BoundBox.XMin)
++        # a file written again is read again
++        time.sleep(0.01)
++        Part.makeBox(1, 2, 3).exportStep(self.step)
++        self.assertAlmostEqual(StepTools.read(self.step).Volume, 6.0, places=6)
++        self.assertEqual(StepTools.cache_info()["reads"], 2)
++        StepTools.clear_cache()
++
++
++class PlaceTest(Base):
++    def place_in_slot(self, slot_dir):
++        rail, nut = self.rail_and_nut()
++        shoulder = shoulder_face(nut.Shape)
++        lip = face_with(rail.Shape, V(0, 0, -1), z=14)
++        long_edge = edge_along(nut.Shape, V(0, 0, 1))
++        r = MatePlace.place(nut, face_on=("TNut." + shoulder, "Rail." + lip), parallel=("TNut." + long_edge, slot_dir),
++                            ref="center", at=(30, 10, 0))  # fmt: skip
++        return rail, nut, r
++
++    def test_tnut_along_the_slot(self):
++        rail, nut, r = self.place_in_slot((1, 0, 0))
++        self.assertTrue(r["ok"], r)
++        self.assertLessEqual(r["rotation_deg"], 180.0)
++        for v in r["residual"].values():
++            self.assertAlmostEqual(v, 0.0, places=6)
++        bb = nut.Shape.BoundBox
++        self.assertAlmostEqual(bb.XLength, 20.0, places=6)  # along the slot
++        self.assertAlmostEqual(bb.YMin, 5.0, places=6)  # in the middle of the 12 wide cavity
++        self.assertAlmostEqual(bb.ZMin, 10.0, places=6)  # the shoulders on the lips
++        fit = MatePlace.fit_check(nut, [rail])[0]
++        self.assertEqual(fit["verdict"], "接触")
++        self.assertFalse(fit["penetration_volume"])
++        gaps = sorted(m["gap"] for m in fit["mating"] if m["kind"] == "plane")
++        self.assertAlmostEqual(gaps[0], 0.0, places=6)  # shoulder on lip
++        self.assertAlmostEqual(gaps[-1], 1.0, places=6)  # 1 mm each side in the cavity
++
++    def test_tnut_turned_across_the_slot_is_in_the_walls(self):
++        rail, nut, r = self.place_in_slot((0, 1, 0))
++        self.assertTrue(r["ok"], r)
++        fit = MatePlace.fit_check(nut, [rail])[0]
++        self.assertEqual(fit["verdict"], "食い込み")
++        self.assertGreater(fit["penetration_volume"], 100)
++        self.assertTrue(any(m["gap"] < 0 for m in fit["mating"]))
++        self.assertIn("食い込み", MatePlace.fit_text([fit]))
++
++    def test_smallest_rotation_for_a_pin_in_a_hole(self):
++        block = self.doc.addObject("Part::Feature", "Block")
++        block.Shape = Part.makeBox(40, 40, 10).cut(Part.makeCylinder(3, 10, V(20, 20, 0)))
++        pin = self.doc.addObject("Part::Feature", "Pin")
++        head = Part.makeCylinder(5, 2, V(0, 0, 0), V(1, 0, 0))
++        pin.Shape = head.fuse(Part.makeCylinder(3, 12, V(2, 0, 0), V(1, 0, 0))).removeSplitter()
++        pin.Placement = App.Placement(V(-50, 7, 3), App.Rotation(V(0, 0, 1), 30))
++        self.doc.recompute()
++        under = next("Face%d" % i for i, f in enumerate(pin.Shape.Faces, 1)
++                     if f.Surface.TypeId == "Part::GeomPlane" and abs(f.Area - math.pi * 16) < 1e-6)
++        shank = next("Face%d" % i for i, f in enumerate(pin.Shape.Faces, 1)
++                     if f.Surface.TypeId == "Part::GeomCylinder" and abs(f.Surface.Radius - 3) < 1e-9)
++        hole = next("Face%d" % i for i, f in enumerate(block.Shape.Faces, 1) if f.Surface.TypeId == "Part::GeomCylinder")
++        top = face_with(block.Shape, V(0, 0, 1))
++        r = MatePlace.place(pin, face_on=("Pin." + under, "Block." + top), axis_to=("Pin." + shank, "Block." + hole))
++        self.assertTrue(r["ok"], r)
++        # the shank goes down into the hole: from x (turned 30°) to -z is 90°, the smallest turn
++        self.assertAlmostEqual(r["rotation_deg"], 90.0, places=6)
++        self.assertAlmostEqual(r["residual"]["axis_distance"], 0.0, places=6)
++        bb = pin.Shape.BoundBox
++        self.assertAlmostEqual(bb.ZMax, 12.0, places=6)  # the head on top
++        self.assertAlmostEqual((bb.XMin + bb.XMax) / 2, 20.0, places=6)
++        fit = MatePlace.fit_check(pin, [block])[0]
++        cyl = [m for m in fit["mating"] if m["kind"] == "cylinder"]
++        self.assertEqual(len(cyl), 1)
++        self.assertAlmostEqual(cyl[0]["gap"], 0.0, places=6)
++
++    def test_constraints_that_do_not_fit_are_said(self):
++        rail, nut = self.rail_and_nut()
++        shoulder = shoulder_face(nut.Shape)
++        lip = face_with(rail.Shape, V(0, 0, -1), z=14)
++        hole = next("Face%d" % i for i, f in enumerate(nut.Shape.Faces, 1) if f.Surface.TypeId == "Part::GeomCylinder")
++        # the hole's axis (the shoulder's normal) on a line along the slot: they cannot both hold
++        r = MatePlace.place(nut, face_on=("TNut." + shoulder, "Rail." + lip),
++                            axis_to=("TNut." + hole, {"point": [0, 10, 12], "dir": [1, 0, 0]}))  # fmt: skip
++        self.assertFalse(r["ok"])
++        self.assertAlmostEqual(r["residual"]["face_angle_deg"], 0.0, places=6)  # the face is kept
++        self.assertAlmostEqual(r["residual"]["axis_angle_deg"], 90.0, places=6)
++        self.assertIn("2 つの拘束が合わない", MatePlace.place_text(r))
++
++    def test_command_line_place_and_fit(self):
++        rail, nut = self.rail_and_nut()
++        shoulder, lip = shoulder_face(nut.Shape), face_with(rail.Shape, V(0, 0, -1), z=14)
++        long_edge = edge_along(nut.Shape, V(0, 0, 1))
++        model = os.path.join(self.tmp, "slot.FCStd")
++        self.doc.saveAs(model)
++        spec = os.path.join(self.tmp, "place.json")
++        with open(spec, "w", encoding="utf-8") as f:
++            json.dump([{"object": "TNut", "face_on": ["TNut." + shoulder, "Rail." + lip],
++                        "parallel": ["TNut." + long_edge, [1, 0, 0]], "ref": "center", "at": [30, 10, 0],
++                        "fit": ["Rail"]}], f)  # fmt: skip
++        code, out, err = run(model, "--place", spec)
++        self.assertEqual(code, 0, out + err)
++        self.assertIn("残りの誤差", out)
++        self.assertIn("接触", out)
++        code, out, err = run(model, "--fit-check", "TNut,Rail", "--json")
++        self.assertEqual(code, 0, out + err)
++        self.assertEqual(json.loads(out)["fit"][0]["verdict"], "接触")
++        code, out, err = run(model, "--fit-check", "TNut")
++        self.assertEqual(code, 1)
++
++
++class ProgressTest(Base):
++    def test_on_by_default_on_stderr_and_quiet(self):
++        box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        model = os.path.join(self.tmp, "box.FCStd")
++        self.doc.saveAs(model)
++        png = os.path.join(self.tmp, "a.png")
++        code, out, err = run(model, "--render", png, "--size", "200x150")
++        self.assertEqual(code, 0, err)
++        self.assertIn("進行: 絵 %s" % png, err)
++        self.assertRegex(err, r"秒（開始から [0-9.]+ 秒）")
++        self.assertNotIn("進行", out)
++        code, out, err = run(model, "--render", png, "--size", "200x150", "--quiet")
++        self.assertEqual(code, 0, err)
++        self.assertNotIn("進行", err)
++        # the JSON of the design check on stdout stays JSON with the progress on, --json changes nothing
++        code, out, err = run(model, "--design-check", "--json")
++        self.assertIn("進行: 設計の検査", err)
++        self.assertIn("checks", json.loads(out))
++
++
++class WebSmallTest(Base):
++    def test_small_parts_coarser(self):
++        import PartWebView
++
++        plate = self.doc.addObject("Part::Feature", "Plate")
++        plate.Shape = Part.makeBox(600, 400, 10)
++        screw = Part.makeCylinder(1.5, 12, V(0, 0, -12)).fuse(Part.makeCylinder(2.75, 3, V(0, 0, 0)))
++        screw = screw.cut(Part.makeCylinder(1.2, 1.5, V(0, 0, 1.5))).removeSplitter()
++        for i in range(60):
++            o = self.doc.addObject("Part::Feature", "Screw%02d" % i)
++            o.Shape = screw
++            o.Placement.Base = V(20 + (i % 10) * 55, 20 + (i // 10) * 60, 10)
++        self.doc.recompute()
++        fine = os.path.join(self.tmp, "fine.html")
++        coarse = os.path.join(self.tmp, "coarse.html")
++        PartWebView.export(self.doc, fine, small=None)
++        PartWebView.export(self.doc, coarse, small="auto")
++        self.assertIn("60", PartWebView.last_summary())
++        self.assertLess(os.path.getsize(coarse), os.path.getsize(fine) * 0.7)
++        self.assertEqual(PartWebView.parse_small("40,8"), (40.0, 8.0))
++        self.assertIsNone(PartWebView.parse_small("0"))
++        with self.assertRaises(ValueError):
++            PartWebView.parse_small("big")
++
++
++class BackupTest(unittest.TestCase):
++    """The backups: none in a git work tree (the default), a folder of their own when set"""
++
++    KEYS = ("CreateBackupFiles", "NoBackupInGit", "BackupFolder", "CountBackupFiles")
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.p = App.ParamGet("User parameter:BaseApp/Preferences/Document")
++        self.kept = {k: (self.p.GetBool(k, True) if k in ("CreateBackupFiles", "NoBackupInGit")
++                         else self.p.GetString(k, "") if k == "BackupFolder" else self.p.GetInt(k, 1)) for k in self.KEYS}
++        self.p.SetBool("CreateBackupFiles", True)
++        self.p.SetInt("CountBackupFiles", 2)
++
++    def tearDown(self):
++        for k, v in self.kept.items():
++            if isinstance(v, bool):
++                self.p.SetBool(k, v)
++            elif isinstance(v, int):
++                self.p.SetInt(k, v)
++            else:
++                self.p.SetString(k, v)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def save_three_times(self, folder):
++        os.makedirs(folder, exist_ok=True)
++        doc = App.newDocument("Backups")
++        try:
++            doc.addObject("Part::Box", "Box")
++            path = os.path.join(folder, "m.FCStd")
++            doc.saveAs(path)
++            doc.Box.Length = 20
++            doc.save()
++            doc.Box.Length = 30
++            doc.save()
++        finally:
++            App.closeDocument(doc.Name)
++        return path
++
++    def baks(self, folder):
++        return sorted(n for n in os.listdir(folder) if n.lower().endswith(".fcbak") or n.startswith("m.FCStd") and n != "m.FCStd")
++
++    def test_beside_the_file_as_freecad(self):
++        self.p.SetString("BackupFolder", "")
++        folder = os.path.join(self.tmp, "plain")
++        self.save_three_times(folder)
++        self.assertEqual(len(self.baks(folder)), 2)
++
++    def test_none_in_a_git_work_tree(self):
++        self.p.SetString("BackupFolder", "")
++        self.p.SetBool("NoBackupInGit", True)
++        repo = os.path.join(self.tmp, "repo")
++        os.makedirs(os.path.join(repo, ".git"))
++        self.save_three_times(os.path.join(repo, "cad"))
++        self.assertEqual(self.baks(os.path.join(repo, "cad")), [])
++        self.p.SetBool("NoBackupInGit", False)
++        self.save_three_times(os.path.join(repo, "cad2"))
++        self.assertEqual(len(self.baks(os.path.join(repo, "cad2"))), 2)
++
++    def test_a_folder_beside_and_one_folder(self):
++        self.p.SetString("BackupFolder", ".freecad-backup")
++        folder = os.path.join(self.tmp, "sub")
++        self.save_three_times(folder)
++        self.assertEqual(self.baks(folder), [])
++        self.assertEqual(len(self.baks(os.path.join(folder, ".freecad-backup"))), 2)
++        one = os.path.join(self.tmp, "all-backups")
++        self.p.SetString("BackupFolder", one)
++        folder = os.path.join(self.tmp, "abs")
++        self.save_three_times(folder)
++        self.assertEqual(self.baks(folder), [])
++        self.assertEqual(len(self.baks(one)), 2)
++
++
++class HelpTest(unittest.TestCase):
++    def test_common_flows(self):
++        code, out, err = run("--help", env={"LANG": "ja_JP.UTF-8", "LC_ALL": ""})
++        self.assertEqual(code, 0)
++        self.assertIn("よくある使い方", out)
++        self.assertIn("--design-check は JSON", out)
++        self.assertIn("--step-info tnut.step", out)
++        code, out, err = run("--help", env={"LANG": "C", "LC_ALL": ""})
++        self.assertIn("Common flows", out)
++
++
++class MassTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Mass")
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def model(self):
++        frame = self.doc.addObject("App::Part", "Frame")
++        beam = self.doc.addObject("Part::Box", "Beam_A6063")
++        beam.Length, beam.Width, beam.Height = 1000, 20, 20
++        plate = self.doc.addObject("Part::Box", "Plate")
++        plate.Length, plate.Width, plate.Height = 100, 100, 10
++        plate.Placement.Base = V(0, 0, 20)
++        frame.addObject(beam)
++        frame.addObject(plate)
++        MassReport.set_material(plate, "SUS304")
++        pin = self.doc.addObject("Part::Cylinder", "Pin")
++        pin.Radius, pin.Height = 5, 50
++        self.doc.recompute()
++
++    def test_parts_groups_total(self):
++        self.model()
++        rep = MassReport.report(self.doc)
++        by = {r["label"]: r for r in rep["parts"]}
++        self.assertAlmostEqual(by["Beam_A6063"]["mass"], 400000 * 2690e-9, places=6)  # from the label
++        self.assertEqual(by["Plate"]["material"], "SUS304")
++        self.assertAlmostEqual(by["Plate"]["mass"], 100000 * 7930e-9, places=6)
++        self.assertTrue(by["Pin"]["from"].startswith("仮定"))
++        self.assertEqual(rep["total"]["assumed"], ["Pin"])
++        frame = next(g for g in rep["groups"] if g["group"] == "Frame")
++        self.assertEqual(frame["parts"], 2)
++        total = sum(r["mass"] for r in rep["parts"])
++        self.assertAlmostEqual(rep["total"]["mass"], total, places=5)
++        cx = sum(r["mass"] * r["center"][0] for r in rep["parts"]) / total
++        self.assertAlmostEqual(rep["total"]["center"][0], cx, places=2)
++        given = {"Pin": "POM", "Beam*": {"mass": 2.0}}
++        rep = MassReport.report(self.doc, given)
++        by = {r["label"]: r for r in rep["parts"]}
++        self.assertEqual(by["Pin"]["density"], 1410)
++        self.assertEqual(by["Beam_A6063"]["mass"], 2.0)
++        with self.assertRaises(ValueError):
++            MassReport.set_material(by and self.doc.getObject("Pin"), "unobtainium")
++
++    def test_command_line(self):
++        self.model()
++        path = os.path.join(self.tmp, "m.FCStd")
++        self.doc.saveAs(path)
++        code, out, err = run(path, "--mass")
++        self.assertEqual(code, 0, err)
++        self.assertIn("全体:", out)
++        self.assertIn("SUS304", out)
++        code, out, err = run(path, "--mass", "--json")
++        self.assertEqual(code, 0, err)
++        self.assertEqual(json.loads(out)["total"]["parts"], 3)
++        dest = os.path.join(self.tmp, "mass.json")
++        dmap = os.path.join(self.tmp, "map.json")
++        with open(dmap, "w", encoding="utf-8") as f:
++            json.dump({"Pin": "A5052"}, f)
++        code, out, err = run(path, "--mass", dest, "--mass-density", dmap)
++        self.assertEqual(code, 0, err)
++        with open(dest, encoding="utf-8") as f:
++            self.assertEqual(json.load(f)["total"]["assumed"], [])
+-- 
+2.43.0
+

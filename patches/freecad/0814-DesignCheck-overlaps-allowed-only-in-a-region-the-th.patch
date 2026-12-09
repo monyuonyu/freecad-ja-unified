@@ -1,0 +1,1932 @@
+From 546b07faa948a78e13a8ddf42a64a32e985d5b14 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:16:10 +0900
+Subject: [PATCH 814/817] DesignCheck: overlaps allowed only in a region, the
+ thread told by where it is, what exclusions hide
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Excluding a whole pair (set_allowed_pairs) for a screw in its tapped hole hid a
+real clash of the same pair: the screw head was 22 mm inside the motor. With no
+exclusions the model had 83 overlaps, several of them mistakes (a trial,
+2026-12-09).
+
+- Allowed in a region: allow_overlap_in(doc, a, b, cylinder=(point,
+  direction, diameter, length) or box=...). Only the part of the overlap
+  inside is allowed; the rest is reported. Kept in the document's Meta as
+  DesignCheckAllowedRegions (JSON) beside DesignCheckAllowedPairs; files
+  without it read as before. "A, B | cylinder ..." / "| box ..." lines in
+  --ignore-pairs and set_allowed_pairs. remove_allowed_region, unignore and
+  unignore_all take them back; --no-ignore applies none. suggest_region
+  offers a cylinder around the overlap or its box.
+- Thread engagement: a screw or bolt (the fastener tool's FastenerKind and
+  FastenerShank* first, then the parts shelf and Fasteners, a round shank
+  with a head at one end, or its label or type; nuts and washers are not
+  screws) overlapping the other part inside a hole a little smaller than its
+  shank: the cylinder of the shank along the length they share is allowed
+  and listed as thread_engagement with its length; a short one is warned
+  of. A head or bearing face in the part is an overlap. When unsure, it is
+  reported. thread_fit says the engagement length too.
+- The shelf screws' shortcut is gone: an overlap of at most the thread's
+  ring was let off by its volume alone, so a head 2 mm into a plate and its
+  washer passed as a thread.
+- Every overlap has its own box (bbox), its pieces and its shapes.
+  Issues.hidden / hidden_totals: the exclusions that hide something, the
+  overlaps and their volume, "12 exclusions hide 83 overlaps, 4,500 mm³".
+- --design-check: the counts line ends with that; a table by pair of part
+  symbols (B10_3 -> B10: count, total volume, the box where), "groups",
+  "hidden_groups", "hidden", "allowed", "allowed_regions" in the JSON; a
+  hint to scope a pair-wide exclusion; --compare previous.json: fixed, new,
+  still there ("compare"). With the JSON on stdout these lines go to stderr.
+- clash_shapes(doc) for the highlight picture; the check on save says what
+  the exclusions hide.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CheckOnSave.py                |  13 +
+ src/Mod/Unified/DesignCheck.py                | 998 ++++++++++++++++--
+ .../Gui/Resources/translations/Unified_ja.ts  | 192 ++++
+ src/Mod/Unified/TestDesignCheck.py            | 354 +++++++
+ 4 files changed, 1491 insertions(+), 66 deletions(-)
+
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+index cb7efe744..beb8d7a16 100644
+--- a/src/Mod/Unified/CheckOnSave.py
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -55,12 +55,25 @@ def report_lines(doc, filename, rep):
+         c = f.get("center")
+         at = " at (%.1f, %.1f, %.1f)" % tuple(c) if c is not None else ""
+         lines.append("design-check:   %s x %s %.1f mm3%s" % (f["a"], f["b"], f["volume"], at))
++        if f.get("allowed_volume"):
++            lines[-1] += " (besides %.1f mm3 allowed: a thread, a region)" % f["allowed_volume"]
+     for s in rep["skipped"]:
+         lines.append("design-check:   not checked: %s (%s)" % (s["label"], s["why"]))
+     excluded = rep.get("ignored") or []
+     if excluded:  # never silent about what is excluded (2026-12-09)
+         lines.append("design-check:   %d excluded as intended, not counted (%s; --design-check --no-ignore "
+                      "checks them)" % (len(excluded), ", ".join(sorted({" x ".join(i["objects"]) for i in excluded}))))
++    hidden = rep.get("hidden") or {}
++    if hidden.get("overlaps"):  # what they hide, by count and volume: "0 overlaps" alone reassured
++        import DesignCheck
++
++        lines.append("design-check:   " + DesignCheck.hidden_text(hidden))
++        if hidden.get("pairwide"):
++            lines.append("design-check:   " + DesignCheck.translate("DesignCheck", DesignCheck.SCOPED_HINT))
++    threads = [a for a in rep.get("allowed") or [] if a["kind"] == "thread"]
++    if threads:
++        lines.append("design-check:   thread engagement of %d screws allowed (%s mm)" % (
++            len(threads), ", ".join(sorted({"%.1f" % a["length"] for a in threads}))))
+     global _hint_said
+     if not _hint_said:  # how to turn it off, once a run
+         _hint_said = True
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 2d4dc435e..0abf9db38 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -87,6 +87,8 @@ RULES = {
+     "empty_body": QT_TRANSLATE_NOOP("DesignCheck", "Part has no shape"),
+     "unused_step": QT_TRANSLATE_NOOP("DesignCheck", "Step not used for the shape"),
+     "hidden_skipped": QT_TRANSLATE_NOOP("DesignCheck", "Hidden parts were not checked"),
++    "thread_engagement": QT_TRANSLATE_NOOP("DesignCheck", "Thread engagement"),
++    "overlap_allowed": QT_TRANSLATE_NOOP("DesignCheck", "Overlap allowed in a region"),
+ }
+ 
+ 
+@@ -100,7 +102,8 @@ CHECK_RULES = {
+     "sketches": ["sketch_conflict", "sketch_redundant", "sketch_malformed", "sketch_free"],
+     "drawings": ["drawing_dim", "drawing_view"],
+     "assemblies": ["joint_broken"],
+-    "interference": ["interference", "interference_unchecked", "thread_fit", "thread_short", "floating"],
++    "interference": ["interference", "interference_unchecked", "thread_fit", "thread_short", "thread_engagement",
++                     "overlap_allowed", "floating"],
+ }
+ 
+ 
+@@ -116,12 +119,21 @@ class Issue:
+         # 除外されていれば (記録の場所, 組の型 (a, b) か None)。記録の場所は IGNORE_PROP（物の規則）、
+         # PAIRS_PROP（部品どうしの組）、PAIRS_META（文書の組の一覧）、"--ignore-pairs"（その実行だけ）
+         self.excluded = None
++        # an overlap: its box [xmin, ymin, zmin, xmax, ymax, zmax], the overlap's own shapes (what
++        # is drawn red by --highlight-interference; not in the JSON), how many separate pieces,
++        # and the volume allowed inside regions or as thread engagement (not counted in volume)
++        self.bbox = None
++        self.shapes = ()
++        self.pieces = 0
++        self.allowed_volume = 0.0
++        # an overlap allowed in a region: (where it is kept, the entry) for taking it back
++        self.region = None
+ 
+     def as_dict(self, doc=None):
+         def label(n):
+             o = doc.getObject(n) if doc else None
+             return o.Label if o else n
+-        return {
++        d = {
+             "severity": self.severity,
+             "rule": self.rule,
+             "title": translate("DesignCheck", RULES[self.rule]),
+@@ -130,6 +142,18 @@ class Issue:
+             "location": None if self.location is None else [round(v, 3) for v in self.location],
+             "fix": None if self.fix is None else translate("DesignCheck", FIXES[self.fix][0]),
+         }
++        if self.volume is not None:
++            d["volume"] = round(self.volume, 3)
++        if self.bbox is not None:
++            d["bbox"] = [round(v, 3) for v in self.bbox]
++        if self.pieces:
++            d["pieces"] = self.pieces
++        if self.allowed_volume:
++            d["allowed_volume"] = round(self.allowed_volume, 3)
++        if self.region is not None:
++            d["region"] = self.region[1]
++            d["region_stored"] = self.region[0]
++        return d
+ 
+ 
+ # ------------------------------------------------------------------ 部品を集める
+@@ -618,8 +642,9 @@ def _fitted(a, b, clearance=0.5):
+ 
+ 
+ def _thread_in_hole(oa, ob, volume):
+-    """A screw of the parts shelf (PartsShelf.py) and a part with its tapped hole: they overlap by
+-    at most the ring between the thread and the tap drill along the screw (the thread engagement)"""
++    """Not used by the check any more (it judged by the volume alone and let a screw head in a
++    part pass as its thread). A screw of the parts shelf (PartsShelf.py) and a part with its tapped
++    hole: they overlap by at most the ring between the thread and the tap drill along the screw"""
+     import math
+ 
+     try:
+@@ -877,6 +902,7 @@ def _measure_overlaps(items, wanted, opt):
+         fit = _thread_fit(solids[i], solids[j], volume, faces)
+         if fit:
+             fits[pair] = fits.get(pair, 0) + 1  # a screw in its threaded hole: not an overlap
++            opt.setdefault("thread_lengths", {}).setdefault(pair, []).append(fit["engaged"])
+             # the thread holds by its length in the hole: at least engagement_d × the diameter
+             # (a nut's height), or all of a shorter hole
+             need = min(opt.get("engagement_d", 0.8) * fit["d"], fit["hole"])
+@@ -997,6 +1023,9 @@ def iter_interference(doc, issues, opt, shapes):
+ 
+     one = {n: one_items(doc.getObject(n)) for n in shapes}
+     allowed = _pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
++    in_regions = _region_rule(doc, opt.get("ignore_regions"), opt.get("no_ignore"))
++    hints = {n: screw_hint(doc.getObject(n)) for n in shapes}
++    shanks = {n: fastener_shank(doc.getObject(n)) for n in shapes if hints[n] is not None}
+     # the parts of one item are not measured at all (a modelling choice: one chair). The pairs said
+     # to overlap on purpose are measured: an overlap there is listed as excluded, not dropped
+     # unseen (excluded overlaps stayed to the end behind a green "Check: OK", 2026-12-09)
+@@ -1064,23 +1093,42 @@ def iter_interference(doc, issues, opt, shapes):
+             continue
+         if pair_touch and not t and _fitted(prep(na), prep(nb)):
+             t = True  # a pin in a hole with a clearance fit is held by it, not floating
+-        if v > opt["interference_mm3"] and _thread_in_hole(doc.getObject(na), doc.getObject(nb), v):
+-            v = 0.0  # a screw of the parts shelf in its tapped hole: the thread overlaps, as it should
+-            t = True
++        # (A shelf screw was let off by its volume alone, at most its thread's ring: a head 2 mm into
++        # the plate and the washer passed as a thread. Now where it overlaps decides, below)
++        detail = None
++        if v > opt["interference_mm3"]:
++            # the overlap's own shapes: its box, and what is allowed in it taken out (a screw's
++            # thread in the hole of the other part, the regions allowed for the pair)
++            regions = in_regions(na, nb)
++            detail = _detail(k_ab, a, b, regions, ((hints[na], shanks.get(na)), (hints[nb], shanks.get(nb))))
++            if detail is not None and detail["allowed"]:
++                t = True
++                v, center = detail["volume"], detail["center"] or center
++                _said_allowed(doc, issues, opt, na, nb, detail)
+         if v > opt["interference_mm3"]:
+-            issue = Issue(ERROR, "interference",
+-                          translate("DesignCheck", "{0} and {1} overlap by {2:.1f} mm³").format(
+-                              doc.getObject(na).Label, doc.getObject(nb).Label, v),
+-                          [na, nb], center,
++            la, lb = doc.getObject(na).Label, doc.getObject(nb).Label
++            if detail is not None and detail["allowed"]:
++                text = translate("DesignCheck", "{0} and {1} overlap by {2:.1f} mm³ (besides {3:.1f} mm³ of thread "
++                                 "engagement or allowed region, not counted)").format(
++                    la, lb, v, sum(x["volume"] for x in detail["allowed"]))  # fmt: skip
++            else:
++                text = translate("DesignCheck", "{0} and {1} overlap by {2:.1f} mm³").format(la, lb, v)
++            issue = Issue(ERROR, "interference", text, [na, nb], center,
+                           fix="separate" if (_movable(doc.getObject(na)) or _movable(doc.getObject(nb))) else None)
+             issue.volume = v
++            if detail is not None:
++                issue.bbox = detail["bbox"]
++                issue.shapes = detail["pieces"]
++                issue.pieces = detail["count"]
++                issue.allowed_volume = sum(x["volume"] for x in detail["allowed"])
+             issues.append(issue)
+         fitted = opt.get("thread_fits", {}).get((na, nb)) or opt.get("thread_fits", {}).get((nb, na))
+         short = opt.get("thread_short", {}).get((na, nb)) or opt.get("thread_short", {}).get((nb, na))
++        lengths = opt.get("thread_lengths", {}).get((na, nb)) or opt.get("thread_lengths", {}).get((nb, na)) or []
+         if fitted:
+-            _FIT_CACHE[k_ab] = (fitted, short)
++            _FIT_CACHE[k_ab] = (fitted, short, lengths)
+         elif k_ab in _FIT_CACHE:
+-            fitted, short = _FIT_CACHE[k_ab]  # measured in an earlier check of the same shapes
++            fitted, short, lengths = _FIT_CACHE[k_ab]  # measured in an earlier check of the same shapes
+         if short:
+             d, engaged, need, where = min(short, key=lambda s: s[1] - s[2])
+             issues.append(Issue(WARNING, "thread_short",
+@@ -1092,9 +1140,10 @@ def iter_interference(doc, issues, opt, shapes):
+         if fitted:
+             t = True
+             issues.append(Issue(INFO, "thread_fit",
+-                                translate("DesignCheck", "{0} and {1}: {2} screws in threaded holes; the thread's "
+-                                          "overlap was not counted").format(
+-                                    doc.getObject(na).Label, doc.getObject(nb).Label, fitted),
++                                translate("DesignCheck", "{0} and {1}: {2} screws in threaded holes, thread "
++                                          "engagement {3} mm; the thread's overlap was not counted").format(
++                                    doc.getObject(na).Label, doc.getObject(nb).Label, fitted,
++                                    _lengths_text(lengths)),
+                                 [na, nb], center))  # fmt: skip
+         if t:
+             touch[na] = touch[nb] = True
+@@ -1110,6 +1159,61 @@ def iter_interference(doc, issues, opt, shapes):
+                                     fix="snap" if _movable(doc.getObject(n)) else None))
+ 
+ 
++def _lengths_text(lengths):
++    """8.0, or 6.0-8.0 for several screws"""
++    if not lengths:
++        return "?"
++    lo, hi = min(lengths), max(lengths)
++    return "%.1f" % lo if hi - lo < 0.05 else "%.1f-%.1f" % (lo, hi)
++
++
++def _said_allowed(doc, issues, opt, na, nb, detail):
++    """What was allowed in the overlap of na and nb, in the result: the thread engagement of the
++    screws (「ねじのかかり」, with its length; a short one warned of) and the overlap inside the
++    regions allowed for the pair. Kept in opt["allowed"] for the JSON"""
++    la, lb = doc.getObject(na).Label, doc.getObject(nb).Label
++    threads = [x for x in detail["allowed"] if x["kind"] == "thread"]
++    log = opt.setdefault("allowed", [])
++    if threads:
++        lengths = [x["length"] for x in threads]
++        d = max(x["d"] for x in threads)
++        where = threads[0]["center"]
++        issues.append(Issue(INFO, "thread_engagement",
++                            translate("DesignCheck", "{0} and {1}: thread engagement {2} mm (M{3:g}, {4} screws); "
++                                      "the thread in the hole is allowed, a head or a bearing face in the part "
++                                      "is not").format(la, lb, _lengths_text(lengths), round(d, 1), len(threads)),
++                            [na, nb], where))  # fmt: skip
++        for x in threads:
++            log.append({"kind": "thread", "a": la, "b": lb, "names": [na, nb], "volume": round(x["volume"], 3),
++                        "length": round(x["length"], 3), "d": round(x["d"], 3),
++                        "center": [round(c, 3) for c in x["center"]]})  # fmt: skip
++        shorts = [x for x in threads if x["length"] < min(opt.get("engagement_d", 0.8) * x["d"], x["hole"]) - 0.05]
++        if shorts:
++            x = min(shorts, key=lambda s: s["length"])
++            need = min(opt.get("engagement_d", 0.8) * x["d"], x["hole"])
++            issues.append(Issue(WARNING, "thread_short",
++                                translate("DesignCheck", "{0} and {1}: {2} screws hold by too short a thread (M{3:g}: "
++                                          "{4:.1f} mm in the hole, {5:.1f} mm wanted)").format(
++                                    la, lb, len(shorts), round(x["d"], 1), x["length"], need),
++                                [na, nb], x["center"]))  # fmt: skip
++    by_entry = {}
++    for x in detail["allowed"]:
++        if x["kind"] == "region":
++            key = (x["where"], repr(x["entry"]))
++            by_entry.setdefault(key, [x["where"], x["entry"], 0.0, x["center"]])[2] += x["volume"]
++    for where, entry, volume, center in by_entry.values():
++        issue = Issue(INFO, "overlap_allowed",
++                      translate("DesignCheck", "{0} and {1}: {2:.1f} mm³ overlap inside the region allowed for them "
++                                "({3}); outside it they are checked").format(la, lb, volume,
++                                                                            region_text(entry["region"])),
++                      [na, nb], center)  # fmt: skip
++        issue.volume = volume
++        issue.region = (where, entry)
++        issues.append(issue)
++        log.append({"kind": "region", "a": la, "b": lb, "names": [na, nb], "volume": round(volume, 3),
++                    "region": entry["region"], "pattern": [entry["a"], entry["b"]], "stored": where})  # fmt: skip
++
++
+ def check_drawings(doc, issues, opt):
+     """図面: 形を変えたあと、寸法が指す辺や点を見失っていないか。元の部品を消した投影図が無いか"""
+     for o in doc.Objects:
+@@ -1368,24 +1472,20 @@ PAIRS_PROP = "DesignCheckOverlapOK"
+ def parse_pairs(text, source="pairs"):
+     """Pairs allowed to overlap, as written in a --ignore-pairs file: one pair a line, "A, B" (or a
+     tab between them); labels or names, * and ? match any characters; # begins a comment.
+-    Returns [(pattern a, pattern b)]"""
+-    pairs = []
+-    for n, line in enumerate(text.splitlines(), 1):
+-        line = line.split("#", 1)[0].strip()
+-        if not line:
+-            continue
+-        cut = line.split("\t") if "\t" in line else line.split(",")
+-        cut = [c.strip() for c in cut if c.strip()]
+-        if len(cut) != 2:
+-            raise ValueError("%s line %d: two parts are needed, \"A, B\": %r" % (source, n, line))
+-        pairs.append(tuple(cut))
+-    return pairs
++    Returns [(pattern a, pattern b)]. Lines "A, B | cylinder ..." (a region only) are left to
++    parse_pair_lines."""
++    return parse_pair_lines(text, source)[0]
+ 
+ 
+ def load_pairs(path):
+     """The pairs allowed to overlap, from a text file (see parse_pairs)"""
++    return load_pair_lines(path)[0]
++
++
++def load_pair_lines(path):
++    """The pairs and the regions of a --ignore-pairs file (see parse_pair_lines)"""
+     with open(path, encoding="utf-8-sig") as f:
+-        return parse_pairs(f.read(), path)
++        return parse_pair_lines(f.read(), path)
+ 
+ 
+ PAIRS_META = "DesignCheckAllowedPairs"
+@@ -1408,8 +1508,14 @@ def set_allowed_pairs(doc, pairs):
+     save, --design-check, the status bar): [(a, b)] or the text of a --ignore-pairs file. Labels or
+     names, * and ? match; groups and parts they are in match too"""
+     if isinstance(pairs, str):
+-        parse_pairs(pairs, "pairs")  # said at once if it is not right
+-        text = pairs
++        plain, regions = parse_pair_lines(pairs, "pairs")  # said at once if it is not right
++        if regions:  # "A, B | cylinder ...": kept as allowances in a region (allow_overlap_in)
++            for e in regions:
++                allow_overlap_in(doc, e["a"], e["b"], **e["region"])
++            pairs = plain
++            text = "\n".join("%s, %s" % (a, b) for a, b in plain)
++        else:
++            text = pairs
+     else:
+         text = "\n".join("%s, %s" % (a, b) for a, b in pairs)
+     meta = dict(doc.Meta or {})
+@@ -1443,6 +1549,191 @@ def _pair_rule(doc, patterns=None, no_ignore=False):
+         return lambda na, nb: None
+     patterns = [("--ignore-pairs", tuple(p)) for p in (patterns or [])] \
+         + [(PAIRS_META, p) for p in allowed_pairs(doc)]  # and those kept in the document
++    matches = _name_matcher(doc)
++
++    def allowed(na, nb):
++        for x, y in ((na, nb), (nb, na)):
++            o = doc.getObject(x)
++            if o is not None and y in (getattr(o, PAIRS_PROP, None) or []):
++                return (PAIRS_PROP, None)
++        for where, (p, q) in patterns:
++            if (matches(na, p) and matches(nb, q)) or (matches(na, q) and matches(nb, p)):
++                return (where, (p, q))
++        return None
++
++    return allowed
++
++
++# ------------------------------------------------------------------ overlaps allowed in a region
++# A pair allowed to overlap as a whole hid a real clash: the head of a screw 22 mm inside a motor,
++# behind the pair "screw, motor" allowed for its thread (a trial, 2026-12-09). An allowance can say
++# where: a cylinder or a box; only the part of the overlap inside it is allowed, the rest is checked.
++REGIONS_META = "DesignCheckAllowedRegions"
++
++
++def make_region(cylinder=None, box=None):
++    """A region where an overlap is allowed, as kept in the file:
++    cylinder=(point, direction, diameter, length): from point along direction for length;
++    box=(xmin, ymin, zmin, xmax, ymax, zmax) or a BoundBox.
++    -> {"cylinder": {"point", "direction", "diameter", "length"}} or {"box": [6 numbers]}"""
++    if (cylinder is None) == (box is None):
++        raise ValueError("a region is a cylinder or a box (give one of them)")
++    if isinstance(cylinder, dict):
++        if "cylinder" in cylinder:
++            cylinder = cylinder["cylinder"]
++        cylinder = (cylinder["point"], cylinder["direction"], cylinder["diameter"], cylinder["length"])
++    if isinstance(box, dict):
++        box = box["box"]
++    if cylinder is not None:
++        point, direction, d, length = cylinder
++        n = App.Vector(*[float(v) for v in direction])
++        if n.Length < 1e-12 or float(d) <= 0 or float(length) <= 0:
++            raise ValueError("a cylinder needs a direction, a diameter and a length above 0")
++        n.normalize()
++        return {"cylinder": {"point": [round(float(v), 6) for v in point],
++                             "direction": [round(v, 9) for v in (n.x, n.y, n.z)],
++                             "diameter": round(float(d), 6), "length": round(float(length), 6)}}  # fmt: skip
++    if isinstance(box, App.BoundBox):
++        box = (box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax)
++    b = [round(float(v), 6) for v in box]
++    if len(b) != 6 or not all(b[k] < b[k + 3] for k in range(3)):
++        raise ValueError("a box is xmin, ymin, zmin, xmax, ymax, zmax with each min below its max")
++    return {"box": b}
++
++
++def region_shape(region):
++    """The solid of a region (make_region)"""
++    if "cylinder" in region:
++        c = region["cylinder"]
++        return Part.makeCylinder(c["diameter"] / 2.0, c["length"], App.Vector(*c["point"]), App.Vector(*c["direction"]))
++    b = region["box"]
++    return Part.makeBox(b[3] - b[0], b[4] - b[1], b[5] - b[2], App.Vector(b[0], b[1], b[2]))
++
++
++def _g(v):
++    return ("%.3f" % v).rstrip("0").rstrip(".") or "0"
++
++
++def region_text(region):
++    """A region as a line of a pairs file: "cylinder px py pz dx dy dz d L" or "box x0 y0 z0 x1 y1 z1"
++    (parse_region reads it back)"""
++    if "cylinder" in region:
++        c = region["cylinder"]
++        return "cylinder " + " ".join(_g(v) for v in list(c["point"]) + list(c["direction"]) + [c["diameter"], c["length"]])
++    return "box " + " ".join(_g(v) for v in region["box"])
++
++
++def parse_region(text):
++    """"cylinder px py pz dx dy dz d L" or "box x0 y0 z0 x1 y1 z1" (commas or spaces) -> make_region"""
++    words = text.replace(",", " ").split()
++    if not words or words[0].lower() not in ("cylinder", "cyl", "box"):
++        raise ValueError("a region is \"cylinder px py pz dx dy dz diameter length\" or \"box x0 y0 z0 x1 y1 z1\": %r"
++                         % text)  # fmt: skip
++    try:
++        nums = [float(w) for w in words[1:]]
++    except ValueError:
++        raise ValueError("a region's numbers: %r" % text) from None
++    if words[0].lower() == "box":
++        if len(nums) != 6:
++            raise ValueError("box: 6 numbers, x0 y0 z0 x1 y1 z1: %r" % text)
++        return make_region(box=nums)
++    if len(nums) != 8:
++        raise ValueError("cylinder: 8 numbers, px py pz dx dy dz diameter length: %r" % text)
++    return make_region(cylinder=(nums[0:3], nums[3:6], nums[6], nums[7]))
++
++
++def parse_pair_lines(text, source="pairs"):
++    """The lines of a --ignore-pairs file: "A, B" (the whole pair) or "A, B | cylinder ..." /
++    "A, B | box ..." (only that region). -> ([(a, b)], [{"a", "b", "region"}])"""
++    pairs, regions = [], []
++    for n, line in enumerate(text.splitlines(), 1):
++        line = line.split("#", 1)[0].strip()
++        if not line:
++            continue
++        where = None
++        if "|" in line:
++            line, where = (x.strip() for x in line.split("|", 1))
++        cut = line.split("\t") if "\t" in line else line.split(",")
++        cut = [c.strip() for c in cut if c.strip()]
++        if len(cut) != 2:
++            raise ValueError("%s line %d: two parts are needed, \"A, B\": %r" % (source, n, line))
++        if where is None:
++            pairs.append(tuple(cut))
++        else:
++            try:
++                regions.append({"a": cut[0], "b": cut[1], "region": parse_region(where)})
++            except ValueError as e:
++                raise ValueError("%s line %d: %s" % (source, n, e)) from None
++    return pairs, regions
++
++
++def allowed_regions(doc):
++    """The overlaps allowed in a region kept in the document: [{"a", "b", "region", "note"}]"""
++    import json
++
++    try:
++        text = (doc.Meta or {}).get(REGIONS_META, "")
++    except Exception:
++        return []
++    if not text.strip():
++        return []
++    try:
++        entries = json.loads(text)
++        return [dict(e, region=make_region(**{k: v for k, v in e["region"].items()})) for e in entries
++                if isinstance(e, dict) and e.get("a") and e.get("b") and isinstance(e.get("region"), dict)]  # fmt: skip
++    except Exception:
++        return []
++
++
++def set_allowed_regions(doc, entries):
++    """Keep the overlaps allowed in a region in the document (beside the allowed pairs, in the
++    document's Meta as JSON; a file without them reads as before): [{"a", "b", "region", "note"}]"""
++    import json
++
++    clean = []
++    for e in entries:
++        item = {"a": str(e["a"]), "b": str(e["b"]), "region": make_region(**e["region"])}
++        if e.get("note"):
++            item["note"] = str(e["note"])
++        clean.append(item)
++    meta = dict(doc.Meta or {})
++    if clean:
++        meta[REGIONS_META] = json.dumps(clean, ensure_ascii=False)
++    else:
++        meta.pop(REGIONS_META, None)
++    doc.Meta = meta
++
++
++def allow_overlap_in(doc, a, b, cylinder=None, box=None, note=""):
++    """Allow the parts a and b (objects, or labels or names with * and ?) to overlap only inside a
++    region: cylinder=(point, direction, diameter, length) or box=(xmin, ymin, zmin, xmax, ymax,
++    zmax). What overlaps outside it is still an overlap. Kept in the file. Returns the entry"""
++    def name(x):
++        return x.Name if hasattr(x, "Name") else str(x)
++    entry = {"a": name(a), "b": name(b), "region": make_region(cylinder, box)}
++    if note:
++        entry["note"] = note
++    entries = allowed_regions(doc)
++    if entry not in entries:
++        entries.append(entry)
++    set_allowed_regions(doc, entries)
++    return entry
++
++
++def remove_allowed_region(doc, entry):
++    """Take an allowance (allow_overlap_in) back out of the file. Returns whether it was there"""
++    entries = allowed_regions(doc)
++    keep = [e for e in entries if not (e["a"] == entry["a"] and e["b"] == entry["b"]
++                                       and e["region"] == make_region(**entry["region"]))]  # fmt: skip
++    set_allowed_regions(doc, keep)
++    return len(keep) != len(entries)
++
++
++def _name_matcher(doc):
++    """matches(name, pattern): the pattern (* and ?) matches the label or name of the object or of
++    a group, App::Part or Body it is in"""
++    import fnmatch
++
+     memo = {}
+ 
+     def names(n):
+@@ -1459,17 +1750,311 @@ def _pair_rule(doc, patterns=None, no_ignore=False):
+     def matches(n, pattern):
+         return any(fnmatch.fnmatchcase(x, pattern) for x in names(n))
+ 
+-    def allowed(na, nb):
+-        for x, y in ((na, nb), (nb, na)):
+-            o = doc.getObject(x)
+-            if o is not None and y in (getattr(o, PAIRS_PROP, None) or []):
+-                return (PAIRS_PROP, None)
+-        for where, (p, q) in patterns:
+-            if (matches(na, p) and matches(nb, q)) or (matches(na, q) and matches(nb, p)):
+-                return (where, (p, q))
++    return matches
++
++
++def _region_rule(doc, extra=None, no_ignore=False):
++    """A test (name a, name b) -> [(where, entry)]: the regions where the pair may overlap, from the
++    document (REGIONS_META) and from --ignore-pairs (extra). no_ignore: none"""
++    if no_ignore:
++        return lambda na, nb: []
++    entries = [("--ignore-pairs", e) for e in (extra or [])] + [(REGIONS_META, e) for e in allowed_regions(doc)]
++    if not entries:
++        return lambda na, nb: []
++    matches = _name_matcher(doc)
++
++    def rule(na, nb):
++        return [(w, e) for w, e in entries
++                if (matches(na, e["a"]) and matches(nb, e["b"])) or (matches(na, e["b"]) and matches(nb, e["a"]))]
++    return rule
++
++
++# ------------------------------------------------------------------ screws: the thread engagement
++# words that make a part a screw by its label or its type in the parts list (with a shank in a
++# hole of the other part still needed: the label alone allows nothing)
++_SCREW_WORDS = r"(?i)(screw|bolt|ねじ|ネジ|螺子|ボルト|ビス|\bM\d+(\.\d+)?\s*[x×*]\s*\d)"
++_TYPE_PROPS = ("Type", "BomType", "PartType", "Category", "Kind", "PartKind", "Classification")
++
++
++def screw_hint(obj):
++    """Whether obj is a screw or bolt by what it says of itself: its nominal diameter from the
++    fastener data (the parts shelf, the Fasteners workbench), 0.0 when its label or its type in the
++    parts list says screw or bolt without a size, None when nothing says so"""
++    import re
++
++    if obj is None:
+         return None
++    try:
++        target = obj.getLinkedObject(True)
++    except Exception:
++        target = obj
++    kind = str(getattr(target, "FastenerKind", "") or "")
++    if kind:  # the fastener tool's own data (Fastener.place): read first
++        if kind.endswith("nut") or kind.endswith("washer"):
++            return None
++        try:
++            return float(getattr(target, "FastenerShankDiameter"))
++        except Exception:
++            pass
++    try:
++        import PartsShelf
+ 
+-    return allowed
++        info = PartsShelf.thread_engagement(obj)
++        if info is not None and getattr(target, "FastenerKind", "") != "nut":
++            return float(info[0])
++    except Exception:
++        pass
++    proxy = getattr(target, "Proxy", None)
++    kind = type(proxy).__name__ if proxy is not None else ""  # the Fasteners workbench
++    if kind.startswith("FS") and "Nut" not in kind and "Washer" not in kind:
++        m = re.match(r"\s*M(\d+(?:\.\d+)?)", str(getattr(target, "diameter", "") or getattr(target, "Diameter", "")))
++        if m:
++            return float(m.group(1))
++    texts = [getattr(obj, "Label", ""), getattr(target, "Label", "")]
++    for p in _TYPE_PROPS:
++        try:
++            v = getattr(target, p, None)
++        except Exception:
++            v = None
++        if isinstance(v, str):
++            texts.append(v)
++    if any(re.search(_SCREW_WORDS, t or "") for t in texts) and not re.search(r"(?i)(nut|ナット|washer|座金|ワッシャ)",
++                                                                             " ".join(texts)):  # fmt: skip
++        return 0.0
++    return None
++
++
++def fastener_shank(obj):
++    """The shank of a screw placed by the fastener tool (Fastener.place), from its data on the
++    original (FastenerShankStart, FastenerShankAxis, FastenerShankLength, FastenerShankDiameter, in
++    the original's coordinates) in model coordinates: (start, axis, length, d), or None"""
++    if obj is None:
++        return None
++    try:
++        target = obj.getLinkedObject(True)
++    except Exception:
++        target = obj
++    try:
++        start = App.Vector(target.FastenerShankStart)
++        axis = App.Vector(target.FastenerShankAxis)
++        length = float(target.FastenerShankLength)
++        d = float(target.FastenerShankDiameter)
++    except Exception:
++        return None
++    if axis.Length < 1e-12 or length <= 0 or d <= 0:
++        return None
++    pl = _global_placement(obj)
++    start = pl.multVec(start)
++    axis = pl.Rotation.multVec(axis)
++    axis.normalize()
++    return (tuple(start), tuple(axis), length, d)
++
++
++def _axial_range(face, axis):
++    ts = sorted(axis.dot(v.Point) for v in face.Vertexes)
++    return (ts[0], ts[-1]) if ts else (0.0, 0.0)
++
++
++def _has_head(solid, shank, axis, t0, t1):
++    """A head at one end of the shank: material wider than the shank by a fifth, beyond one of its
++    ends (a cap screw's round head, a bolt's hexagon, a pan head)"""
++    r = shank.Radius
++    c = shank.Center
++    ends = set()
++    for v in solid.Vertexes:
++        d = v.Point - c
++        t = axis.dot(v.Point)
++        radial = (d - axis * d.dot(axis)).Length
++        if radial >= 1.2 * r:
++            if t >= t1 - 1e-3:
++                ends.add(1)
++            elif t <= t0 + 1e-3:
++                ends.add(0)
++    return len(ends) == 1  # a head at one end only (a flange in the middle, a sleeve: not a screw)
++
++
++def _thread_regions(screw, other, hint, faces):
++    """Where a screw's thread may overlap the other solid: for each round shank of the screw in a
++    round hole of the other on the same axis, smaller than the shank by at most a thread's depth
++    (a fifth of the radius), the cylinder of the shank's diameter along the length they share.
++    hint: screw_hint of the screw's part (None: it must have a head), or (screw_hint,
++    fastener_shank): the shank from the fastener's data then, preferred to the shape. A shank that is not the
++    nominal diameter (a shoulder) is not the thread. [{"region", "d", "hole"}]"""
++    out = []
++    hint, known = hint if isinstance(hint, tuple) else (hint, None)
++    holes = [(f, s) for f, s, shaft in _round_faces_cached(other, faces) if not shaft]
++    if known is not None:
++        # the shank from the fastener's data, not looked for in the shape
++        start, axis, length, d = known
++        start, axis = App.Vector(*start), App.Vector(*axis)
++        if not screw.BoundBox.isInside(start + axis * (length / 2)):
++            return out  # another solid of the part (its washer, a second screw)
++        r = d / 2.0
++        t0, t1 = sorted((axis.dot(start), axis.dot(start + axis * length)))
++        for fb, sb in holes:
++            if not 0 < r - sb.Radius <= 0.2 * r or abs(abs(axis.dot(sb.Axis)) - 1) > 1e-6:
++                continue
++            off = sb.Center - start
++            if (off - axis * off.dot(axis)).Length > 1e-3:
++                continue
++            h0, h1 = _axial_range(fb, axis)
++            lo, hi = max(t0, h0), min(t1, h1)
++            if hi - lo <= 1e-6:
++                continue
++            base = start + axis * (lo - axis.dot(start))
++            out.append({"region": make_region(cylinder=(base, axis, d + 2e-3, hi - lo)), "d": d, "hole": h1 - h0,
++                        "axis": axis})  # fmt: skip
++        return out
++    shanks = [(f, s) for f, s, shaft in _round_faces_cached(screw, faces) if shaft]
++    if not shanks:
++        return out
++    for fa, sa in shanks:
++        r = sa.Radius
++        if hint and abs(2 * r - hint) > 0.05 * hint + 0.05:
++            continue
++        axis = App.Vector(sa.Axis)
++        axis.normalize()
++        t0, t1 = _axial_range(fa, axis)
++        if hint is None and not _has_head(screw, sa, axis, t0, t1):
++            continue  # nothing says it is a screw: not taken as one
++        for fb, sb in holes:
++            if not 0 < r - sb.Radius <= 0.2 * r or abs(abs(axis.dot(sb.Axis)) - 1) > 1e-6:
++                continue
++            d = sb.Center - sa.Center
++            if (d - axis * d.dot(axis)).Length > 1e-3:
++                continue
++            h0, h1 = _axial_range(fb, axis)
++            lo, hi = max(t0, h0), min(t1, h1)
++            if hi - lo <= 1e-6:
++                continue
++            base = sa.Center + axis * (lo - axis.dot(sa.Center))
++            region = make_region(cylinder=(base, axis, 2 * r + 2e-3, hi - lo))
++            out.append({"region": region, "d": 2 * r, "hole": h1 - h0, "axis": axis})
++    return out
++
++
++def _extent_along(shape, axis):
++    ts = [axis.dot(v.Point) for v in shape.Vertexes]
++    return max(ts) - min(ts) if ts else 0.0
++
++
++_DETAIL_CACHE = {}
++
++
++def _overlap_detail(a, b, regions, hints):
++    """The overlap of shapes a and b solid by solid, with what is allowed taken out: the thread of
++    a screw in a hole of the other (hints: screw_hint of a's and b's parts) and the regions
++    [(where, entry)]. A solid pair that is a drawn screw in its threaded hole as a whole (counted
++    as thread_fit) is left out. Returns {"pieces": [shapes that clash], "volume", "center", "bbox",
++    "count", "allowed": [{"kind": "thread"|"region", "volume", ...}]}, or None when a boolean
++    failed"""
++    shapes = [(w, e, region_shape(e["region"])) for w, e in regions]
++    pieces, allowed = [], []
++    # the solids kept alive while the cache of their round faces (by id) is in use
++    faces = {}
++    solids_a, solids_b = a.Solids or [a], b.Solids or [b]
++    for x in solids_a:
++        for y in solids_b:
++            box = x.BoundBox.intersected(y.BoundBox)
++            if not box.isValid() or box.XLength * box.YLength * box.ZLength <= 1e-9:
++                continue
++            try:
++                c = x.common(y)
++                v = c.Volume
++            except Exception:
++                return None
++            if v <= 1e-9:
++                continue
++            if _thread_fit(x, y, v, faces):
++                continue
++            try:
++                for screw, other, hint in ((x, y, hints[0]), (y, x, hints[1])):
++                    for t in _thread_regions(screw, other, hint, faces):
++                        rs = region_shape(t["region"])
++                        inside = c.common(rs)
++                        vin = inside.Volume
++                        if vin > 1e-9:
++                            allowed.append({"kind": "thread", "volume": vin, "d": t["d"], "hole": t["hole"],
++                                            "length": _extent_along(inside, t["axis"]),
++                                            "center": inside.BoundBox.Center})  # fmt: skip
++                            c = c.cut(rs)
++                for w, e, rs in shapes:
++                    inside = c.common(rs)
++                    vin = inside.Volume
++                    if vin > 1e-9:
++                        allowed.append({"kind": "region", "volume": vin, "where": w, "entry": e,
++                                        "center": inside.BoundBox.Center})  # fmt: skip
++                        c = c.cut(rs)
++                v = c.Volume
++            except Exception:
++                return None
++            if v > 1e-9:
++                pieces.append(c)
++    total = sum(p.Volume for p in pieces)
++    out = {"pieces": pieces, "volume": total, "allowed": allowed, "center": None, "bbox": None,
++           "count": sum(max(1, len(p.Solids)) for p in pieces)}  # fmt: skip
++    if pieces:
++        bb = App.BoundBox()
++        acc = App.Vector()
++        for p in pieces:
++            bb.add(p.BoundBox)
++            acc += _solids_center(p) * p.Volume
++        out["bbox"] = (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)
++        out["center"] = acc * (1.0 / total) if total > 0 else bb.Center
++    return out
++
++
++def _detail(key, a, b, regions, hints):
++    sig = (key, tuple(sorted(repr(e) for _, e in regions)), hints)
++    if sig not in _DETAIL_CACHE:
++        if len(_DETAIL_CACHE) > 2000:
++            _DETAIL_CACHE.clear()
++        _DETAIL_CACHE[sig] = _overlap_detail(a, b, regions, hints)
++    return _DETAIL_CACHE[sig]
++
++
++def suggest_region(doc, issue):
++    """The region to offer for 「この範囲だけ許す」 on an overlap: a cylinder when the overlap lies in
++    a round face of one of the parts (a shank, a hole: the smallest round face around all of it),
++    else the overlap's box. -> make_region"""
++    shapes = list(issue.shapes or ())
++    if not shapes and len(issue.objects) == 2:
++        a, b = (_global_shape(doc.getObject(n)) for n in issue.objects)
++        try:
++            shapes = [a.common(b)]
++        except Exception:
++            shapes = []
++    shapes = [s for s in shapes if s is not None and not s.isNull() and s.Volume > 1e-9]
++    if not shapes:
++        if issue.bbox:
++            return make_region(box=issue.bbox)
++        raise ValueError(translate("DesignCheck", "The overlap could not be measured"))
++    bb = App.BoundBox()
++    pts = []
++    for s in shapes:
++        bb.add(s.BoundBox)
++        pts += [v.Point for v in s.Vertexes]
++    best = None
++    for n in issue.objects:
++        o = doc.getObject(n)
++        shape = _global_shape(o) if o is not None else None
++        if shape is None:
++            continue
++        for f, cyl in _cylinders(shape):
++            axis = App.Vector(cyl.Axis)
++            axis.normalize()
++            r = cyl.Radius
++            if not pts or best is not None and r >= best[0]:
++                continue
++            if all(((p - cyl.Center) - axis * (p - cyl.Center).dot(axis)).Length <= r * 1.001 + 1e-6 for p in pts):
++                ts = [axis.dot(p) for p in pts]
++                base = cyl.Center + axis * (min(ts) - axis.dot(cyl.Center))
++                best = (r, make_region(cylinder=(base, axis, 2 * r + 2e-3, max(max(ts) - min(ts), 1e-3) + 2e-3)))
++    if best is not None:
++        return best[1]
++    grown = App.BoundBox(bb)
++    grown.enlarge(0.01)
++    return make_region(box=grown)
+ 
+ 
+ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0, step=5.0, carry=None,
+@@ -1637,18 +2222,23 @@ def sweep_joint(joint, start=0.0, end=360.0, step=10.0, progress=None, **options
+             "first": moving[0]["angle"] if moving else None, "stopped": stopped}  # fmt: skip
+ 
+ 
+-def interferences(doc=None, others=None, excluded=None, **options):
++def interferences(doc=None, others=None, excluded=None, allowed=None, **options):
+     """Only the overlaps of the parts, as the design check finds them (the same measure from a
+     script): [{"a", "b" (labels), "names", "volume" (mm³; None: could not be checked),
+     "center"}]. Parts of one item are left out.
+     others: a list that gets the other issues of the interference check (floating, thread_fit,
+     thread_short; floating is then looked for, as in the whole check). None: overlaps only.
+     excluded: a list that gets the issues excluded (Issue.excluded says where the exclusion is
+-    kept). no_ignore=True: nothing is excluded"""
++    kept). no_ignore=True: nothing is excluded.
++    allowed: a list that gets what was allowed (the thread engagement of screws, the overlap
++    inside the regions allowed: allow_overlap_in). Each overlap also has "bbox" (of the overlap
++    itself) and "pieces" (how many separate overlaps)"""
+     doc = doc or App.ActiveDocument
+     opt = dict(DEFAULTS, floating=others is not None, **options)
+     issues = []
+     check_interference(doc, issues, opt, parts(doc))
++    if allowed is not None:
++        allowed.extend(opt.get("allowed", []))
+     out = []
+     for i in issues:
+         _mark_ignored(doc, i, opt)
+@@ -1661,8 +2251,11 @@ def interferences(doc=None, others=None, excluded=None, **options):
+                 others.append(i)
+             continue
+         a, b = (doc.getObject(n) for n in i.objects)
+-        out.append({"a": a.Label, "b": b.Label, "names": list(i.objects), "volume": i.volume,
+-                    "center": i.location})  # fmt: skip
++        item = {"a": a.Label, "b": b.Label, "names": list(i.objects), "volume": i.volume, "center": i.location,
++                "bbox": None if i.bbox is None else [round(v, 3) for v in i.bbox], "pieces": i.pieces or None}
++        if i.allowed_volume:
++            item["allowed_volume"] = round(i.allowed_volume, 3)
++        out.append(item)
+     if others is not None:
+         others.sort(key=lambda i: ORDER[i.severity])
+     if isinstance(others, Issues):
+@@ -1670,6 +2263,29 @@ def interferences(doc=None, others=None, excluded=None, **options):
+     return out
+ 
+ 
++def clash_shapes(doc=None, **options):
++    """The shapes of the overlaps the check reports (what is excluded or allowed left out), for
++    --render --highlight-interference: [(Issue, [shapes])]"""
++    doc = doc or App.ActiveDocument
++    opt = dict(DEFAULTS, floating=False, **options)
++    issues = []
++    shapes = parts(doc)
++    check_interference(doc, issues, opt, shapes)
++    out = []
++    for i in issues:
++        _mark_ignored(doc, i, opt)
++        if i.excluded or i.rule != "interference":
++            continue
++        got = [s for s in i.shapes if s is not None and not s.isNull()]
++        if not got and len(i.objects) == 2:  # measured before without its shapes
++            try:
++                got = [shapes[i.objects[0]].common(shapes[i.objects[1]])]
++            except Exception:
++                got = []
++        out.append((i, got))
++    return out
++
++
+ def skipped_parts(doc):
+     """What looks like a part but is not checked for overlaps, and why: [{"name", "label", "why"}]
+     (a mesh in the JSON neither as checked nor as left out could not be told from "no overlap")"""
+@@ -1699,25 +2315,36 @@ def skipped_parts(doc):
+     return out
+ 
+ 
+-def interference_report(doc=None, ignore_pairs=None, others=None, no_ignore=False):
++def interference_report(doc=None, ignore_pairs=None, others=None, no_ignore=False, ignore_regions=None):
+     """The overlaps of the parts as a dict, for the end of a script that builds a model:
+     {"count": overlaps, "interferences": [{"a", "b", "names", "volume", "center"}],
+     "checked": [labels], "skipped": [{"name", "label", "why"}], "allowed_pairs": [[a, b]],
+-    "ignored": [excluded_dict]}.
++    "ignored": [excluded_dict], "hidden": hidden_totals, "groups" and "hidden_groups":
++    overlap_groups of the overlaps and of those the exclusions hide, "allowed": the thread
++    engagement and the overlaps allowed in regions, "allowed_regions": the regions}.
+     ignore_pairs [(a, b)] as --ignore-pairs; the pairs kept in the document count too.
++    ignore_regions [{"a", "b", "region"}] as the "A, B | cylinder ..." lines of --ignore-pairs.
+     others: an Issues that gets the other rules of the check (see interferences).
+     no_ignore: as if nothing were excluded (--no-ignore)"""
+     doc = doc or App.ActiveDocument
+     options = {"ignore_pairs": list(ignore_pairs)} if ignore_pairs else {}
++    if ignore_regions:
++        options["ignore_regions"] = list(ignore_regions)
+     if no_ignore:
+         options["no_ignore"] = True
+-    excluded = []
+-    found = interferences(doc, others, excluded, **options)
++    excluded, allowed = [], []
++    found = interferences(doc, others, excluded, allowed, **options)
++    hidden = hidden_totals(excluded)
+     return {"count": sum(1 for f in found if f["volume"] is not None), "interferences": found,
+             "checked": sorted(doc.getObject(n).Label for n in parts(doc)),
+             "skipped": skipped_parts(doc),
+             "allowed_pairs": [list(p) for p in allowed_pairs(doc)] + [list(p) for p in (ignore_pairs or [])],
+-            "ignored": [excluded_dict(i, doc) for i in excluded]}
++            "allowed_regions": allowed_regions(doc) + list(ignore_regions or []),
++            "allowed": allowed,
++            "ignored": [excluded_dict(i, doc) for i in excluded],
++            "hidden": hidden,
++            "groups": overlap_groups(found),
++            "hidden_groups": overlap_groups(_excluded_overlaps(excluded, doc))}
+ 
+ 
+ def ignored_rules(obj):
+@@ -1771,6 +2398,8 @@ STORED_WORDS = {
+     PAIRS_META: QT_TRANSLATE_NOOP("DesignCheck", "the document's list of pairs allowed to overlap "
+                                                  "(DesignCheckAllowedPairs, in the file)"),
+     "--ignore-pairs": QT_TRANSLATE_NOOP("DesignCheck", "the --ignore-pairs file of this run (not in the model)"),
++    REGIONS_META: QT_TRANSLATE_NOOP("DesignCheck", "the document's list of overlaps allowed in a region "
++                                                   "(DesignCheckAllowedRegions, in the file)"),
+ }
+ 
+ 
+@@ -1790,6 +2419,13 @@ def unignore(doc, issue):
+     matching line taken out of the document's pairs (set_allowed_pairs; every pair that line
+     matched comes back). Returns where it was kept (or None: nothing in the model to take back,
+     e.g. an --ignore-pairs file)"""
++    if issue.region is not None and not issue.excluded:
++        where, entry = issue.region
++        if where != REGIONS_META:
++            return None  # given for this run only (--ignore-pairs)
++        remove_allowed_region(doc, entry)
++        issue.region = None
++        return where
+     where, pattern = issue.excluded or (None, None)
+     if where == IGNORE_PROP:
+         for n in issue.objects:
+@@ -1827,6 +2463,10 @@ def unignore_all(doc):
+     if pairs:
+         n += len(pairs)
+         set_allowed_pairs(doc, [])
++    regions = allowed_regions(doc)
++    if regions:
++        n += len(regions)
++        set_allowed_regions(doc, [])
+     return n
+ 
+ 
+@@ -1835,12 +2475,191 @@ def one_item_containers(doc):
+     return [o for o in doc.Objects if getattr(o, ONE_ITEM_PROP, False)]
+ 
+ 
++def hidden_totals(excluded):
++    """What the exclusions hide: {"exclusions": the records that hide something, "issues", "overlaps",
++    "volume": of the overlaps, mm³, "pairwide": the overlaps hidden by an exclusion of a whole pair}.
++    A pair allowed as a whole hides every overlap of the pair, a screw head in a motor as well
++    (2026-12-09): the count and the volume are said wherever the result is"""
++    records = set()
++    overlaps = [i for i in excluded if i.rule == "interference"]
++    for i in excluded:
++        where, pattern = i.excluded or (None, None)
++        if pattern:
++            records.add((where, tuple(pattern)))
++        elif where == PAIRS_PROP:
++            records.add((where, tuple(sorted(i.objects))))
++        else:
++            records.add((where, i.rule) + tuple(sorted(i.objects)))
++    return {"exclusions": len(records), "issues": len(excluded), "overlaps": len(overlaps),
++            "volume": round(sum(i.volume or 0.0 for i in overlaps), 3),
++            "pairwide": sum(1 for i in overlaps if (i.excluded or (None,))[0] in (PAIRS_PROP, PAIRS_META,
++                                                                                   "--ignore-pairs"))}  # fmt: skip
++
++
++def volume_text(v):
++    """4,500 or 12.5 (mm³)"""
++    return "{:,.0f}".format(v) if v >= 100 else "{:,.1f}".format(v)
++
++
++def hidden_text(h):
++    """"12 exclusions hide 83 overlaps, 4,500 mm³" """
++    if not h or not h.get("issues"):
++        return ""
++    text = translate("DesignCheck", "{0} exclusions hide {1} overlaps, {2} mm³").format(
++        h["exclusions"], h["overlaps"], volume_text(h["volume"]))
++    others = h["issues"] - h["overlaps"]
++    if others:
++        text += translate("DesignCheck", ", and {0} other issues").format(others)
++    return text
++
++
++SCOPED_HINT = QT_TRANSLATE_NOOP(
++    "DesignCheck", "an exclusion of a whole pair hides every overlap of the pair, a screw head in a part as well; "
++    "allow only where the overlap belongs: 'This region only' in the list, DesignCheck.allow_overlap_in(doc, a, "
++    "b, cylinder=(point, direction, diameter, length)), or \"A, B | cylinder px py pz dx dy dz d L\" in "
++    "--ignore-pairs")
++
++
++def _excluded_overlaps(excluded, doc):
++    out = []
++    for i in excluded:
++        if i.rule != "interference" or len(i.objects) != 2:
++            continue
++        a, b = (doc.getObject(n) for n in i.objects)
++        out.append({"a": a.Label if a else i.objects[0], "b": b.Label if b else i.objects[1], "volume": i.volume,
++                    "center": i.location, "pieces": i.pieces or None,
++                    "bbox": None if i.bbox is None else [round(v, 3) for v in i.bbox]})  # fmt: skip
++    return out
++
++
++def part_symbol(label):
++    """The part's symbol in a label: B10_3 -> B10, Screw001 -> Screw (FreeCAD's copies), B10 and
++    D1 as they are (the copies of one part are counted together in the groups)"""
++    import re
++
++    m = re.match(r"^(.*[A-Za-z\u3040-\u30ff\u4e00-\u9fff].*?)(?:_\d+|(?<=[^\d])\d{3})$", label)
++    if m and len(m.group(1)) >= 2:
++        return m.group(1)
++    return label
++
++
++def overlap_groups(overlaps):
++    """The overlaps grouped by the pair of part symbols (part_symbol): [{"parts": [a, b], "count"
++    (separate overlaps), "pairs" (the label pairs, at most 10), "volume", "bbox", "center" (of the
++    largest)}], the largest volume first. A list of 83 overlaps one by one was hard to read; the
++    user counted them by pair with a script of their own (2026-12-09)"""
++    groups = {}
++    for f in overlaps:
++        if f.get("volume") is None:
++            continue
++        a, b = sorted((part_symbol(f["a"]), part_symbol(f["b"])))
++        g = groups.setdefault((a, b), {"parts": [a, b], "count": 0, "pairs": [], "volume": 0.0, "bbox": None,
++                                       "center": None, "_largest": -1.0})  # fmt: skip
++        g["count"] += f.get("pieces") or 1
++        pair = sorted((f["a"], f["b"]))
++        if pair not in g["pairs"] and len(g["pairs"]) < 10:
++            g["pairs"].append(pair)
++        g["volume"] += f["volume"]
++        if f.get("bbox"):
++            bb = f["bbox"]
++            g["bbox"] = list(bb) if g["bbox"] is None else \
++                [min(g["bbox"][k], bb[k]) for k in range(3)] + [max(g["bbox"][k], bb[k]) for k in range(3, 6)]
++        if f["volume"] > g["_largest"] and f.get("center") is not None:
++            g["_largest"] = f["volume"]
++            g["center"] = [round(v, 3) for v in f["center"]]
++    out = sorted(groups.values(), key=lambda g: -g["volume"])
++    for g in out:
++        del g["_largest"]
++        g["volume"] = round(g["volume"], 3)
++    return out
++
++
++def groups_table(groups, title, most=30):
++    """The groups as lines of text: the pair, the count, the total volume, where (the box)"""
++    if not groups:
++        return []
++    rows = []
++    for g in groups[:most]:
++        bb = g.get("bbox")
++        where = ("x %s..%s, y %s..%s, z %s..%s" % tuple(_g(v) for v in (bb[0], bb[3], bb[1], bb[4], bb[2], bb[5]))
++                 if bb else ("(%s)" % ", ".join(_g(v) for v in g["center"]) if g.get("center") else "-"))
++        rows.append((" x ".join(g["parts"]), str(g["count"]), volume_text(g["volume"]), where))
++    head = (translate("DesignCheck", "parts"), translate("DesignCheck", "count"), translate("DesignCheck", "mm³"),
++            translate("DesignCheck", "where (the box of the overlaps)"))
++    import unicodedata
++
++    def width(t):  # Japanese takes two columns
++        return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in t)
++
++    def left(t, n):
++        return t + " " * (n - width(t))
++
++    def right(t, n):
++        return " " * (n - width(t)) + t
++
++    w = [max(width(r[k]) for r in rows + [head]) for k in range(3)]
++    lines = [title]
++    for r in [head] + rows:
++        lines.append("  %s  %s  %s  %s" % (left(r[0], w[0]), right(r[1], w[1]), right(r[2], w[2]), r[3]))
++    if len(groups) > most:
++        lines.append("  " + translate("DesignCheck", "... and {0} more pairs (\"groups\" in the JSON)").format(
++            len(groups) - most))
++    return lines
++
++
++def _overlaps_of(data):
++    """The overlaps of a --design-check JSON (interference or all): [{"objects": [a, b], "volume"}]"""
++    out = []
++    for f in data.get("interferences") or []:
++        if f.get("volume") is not None:
++            out.append({"objects": sorted((f["a"], f["b"])), "volume": f["volume"], "bbox": f.get("bbox")})
++    if not out:
++        for i in data.get("issues") or []:
++            if i.get("rule") == "interference" and len(i.get("objects") or []) == 2:
++                out.append({"objects": sorted(i["objects"]), "volume": i.get("volume"), "bbox": i.get("bbox")})
++    return out
++
++
++def compare_reports(previous, now):
++    """What changed since the last run (--compare previous.json): the overlaps by pair of parts.
++    -> {"fixed": [...], "new": [...], "still": [{"objects", "volume", "previous_volume"}],
++    "hidden": {"previous", "now"}}"""
++    before = {tuple(f["objects"]): f for f in _overlaps_of(previous)}
++    after = {tuple(f["objects"]): f for f in _overlaps_of(now)}
++    out = {"fixed": [before[k] for k in sorted(before) if k not in after],
++           "new": [after[k] for k in sorted(after) if k not in before],
++           "still": [dict(after[k], previous_volume=before[k]["volume"]) for k in sorted(after) if k in before],
++           "hidden": {"previous": previous.get("hidden"), "now": now.get("hidden")}}  # fmt: skip
++    return out
++
++
++def compare_lines(cmp, path):
++    import os
++
++    lines = [translate("DesignCheck", "design-check: since {0}: {1} fixed, {2} new, {3} still there").format(
++        os.path.basename(path), len(cmp["fixed"]), len(cmp["new"]), len(cmp["still"]))]
++    for key, word in (("fixed", translate("DesignCheck", "fixed")), ("new", translate("DesignCheck", "new")),
++                      ("still", translate("DesignCheck", "still"))):  # fmt: skip
++        for f in cmp[key][:20]:
++            vol = "" if f.get("volume") is None else " %s mm³" % volume_text(f["volume"])
++            if key == "still" and f.get("previous_volume") is not None and f.get("volume") is not None:
++                vol = " %s -> %s mm³" % (volume_text(f["previous_volume"]), volume_text(f["volume"]))
++            lines.append("design-check:   %-6s %s%s" % (word, " x ".join(f["objects"]), vol))
++    hp, hn = (cmp["hidden"] or {}).get("previous"), (cmp["hidden"] or {}).get("now")
++    if hp or hn:
++        lines.append(translate("DesignCheck", "design-check:   hidden by exclusions: {0} -> {1}").format(
++            hidden_text(hp) or "0", hidden_text(hn) or "0"))
++    return lines
++
++
+ class Issues(list):
+     """検査の結果（Issue のリスト）。excluded は除外した指摘（Issue.excluded に記録の場所）、ignored はその数。
+     checks は調べた検査ごとの {"check", "rules", "seconds"}、not_checked は調べなかった規則と理由、
+     one_items は「ひとつの物」の入れ物の数（モデルの作り方で、除外とは別に数える）"""
+     ignored = 0
+     excluded = ()
++    hidden = None
++    allowed = ()
+     one_items = 0
+     checks = ()
+     not_checked = ()
+@@ -1884,6 +2703,8 @@ def iter_run(doc=None, **options):
+     kept = Issues(i for i in issues if not i.excluded)
+     kept.excluded = sorted((i for i in issues if i.excluded), key=lambda i: ORDER[i.severity])
+     kept.ignored = len(kept.excluded)
++    kept.hidden = hidden_totals(kept.excluded)
++    kept.allowed = list(opt.get("allowed", []))
+     kept.one_items = len(one_item_containers(doc))
+     kept.sort(key=lambda i: ORDER[i.severity])
+     kept.checks = checks
+@@ -2012,7 +2833,7 @@ def _run_sweep(doc, spec, options):
+ def cli_main():
+     """FreeCADCmd model.FCStd --design-check [all|interference|sweep|interference,sweep]
+     [--ignore-pairs pairs.txt] [--sweep motion.json] [--design-check-out report.json] [--strict]
+-    [--no-ignore]: the open document checked, the issues as JSON on stdout (or in the file), exit
++    [--no-ignore] [--compare previous.json]: the open document checked, the issues as JSON on stdout (or in the file), exit
+     code 1 on an error (--strict: also on a warning; sweep: on a hit at any angle). What is excluded
+     (DesignCheckIgnore, the pairs allowed to overlap, --ignore-pairs) is in "ignored" of the JSON
+     and a line says how many; it does not fail the run, even with --strict. --no-ignore: checked
+@@ -2031,13 +2852,22 @@ def cli_main():
+     no_ignore = App.ConfigGet("DesignCheckNoIgnore") == "1"
+     out_file = App.ConfigGet("DesignCheckOut")
+     pairs_file = App.ConfigGet("DesignCheckIgnorePairs")
++    options = {}
+     if pairs_file:
+         try:
+-            options = {"ignore_pairs": load_pairs(pairs_file)}
++            pairs, regions = load_pair_lines(pairs_file)
+         except OSError as e:
+             raise RuntimeError("--ignore-pairs: cannot read %s: %s" % (pairs_file, e.strerror or e)) from None
+-    else:
+-        options = {}
++        except ValueError as e:
++            raise RuntimeError("--ignore-pairs: %s" % e) from None
++        if pairs:
++            options["ignore_pairs"] = pairs
++        if regions:
++            options["ignore_regions"] = regions
++    compare_file = App.ConfigGet("DesignCheckCompare")
++    previous = _read_json(compare_file, "--compare") if compare_file else None
++    if previous is not None and not isinstance(previous, dict):
++        raise RuntimeError("--compare: %s is not the JSON of --design-check" % compare_file)
+     if no_ignore:
+         options["no_ignore"] = True
+     spec = None
+@@ -2066,8 +2896,11 @@ def cli_main():
+             # the other rules of the interference check (floating, thread_fit, thread_short) as in
+             # 'all': floating was left out here though the checks list names it (trial report 2026-12, P3)
+             others = Issues()
+-            rep = interference_report(doc, options.get("ignore_pairs"), others=others, no_ignore=no_ignore)
++            rep = interference_report(doc, options.get("ignore_pairs"), others=others, no_ignore=no_ignore,
++                                      ignore_regions=options.get("ignore_regions"))  # fmt: skip
+             data["ignored"] = rep["ignored"]
++            for k in ("hidden", "groups", "hidden_groups", "allowed", "allowed_regions"):
++                data[k] = rep[k]
+             lost = [doc.getObject(n).Label for n in shapes_not_loaded(doc)]
+             unchecked = sum(1 for f in rep["interferences"] if f["volume"] is None)
+             skipped = {r["rule"] for r in others.not_checked}
+@@ -2078,8 +2911,10 @@ def cli_main():
+                            "rules": [r for r in CHECK_RULES["interference"] if r not in skipped],
+                            "seconds": round(time.perf_counter() - start, 3)})  # fmt: skip
+             counts = summary(others)
+-            lines.append("%d overlaps%s%s" % (rep["count"], ", %d shapes not read from the file" % len(lost) if lost else "",
+-                                              ", %d notes" % counts[INFO] if counts[INFO] else ""))  # fmt: skip
++            hid = hidden_text(rep["hidden"])
++            lines.append("%d overlaps%s%s%s" % (rep["count"], " (%s)" % hid if hid else "",
++                                                ", %d shapes not read from the file" % len(lost) if lost else "",
++                                                ", %d notes" % counts[INFO] if counts[INFO] else ""))  # fmt: skip
+             errors = errors or rep["count"] > 0 or bool(lost) or bool(counts[ERROR]) \
+                 or (strict and (unchecked > 0 or bool(counts[WARNING])))
+         else:
+@@ -2095,22 +2930,51 @@ def cli_main():
+                     sys.stderr.flush()
+                     shown, last = r.message, time.monotonic()
+             counts = summary(issues)
++            found = _excluded_overlaps([i for i in issues if i.rule == "interference"], doc)
+             data.update({"summary": counts, "issues": grouped_dicts(issues, doc),
+                          "not_checked": list(issues.not_checked),
+-                         "ignored": [excluded_dict(i, doc) for i in issues.excluded]})  # fmt: skip
++                         "ignored": [excluded_dict(i, doc) for i in issues.excluded],
++                         "hidden": issues.hidden, "groups": overlap_groups(found),
++                         "hidden_groups": overlap_groups(_excluded_overlaps(issues.excluded, doc)),
++                         "allowed": list(issues.allowed),
++                         "allowed_regions": allowed_regions(doc) + list(options.get("ignore_regions") or [])})  # fmt: skip
+             checks.extend(issues.checks)
+-            lines.append("%d errors, %d warnings, %d notes" % (counts[ERROR], counts[WARNING], counts[INFO]))
++            hid = hidden_text(issues.hidden)
++            lines.append("%d errors, %d warnings, %d notes; %d overlaps%s" % (
++                counts[ERROR], counts[WARNING], counts[INFO], len(found), " (%s)" % hid if hid else ""))
+             errors = errors or bool(counts[ERROR]) or (strict and bool(counts[WARNING]))
+     data["checks"] = checks
+     data["one_items"] = sorted(o.Label for o in one_item_containers(doc))
+     # what is excluded is said, never silent (a green OK hid excluded overlaps, 2026-12-09); it
+     # does not fail the run, even with --strict: --no-ignore checks it as if nothing were excluded
+-    said = None
++    said = []
+     if data["ignored"]:
+-        said = ("design-check: %d excluded as intended, not counted (\"ignored\" in the JSON; "
+-                "--no-ignore checks as if nothing were excluded)" % len(data["ignored"]))  # fmt: skip
++        said.append("design-check: %d excluded as intended, not counted (\"ignored\" in the JSON; "
++                    "--no-ignore checks as if nothing were excluded)" % len(data["ignored"]))  # fmt: skip
++        hidden = data.get("hidden") or {}
++        if hidden.get("overlaps"):
++            said.append("design-check: " + hidden_text(hidden))
++        if hidden.get("pairwide"):
++            said.append("design-check: " + translate("DesignCheck", SCOPED_HINT))
+     elif no_ignore:
+-        said = "design-check: --no-ignore: checked as if nothing were excluded"
++        said.append("design-check: --no-ignore: checked as if nothing were excluded")
++    threads = [a for a in data.get("allowed", []) if a["kind"] == "thread"]
++    regions = [a for a in data.get("allowed", []) if a["kind"] == "region"]
++    if threads:
++        said.append(translate("DesignCheck", "design-check: thread engagement of {0} screws allowed ({1} mm), "
++                              "\"allowed\" in the JSON").format(len(threads),
++                                                                 _lengths_text([a["length"] for a in threads])))
++    if regions:
++        said.append(translate("DesignCheck", "design-check: {0} overlaps allowed inside their regions, {1} mm³ "
++                              "(\"allowed\" in the JSON)").format(len(regions),
++                                                                   volume_text(sum(a["volume"] for a in regions))))
++    said += ["design-check: " + l for l in groups_table(data.get("groups"), translate(
++        "DesignCheck", "overlaps by pair of parts:"))]
++    said += ["design-check: " + l for l in groups_table(data.get("hidden_groups"), translate(
++        "DesignCheck", "hidden by exclusions, by pair of parts:"))]
++    if previous is not None:
++        data["compare"] = dict(compare_reports(previous, data), previous=compare_file)
++        said += compare_lines(data["compare"], compare_file)
+ 
+     text = json.dumps(data, ensure_ascii=False, indent=1, default=lambda v: list(v))
+     if out_file:
+@@ -2121,12 +2985,14 @@ def cli_main():
+         except OSError as e:
+             raise RuntimeError("--design-check-out: cannot write %s: %s" % (out_file, e.strerror or e)) from None
+         print("Wrote %s (%s)" % (out_file, "; ".join(lines)))
+-        if said:
+-            print(said)
++        for line in said:
++            print(line)
+     else:
+         print(text)
+-        if said:
+-            sys.stderr.write(said + "\n")  # stdout is the JSON alone
++        # stdout is the JSON alone: the counts, the table and the rest on stderr
++        sys.stderr.write("design-check: %s\n" % "; ".join(lines))
++        for line in said:
++            sys.stderr.write(line + "\n")
+     sys.stdout.flush()
+     sys.stderr.flush()
+     if errors:
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index bb69c651f..ec8af492c 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -880,6 +880,198 @@
+         <source> and {0} more</source>
+         <translation> ほか {0} 組</translation>
+     </message>
++    <message>
++        <source>Thread engagement</source>
++        <translation>ねじのかかり</translation>
++    </message>
++    <message>
++        <source>Overlap allowed in a region</source>
++        <translation>範囲を決めて許した重なり</translation>
++    </message>
++    <message>
++        <source>{0} and {1} overlap by {2:.1f} mm³ (besides {3:.1f} mm³ of thread engagement or allowed region, not counted)</source>
++        <translation>{0} と {1} が {2:.1f} mm³ 重なっている（ほかに、ねじのかかりと許した範囲の {3:.1f} mm³ は数えていない）</translation>
++    </message>
++    <message>
++        <source>{0} and {1}: {2} screws in threaded holes, thread engagement {3} mm; the thread's overlap was not counted</source>
++        <translation>{0} と {1}: ねじ穴に入ったねじが {2} 本（ねじのかかり {3} mm）。ねじ山の重なりは数えていない</translation>
++    </message>
++    <message>
++        <source>{0} and {1}: thread engagement {2} mm (M{3:g}, {4} screws); the thread in the hole is allowed, a head or a bearing face in the part is not</source>
++        <translation>{0} と {1}: ねじのかかり {2} mm（M{3:g}、{4} 本）。穴の中のねじ山は許し、頭や座面の食い込みは干渉として出す</translation>
++    </message>
++    <message>
++        <source>{0} and {1}: {2:.1f} mm³ overlap inside the region allowed for them ({3}); outside it they are checked</source>
++        <translation>{0} と {1}: 許した範囲（{3}）の中の重なり {2:.1f} mm³。範囲の外は調べている</translation>
++    </message>
++    <message>
++        <source>the document's list of overlaps allowed in a region (DesignCheckAllowedRegions, in the file)</source>
++        <translation>文書の、範囲を決めて許した重なりの一覧（DesignCheckAllowedRegions、ファイルに記録）</translation>
++    </message>
++    <message>
++        <source>{0} exclusions hide {1} overlaps, {2} mm³</source>
++        <translation>除外 {0} 件が重なり {1} 件・{2} mm³ を隠している</translation>
++    </message>
++    <message>
++        <source>, and {0} other issues</source>
++        <translation>（ほかの指摘も {0} 件）</translation>
++    </message>
++    <message>
++        <source>an exclusion of a whole pair hides every overlap of the pair, a screw head in a part as well; allow only where the overlap belongs: 'This region only' in the list, DesignCheck.allow_overlap_in(doc, a, b, cylinder=(point, direction, diameter, length)), or "A, B | cylinder px py pz dx dy dz d L" in --ignore-pairs</source>
++        <translation>組全体の除外は、その組の重なりを全部（部品に食い込んだねじの頭も）隠します。重なってよい所だけを許してください: 一覧の「この範囲だけ許す」、DesignCheck.allow_overlap_in(doc, a, b, cylinder=(点, 向き, 直径, 長さ))、または --ignore-pairs の「A, B | cylinder px py pz dx dy dz 直径 長さ」</translation>
++    </message>
++    <message>
++        <source>The overlap could not be measured</source>
++        <translation>重なりを測れなかった</translation>
++    </message>
++    <message>
++        <source>parts</source>
++        <translation>部品</translation>
++    </message>
++    <message>
++        <source>count</source>
++        <translation>件数</translation>
++    </message>
++    <message>
++        <source>mm³</source>
++        <translation>mm³</translation>
++    </message>
++    <message>
++        <source>where (the box of the overlaps)</source>
++        <translation>場所（重なりの箱）</translation>
++    </message>
++    <message>
++        <source>... and {0} more pairs ("groups" in the JSON)</source>
++        <translation>…ほか {0} 組（JSON の "groups"）</translation>
++    </message>
++    <message>
++        <source>design-check: since {0}: {1} fixed, {2} new, {3} still there</source>
++        <translation>design-check: {0} と比べて: 直った {1}、新しい {2}、残っている {3}</translation>
++    </message>
++    <message>
++        <source>fixed</source>
++        <translation>直った</translation>
++    </message>
++    <message>
++        <source>new</source>
++        <translation>新しい</translation>
++    </message>
++    <message>
++        <source>still</source>
++        <translation>残り</translation>
++    </message>
++    <message>
++        <source>design-check:   hidden by exclusions: {0} -&gt; {1}</source>
++        <translation>design-check:   除外が隠しているもの: {0} → {1}</translation>
++    </message>
++    <message>
++        <source>design-check: thread engagement of {0} screws allowed ({1} mm), "allowed" in the JSON</source>
++        <translation>design-check: ねじのかかり {0} 本を許した（{1} mm。JSON の "allowed"）</translation>
++    </message>
++    <message>
++        <source>design-check: {0} overlaps allowed inside their regions, {1} mm³ ("allowed" in the JSON)</source>
++        <translation>design-check: 許した範囲の中の重なり {0} 件・{1} mm³（JSON の "allowed"）</translation>
++    </message>
++    <message>
++        <source>overlaps by pair of parts:</source>
++        <translation>部品の組ごとの重なり:</translation>
++    </message>
++    <message>
++        <source>hidden by exclusions, by pair of parts:</source>
++        <translation>除外が隠している重なり（部品の組ごと）:</translation>
++    </message>
++    <message>
++        <source>exclusions hide {0} overlaps, {1} mm³</source>
++        <translation>除外が隠す重なり {0} 件・{1} mm³</translation>
++    </message>
++    <message>
++        <source>Allow the overlap in this region only</source>
++        <translation>この範囲だけ重なりを許す</translation>
++    </message>
++    <message>
++        <source>{0} and {1} may overlap only inside this region; what overlaps outside it is still reported. Filled in from the overlap: a round face around it (a shank, a hole) or its box. Kept in the file (DesignCheckAllowedRegions).</source>
++        <translation>{0} と {1} は、この範囲の中でだけ重なってよいものとします。範囲の外の重なりは干渉として出ます。重なりを囲む円柱の面（ねじの軸・穴）か、重なりの箱を入れてあります。ファイルに記録されます（DesignCheckAllowedRegions）。</translation>
++    </message>
++    <message>
++        <source>Cylinder</source>
++        <translation>円柱</translation>
++    </message>
++    <message>
++        <source>Box</source>
++        <translation>箱</translation>
++    </message>
++    <message>
++        <source>Point on the axis (x, y, z)</source>
++        <translation>軸の上の点（x, y, z）</translation>
++    </message>
++    <message>
++        <source>Direction (x, y, z)</source>
++        <translation>向き（x, y, z）</translation>
++    </message>
++    <message>
++        <source>Diameter (mm)</source>
++        <translation>直径（mm）</translation>
++    </message>
++    <message>
++        <source>Length (mm)</source>
++        <translation>長さ（mm）</translation>
++    </message>
++    <message>
++        <source>Lowest corner (x, y, z)</source>
++        <translation>最小の角（x, y, z）</translation>
++    </message>
++    <message>
++        <source>Highest corner (x, y, z)</source>
++        <translation>最大の角（x, y, z）</translation>
++    </message>
++    <message>
++        <source>Take back the exclusion of the whole pair</source>
++        <translation>組全体の除外を戻す</translation>
++    </message>
++    <message>
++        <source>While the whole pair is excluded, the overlap outside the region stays hidden</source>
++        <translation>組全体を除外したままだと、範囲の外の重なりも隠れたままです</translation>
++    </message>
++    <message>
++        <source>{0} numbers are needed: {1}</source>
++        <translation>数が {0} 個要ります: {1}</translation>
++    </message>
++    <message>
++        <source>Allow an overlap in a region</source>
++        <translation>範囲を決めて重なりを許す</translation>
++    </message>
++    <message>
++        <source>This region only</source>
++        <translation>この範囲だけ許す</translation>
++    </message>
++    <message>
++        <source>Allow the selected overlap only inside a region, a cylinder or a box, filled in from the overlap (a round face around it, else its box). What overlaps outside it is still reported: excluding the whole pair hides its real clashes too, a screw head in a motor. Kept in the file (DesignCheckAllowedRegions); Restore exclusion on its line takes it back.</source>
++        <translation>選んだ重なりを、円柱か箱の範囲の中でだけ許します（重なりを囲む円柱の面か、重なりの箱を入れて開きます）。範囲の外の重なりは干渉として出ます。組全体の除外は、モーターに食い込んだねじの頭のような本当の干渉まで隠します。ファイルに記録され（DesignCheckAllowedRegions）、その行の「除外を戻す」で取り消せます。</translation>
++    </message>
++    <message>
++        <source>The exclusions hide {0} overlaps, {1} mm³ in all.</source>
++        <translation>除外が隠している重なり: {0} 件・合計 {1} mm³。</translation>
++    </message>
++    <message>
++        <source>An exclusion of a whole pair hides every overlap of the pair, a screw head in a part as well: pick an excluded overlap and use This region only.</source>
++        <translation>組全体の除外は、その組の重なりを全部（部品に食い込んだねじの頭も）隠します。除外中の重なりを選び「この範囲だけ許す」にしてください。</translation>
++    </message>
++    <message>
++        <source>Thread engagement allowed: {0} screws ({1} mm).</source>
++        <translation>許したねじのかかり: {0} 本（{1} mm）。</translation>
++    </message>
++    <message>
++        <source>Allowed inside their regions: {0} overlaps, {1} mm³.</source>
++        <translation>許した範囲の中の重なり: {0} 件・{1} mm³。</translation>
++    </message>
++    <message>
++        <source>Allowed only inside the region; outside it the overlap is still checked.</source>
++        <translation>範囲の中だけを許しました。範囲の外の重なりは引き続き調べます。</translation>
++    </message>
++    <message>
++        <source>The {0}.</source>
++        <translation>{0}。</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_DesignCheck</name>
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 304cb2c54..bc9ef50e9 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -149,6 +149,264 @@ class DesignCheckOverlapTest(unittest.TestCase):
+         self.assertEqual([i.severity for i in issues if i.rule == "interference_unchecked"], [DesignCheck.WARNING])
+ 
+ 
++def screw_model(doc, deep=True, labels=("ScrewOK", "ScrewDeep")):
++    """A motor block with two tapped holes (M5: a 4.2 mm tap drill, 15 mm deep) and a cap screw in
++    each (a 5 mm shank 12 mm long, a head 8.5 mm across). The first sits on the top face; the
++    second, when deep, is 0.5 mm too deep: its head is in the block. A pin with no hole besides"""
++    V = App.Vector
++    block = Part.makeBox(100, 40, 30, V(-20, -20, -30))
++    for x in (0, 30):
++        block = block.cut(Part.makeCylinder(2.1, 15, V(x, 0, -15)))
++    doc.addObject("Part::Feature", "Motor").Shape = block
++    for name, x, z0 in ((labels[0], 0, -10), (labels[1], 30, -12.5 if deep else -10)):
++        s = Part.makeCylinder(2.5, 12, V(x, 0, z0)).fuse(Part.makeCylinder(4.25, 5, V(x, 0, z0 + 12))).removeSplitter()
++        doc.addObject("Part::Feature", name).Shape = s
++    doc.recompute()
++
++
++class DesignCheckRegionsTest(unittest.TestCase):
++    """Allowed only where: a region, the thread of a screw; what the exclusions hide is said
++    (a pair allowed as a whole hid a screw head in a motor, 2026-12-09)"""
++
++    def setUp(self):
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._DETAIL_CACHE.clear()
++        self.doc = App.newDocument("designcheckregions")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def post(self):
++        # a 6 mm pin through the base (the overlap that belongs) and a foot 2 mm into it (a mistake)
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        post = self.doc.addObject("Part::Feature", "Post")
++        post.Shape = Part.makeCylinder(3, 40, App.Vector(20, 20, -5)).fuse(
++            Part.makeBox(10, 10, 4, App.Vector(60, 60, 8)))
++        self.doc.recompute()
++        return post
++
++    def overlaps(self, **kw):
++        return [i for i in DesignCheck.run(self.doc, **kw) if i.rule == "interference"]
++
++    def test_a_region_hides_only_the_inside(self):
++        import math
++
++        self.post()
++        found = self.overlaps()
++        self.assertAlmostEqual(found[0].volume, math.pi * 9 * 10 + 10 * 10 * 2, places=2)
++        entry = DesignCheck.allow_overlap_in(self.doc, "Base", "Post", cylinder=((20, 20, -5), (0, 0, 1), 6.2, 40))
++        found = self.overlaps()
++        self.assertEqual(len(found), 1)  # the foot is still an overlap
++        self.assertAlmostEqual(found[0].volume, 200, places=2)
++        self.assertEqual([round(v, 3) for v in found[0].bbox], [60, 60, 8, 70, 70, 10])
++        self.assertAlmostEqual(found[0].allowed_volume, math.pi * 90, places=2)
++        issues = DesignCheck.run(self.doc)
++        allowed = [i for i in issues if i.rule == "overlap_allowed"]
++        self.assertEqual(len(allowed), 1)
++        self.assertAlmostEqual(allowed[0].volume, math.pi * 90, places=2)
++        self.assertEqual(issues.allowed[0]["kind"], "region")
++        # kept in the file, beside the allowed pairs; a box takes the foot too
++        DesignCheck.allow_overlap_in(self.doc, "Base", "Post", box=(55, 55, 0, 75, 75, 20))
++        self.assertEqual(len(DesignCheck.allowed_regions(self.doc)), 2)
++        self.assertEqual(self.overlaps(), [])
++        self.assertEqual(len(self.overlaps(no_ignore=True)), 1)  # --no-ignore: nothing allowed
++        # taken back: the foot again
++        self.assertTrue(DesignCheck.remove_allowed_region(self.doc, DesignCheck.allowed_regions(self.doc)[1]))
++        self.assertEqual(len(self.overlaps()), 1)
++        tmp = tempfile.mkdtemp()
++        try:
++            path = os.path.join(tmp, "r.FCStd")
++            self.doc.saveAs(path)
++            App.closeDocument(self.doc.Name)
++            self.doc = App.openDocument(path)
++            self.assertEqual(DesignCheck.allowed_regions(self.doc), [entry])
++            self.assertEqual(len(self.overlaps()), 1)
++        finally:
++            shutil.rmtree(tmp)
++        self.assertEqual(DesignCheck.unignore_all(self.doc), 1)
++        self.assertEqual(DesignCheck.allowed_regions(self.doc), [])
++
++    def test_regions_in_the_pairs_text(self):
++        pairs, regions = DesignCheck.parse_pair_lines(
++            "A, B\nScrew*, Motor | cylinder 0 0 -10, 0 0 1, 5, 12  # the thread\nC, D | box 0 0 0 1 1 1\n")
++        self.assertEqual(pairs, [("A", "B")])
++        self.assertEqual(regions[0]["region"]["cylinder"]["diameter"], 5)
++        self.assertEqual(regions[1]["region"], {"box": [0, 0, 0, 1, 1, 1]})
++        self.assertEqual(DesignCheck.parse_pairs("A, B\nC, D | box 0 0 0 1 1 1\n"), [("A", "B")])
++        with self.assertRaises(ValueError):
++            DesignCheck.parse_pair_lines("A, B | cylinder 1 2 3")
++        with self.assertRaises(ValueError):
++            DesignCheck.parse_pair_lines("A, B | box 1 1 1 0 0 0")  # min above max
++        self.assertEqual(DesignCheck.parse_region(DesignCheck.region_text(regions[0]["region"])), regions[0]["region"])
++        self.post()
++        self.assertEqual(len(self.overlaps(ignore_regions=[{"a": "Post", "b": "Base", "region": DesignCheck.make_region(
++            box=(55, 55, 0, 75, 75, 20))}])), 1)  # the pin is left
++        DesignCheck.set_allowed_pairs(self.doc, "Base, Post | box 0 0 -10 100 100 50\nX, Y")
++        self.assertEqual(DesignCheck.allowed_pairs(self.doc), [("X", "Y")])
++        self.assertEqual(self.overlaps(), [])
++
++    def test_the_old_pair_form_works_and_says_what_it_hides(self):
++        self.post()
++        DesignCheck.set_allowed_pairs(self.doc, [("Base", "Post")])
++        issues = DesignCheck.run(self.doc)
++        self.assertEqual([i for i in issues if i.rule == "interference"], [])
++        h = issues.hidden
++        self.assertEqual((h["exclusions"], h["overlaps"], h["pairwide"]), (1, 1, 1))
++        self.assertAlmostEqual(h["volume"], 482.743, places=2)
++        self.assertEqual(DesignCheck.hidden_text(h), "1 exclusions hide 1 overlaps, 483 mm³")
++        self.assertEqual(DesignCheck.hidden_text({"exclusions": 12, "issues": 83, "overlaps": 83, "volume": 4500.2}),
++                         "12 exclusions hide 83 overlaps, 4,500 mm³")
++        rep = DesignCheck.interference_report(self.doc)
++        self.assertEqual(rep["count"], 0)
++        self.assertEqual(rep["hidden"]["overlaps"], 1)
++        self.assertEqual(rep["hidden_groups"][0]["parts"], ["Base", "Post"])
++        self.assertEqual(rep["ignored"][0]["volume"], 482.743)
++        import CheckOnSave
++
++        lines = CheckOnSave.report_lines(self.doc, "m.FCStd", rep)
++        self.assertIn("design-check:   1 exclusions hide 1 overlaps, 483 mm³", lines)
++        self.assertTrue(any("allow_overlap_in" in line for line in lines))
++
++    def test_thread_engagement_allowed_but_a_head_in_the_part_is_not(self):
++        import math
++
++        screw_model(self.doc)
++        pin = self.doc.addObject("Part::Feature", "Pin")
++        pin.Shape = Part.makeCylinder(2.5, 12, App.Vector(60, 0, -10))  # no hole: all of it overlaps
++        self.doc.recompute()
++        issues = DesignCheck.run(self.doc)
++        overlaps = {tuple(sorted(i.objects)): i for i in issues if i.rule == "interference"}
++        self.assertEqual(sorted(overlaps), [("Motor", "Pin"), ("Motor", "ScrewDeep")])
++        head = overlaps[("Motor", "ScrewDeep")]
++        # only the head 0.5 mm in the block (the ring outside the 4.2 mm hole)
++        self.assertAlmostEqual(head.volume, math.pi * (4.25 ** 2 - 2.1 ** 2) * 0.5, places=2)
++        self.assertAlmostEqual(head.bbox[2], -0.5, places=3)
++        self.assertAlmostEqual(head.bbox[5], 0.0, places=3)
++        self.assertAlmostEqual(overlaps[("Motor", "Pin")].volume, math.pi * 6.25 * 10, places=2)
++        engaged = [i for i in issues if i.rule == "thread_engagement"]
++        self.assertEqual([sorted(i.objects) for i in engaged], [["Motor", "ScrewDeep"]])
++        self.assertIn("12.0 mm", engaged[0].message)
++        self.assertEqual([(a["kind"], a["b"], a["length"], a["d"]) for a in issues.allowed],
++                         [("thread", "ScrewDeep", 12.0, 5.0)])
++        fit = [i for i in issues if i.rule == "thread_fit"]
++        self.assertEqual([sorted(i.objects) for i in fit], [["Motor", "ScrewOK"]])
++        self.assertIn("10.0 mm", fit[0].message)
++        self.assertEqual(DesignCheck.RULES["thread_engagement"], "Thread engagement")
++
++    def test_screws_placed_by_the_fastener_tool(self):
++        # the fastener's own data (FastenerShank*) says the shank; the thread in the tapped hole is
++        # allowed, a head sunk into the part is not (it passed before: a shelf screw was let off by
++        # its volume alone, at most the thread's ring)
++        try:
++            import Fastener
++        except ImportError:
++            self.skipTest("no Fastener module in this tree")
++        import math
++
++        V = App.Vector
++        motor = self.doc.addObject("Part::Feature", "Motor")
++        motor.Shape = Part.makeBox(60, 40, 30, V(0, 0, -30))
++        plate = self.doc.addObject("Part::Feature", "Plate")
++        plate.Shape = Part.makeBox(30, 40, 5, V(30, 0, 0))
++        self.doc.recompute()
++        Fastener.place("CB", "M5", 12, position=(10, 20, 0), direction=(0, 0, -1), tapped=[motor], washer=None,
++                       doc=self.doc)
++        Fastener.place("CB", "M5", 16, position=(45, 20, 5), direction=(0, 0, -1), through=[plate], tapped=[motor],
++                       doc=self.doc)  # fmt: skip
++        self.doc.recompute()
++        screws = [o for o in self.doc.Objects if o.isDerivedFrom("App::Link")
++                  and getattr(o.getLinkedObject(True), "FastenerKind", "") == "socket_head"]  # fmt: skip
++        self.assertEqual(len(screws), 2)
++        first = min(screws, key=lambda o: DesignCheck.fastener_shank(o)[0][0])
++        start, axis, length, d = DesignCheck.fastener_shank(first)
++        self.assertEqual((tuple(round(v, 6) for v in start), axis, length, d), ((10, 20, 0), (0, 0, -1), 12, 5))
++        self.assertEqual(DesignCheck.screw_hint(first), 5.0)
++        self.assertEqual(self.overlaps(), [])  # as placed: only threads in their holes
++        # both sunk 1 mm: the heads are in the motor, in the plate and on the washer
++        for o in screws:
++            pl = o.Placement
++            pl.Base = pl.Base + V(0, 0, -1)
++            o.Placement = pl
++        self.doc.recompute()
++        issues = DesignCheck.run(self.doc)
++        overlaps = {tuple(sorted(self.doc.getObject(n).Label for n in i.objects)): i
++                    for i in issues if i.rule == "interference"}  # fmt: skip
++        head = overlaps[tuple(sorted(("Motor", first.Label)))]
++        tap = float(first.getLinkedObject(True).FastenerTapDrill)
++        # the head (JIS B 1176 M5: 8.5 mm) 1 mm into the motor, outside the tap drill
++        self.assertAlmostEqual(head.volume, math.pi * ((8.5 / 2) ** 2 - (tap / 2) ** 2) * 1, delta=0.5)
++        self.assertAlmostEqual(head.bbox[2], -1.0, places=3)
++        # the other head is now in its washer (the washer stays on the plate)
++        self.assertEqual(len([k for k in overlaps if any("M5×16" in x for x in k) and any("座金" in x for x in k)]), 1)
++        engaged = [i for i in issues if i.rule == "thread_engagement" and first.Name in i.objects]
++        self.assertEqual(len(engaged), 1)
++        self.assertEqual([a["kind"] for a in issues.allowed if first.Label in (a["a"], a["b"])], ["thread"])
++
++    def test_unsure_is_reported(self):
++        # a headless rod that nothing calls a screw, in a tapped hole (4.2 mm, 15 deep) and 5 mm
++        # past its bottom: not taken as a thread, all of it an overlap
++        import math
++
++        V = App.Vector
++        block = self.doc.addObject("Part::Feature", "Block")
++        block.Shape = Part.makeBox(40, 40, 30, V(-20, -20, -30)).cut(Part.makeCylinder(2.1, 15, V(0, 0, -15)))
++        rod = self.doc.addObject("Part::Feature", "Rod")
++        rod.Shape = Part.makeCylinder(2.5, 30, V(0, 0, -20))
++        self.doc.recompute()
++        found = self.overlaps()
++        ring = math.pi * (2.5 ** 2 - 2.1 ** 2) * 15
++        below = math.pi * 2.5 ** 2 * 5
++        self.assertEqual(len(found), 1)
++        self.assertAlmostEqual(found[0].volume, ring + below, places=2)
++        self.assertEqual(found[0].allowed_volume, 0.0)
++        # called a bolt by its label: the thread in the hole is allowed, what is past the hole is not
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._DETAIL_CACHE.clear()
++        rod.Label = "Bolt M5x30"
++        self.assertEqual(DesignCheck.screw_hint(rod), 0.0)
++        found = self.overlaps()
++        self.assertEqual(len(found), 1)
++        self.assertAlmostEqual(found[0].volume, below, places=2)
++        self.assertAlmostEqual(found[0].allowed_volume, ring, places=2)
++        self.assertIsNone(DesignCheck.screw_hint(block))
++        rod.Label = "Nut M5"
++        self.assertIsNone(DesignCheck.screw_hint(rod))
++        # a hole much smaller than the shank (2 mm for 5 mm) is no tapped hole: reported whole
++        DesignCheck._DETAIL_CACHE.clear()
++        rod.Label = "Bolt M5x30"
++        block.Shape = Part.makeBox(40, 40, 30, V(-20, -20, -30)).cut(Part.makeCylinder(1.0, 15, V(0, 0, -15)))
++        self.doc.recompute()
++        found = self.overlaps()
++        self.assertEqual(found[0].allowed_volume, 0.0)
++
++    def test_groups_and_symbols(self):
++        self.assertEqual([DesignCheck.part_symbol(x) for x in ("B10_3", "B10", "D1", "Screw001", "B100", "SCB5-10")],
++                         ["B10", "B10", "D1", "Screw", "B100", "SCB5-10"])
++        overlaps = [{"a": "B10_1", "b": "D1", "volume": 10.0, "bbox": [0, 0, 0, 1, 1, 1], "center": (0.5, 0.5, 0.5)},
++                    {"a": "D1", "b": "B10_2", "volume": 30.0, "bbox": [5, 0, 0, 6, 2, 1], "center": (5.5, 1, 0.5)},
++                    {"a": "Plate", "b": "Frame", "volume": 5.0, "bbox": None, "center": None, "pieces": 3}]
++        groups = DesignCheck.overlap_groups(overlaps)
++        self.assertEqual([(g["parts"], g["count"], g["volume"]) for g in groups],
++                         [(["B10", "D1"], 2, 40.0), (["Frame", "Plate"], 3, 5.0)])
++        self.assertEqual(groups[0]["bbox"], [0, 0, 0, 6, 2, 1])
++        self.assertEqual(groups[0]["center"], [5.5, 1, 0.5])
++        table = DesignCheck.groups_table(groups, "t")
++        self.assertIn("B10 x D1", table[2])
++        self.assertIn("x 0..6, y 0..2, z 0..1", table[2])
++
++    def test_compare(self):
++        prev = {"interferences": [{"a": "A", "b": "B", "volume": 5.0}, {"a": "C", "b": "D", "volume": 2.0}]}
++        now = {"issues": [{"rule": "interference", "objects": ["D", "C"], "volume": 1.0},
++                          {"rule": "interference", "objects": ["E", "F"], "volume": 3.0}]}
++        cmp = DesignCheck.compare_reports(prev, now)
++        self.assertEqual([f["objects"] for f in cmp["fixed"]], [["A", "B"]])
++        self.assertEqual([f["objects"] for f in cmp["new"]], [["E", "F"]])
++        self.assertEqual([(f["objects"], f["previous_volume"], f["volume"]) for f in cmp["still"]],
++                         [(["C", "D"], 2.0, 1.0)])
++        self.assertEqual(DesignCheck.compare_lines(cmp, "/x/prev.json")[0],
++                         "design-check: since prev.json: 1 fixed, 1 new, 1 still there")
++
++
+ class DesignCheckOnSaveTest(unittest.TestCase):
+     # Checked on every save; where an overlap is; pairs kept in the document; meshes said
+     # (request 2026-11-30: 16 overlaps of a script-built model found only when asked)
+@@ -634,6 +892,102 @@ class DesignCheckExcludedCommandLineTest(unittest.TestCase):
+         self.assertIn("出荷前の最終確認", proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace"))
+ 
+ 
++class DesignCheckRegionsCommandLineTest(unittest.TestCase):
++    """bbox, groups, hidden totals, --compare and --render --highlight-interference"""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.mkdtemp()
++        doc = App.newDocument("dcregions")
++        try:
++            screw_model(doc)
++            DesignCheck.set_allowed_pairs(doc, [("ScrewDeep", "Motor")])
++            cls.path = os.path.join(cls.tmp, "m.FCStd")
++            doc.saveAs(cls.path)
++            doc.getObject("ScrewDeep").Placement.Base = App.Vector(0, 0, 0.5)  # the head on the top: fixed
++            DesignCheck.set_allowed_pairs(doc, [])
++            box(doc, "Cover", 50, -5, -2, l=10, w=10, h=10)  # a new mistake: 2 mm into the motor
++            doc.recompute()
++            cls.fixed = os.path.join(cls.tmp, "fixed.FCStd")
++            doc.saveAs(cls.fixed)
++        finally:
++            App.closeDocument(doc.Name)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.tmp)
++
++    def test_hidden_totals_groups_and_bbox(self):
++        for what in ("interference", "all"):
++            code, data, log = design_check(self.path, what)
++            self.assertEqual(code, 0, log)
++            self.assertEqual(data["hidden"]["overlaps"], 1, what)
++            self.assertEqual(data["hidden"]["exclusions"], 1)
++            self.assertIn("1 exclusions hide 1 overlaps, 21.4 mm³", log)
++            self.assertIn("allow_overlap_in", log)  # the scoped form suggested
++            self.assertEqual(data["hidden_groups"][0]["parts"], ["Motor", "ScrewDeep"])
++            self.assertEqual([a["kind"] for a in data["allowed"]], ["thread"])
++            self.assertIn("thread engagement of 1 screws allowed (12.0 mm)", log)
++        self.assertIn("0 overlaps (1 exclusions hide 1 overlaps, 21.4 mm³)", log)  # the line of the counts
++        code, data, log = design_check(self.path, "interference", "--no-ignore")
++        self.assertEqual(code, 1, log)
++        f = data["interferences"][0]
++        self.assertEqual(sorted((f["a"], f["b"])), ["Motor", "ScrewDeep"])
++        self.assertEqual([round(v, 2) for v in f["bbox"]], [25.75, -4.25, -0.5, 34.25, 4.25, 0.0])
++        self.assertEqual(data["groups"][0]["count"], 1)
++        self.assertIn("overlaps by pair of parts:", log)
++        self.assertIn("Motor x ScrewDeep", log)
++
++    def test_compare_with_the_last_run(self):
++        first = os.path.join(self.tmp, "check1.json")
++        code, data, log = design_check(self.path, "interference", "--no-ignore", "--design-check-out", first)
++        self.assertEqual(code, 1, log)
++        code, data, log = design_check(self.fixed, "interference", "--compare", first)
++        self.assertEqual(code, 1, log)
++        cmp = data["compare"]
++        self.assertEqual([f["objects"] for f in cmp["fixed"]], [["Motor", "ScrewDeep"]])
++        self.assertEqual([f["objects"] for f in cmp["new"]], [["Cover", "Motor"]])
++        self.assertEqual(cmp["still"], [])
++        self.assertIn("since check1.json: 1 fixed, 1 new, 0 still there", log)
++        code, data, log = design_check(self.fixed, "--compare", os.path.join(self.tmp, "none.json"))
++        self.assertEqual(code, 1, log)
++        self.assertIn("--compare: cannot read", log)
++        self.assertNotIn("Traceback", log)
++
++    def test_the_overlap_painted_red_and_nothing_else(self):
++        import DrawingPdf
++        from PySide import QtGui
++
++        png = os.path.join(self.tmp, "h.png")
++        proc = subprocess.run([DrawingPdf._freecadcmd(), self.fixed, "--render", png, "--view", "front", "--size",
++                               "400x300", "--highlight-interference"], capture_output=True, timeout=300,
++                              stdin=subprocess.DEVNULL)  # fmt: skip
++        log = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
++        self.assertEqual(proc.returncode, 0, log)
++        self.assertIn("1 overlaps in red", log)
++        img = QtGui.QImage(png)
++        red, drawn = [], []
++        for x in range(img.width()):
++            for y in range(img.height()):
++                c = QtGui.QColor(img.pixel(x, y))
++                if c.red() > 150 and c.green() < 90 and c.blue() < 90:
++                    red.append((x, y))
++                elif min(c.red(), c.green(), c.blue()) < 250:
++                    drawn.append((x, y))
++        self.assertTrue(red, log)
++        # the scene is x -20..80, z -30..15 (the screws' heads): the cover's overlap is x 50..60, z -2..0
++        xs = [x for x, _ in drawn]
++        x0, x1 = min(xs), max(xs)
++        scale = (x1 - x0) / 100.0
++        for x, _ in red:
++            self.assertTrue(x0 + scale * 69 <= x <= x0 + scale * 81, (x, x0, x1))
++        ys = [y for _, y in red]
++        self.assertLess(max(ys) - min(ys), scale * 3)  # 2 mm high
++        # the other parts are faded: no dark part colour left beside the edges
++        faded = [p for p in drawn if min(QtGui.QColor(img.pixel(*p)).getRgb()[:3]) > 150]
++        self.assertGreater(len(faded), len(drawn) / 2)
++
++
+ class DesignCheckModesTest(unittest.TestCase):
+     """--design-check interference says what its checks list names (trial report 2026-12, P3)"""
+ 
+-- 
+2.43.0
+

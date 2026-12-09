@@ -1,0 +1,153 @@
+From 53b661192005782677d5b69bcf3868dacad69998 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:11:36 +0900
+Subject: [PATCH 811/817] Part: --export-web writes small parts with coarser
+ triangles
+
+A page of 4.8 MB was mostly small screws (field report 2026-12-09,
+FreeCAD 8). PartWebView.export(small=...) meshes the parts whose box
+diagonal is up to a size with a larger deflection (6 times by default)
+and 60 degrees between the facets of round faces, without smooth normals.
+small="auto" takes 3 % of the model's diagonal; parse_small reads
+--web-small ("40", "40,8", "0" for off). The triangulation is made
+afresh (MeshPart): a finer one already on the shape was reused before.
+
+A synthetic model of a plate and 200 M3 screws: 2.47 MB before,
+0.91 MB after.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartWebView.py | 77 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 71 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index 5b4583619..e3b9bb7b0 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -11,6 +11,11 @@ simplify: parts drawn as cylinders (round ones: shank and head) or boxes, withou
+ "fasteners" names the bolts, nuts, washers and screws (ボルト・ナット・座金・ワッシャ・ねじ・bolt…).
+ A page over 30 MB is said: some antivirus programs stop big HTML files (a model of 1,000 parts,
+ 54 MB, of which a third were bolts, was blocked on a company PC).
++small: the small parts (screws, nuts, washers: a box diagonal up to small[0] mm) are written with
++coarser triangles, small[1] times the deflection and a large angle, without smooth normals
++(field report 2026-12-09: a page of 4.8 MB, most of it small screws). "auto" (the default of
++--export-web): up to 3 % of the model's diagonal, 6 times coarser; None: as the others.
++--web-small 40,8 sets it, --web-small 0 turns it off.
+ 
+ The visible objects of the document with their colours (as PartViews draws them); curved faces
+ shaded smoothly (normals from the triangulation), edges drawn. In the page: turn, zoom, pan
+@@ -151,6 +156,56 @@ def _clouds(source, exclude=()):
+     return out
+ 
+ 
++SMALL_AUTO = (0.03, 6.0)  # the share of the model's diagonal, how many times coarser
++_summary = {"text": ""}
++
++
++def parse_small(text):
++    """--web-small: "" or "auto" -> "auto", "0" / "off" -> None, "40" -> (40.0, 6.0), "40,8" -> (40.0, 8.0)"""
++    t = (text or "").strip().lower()
++    if t in ("", "auto"):
++        return "auto"
++    if t in ("0", "off", "no", "none"):
++        return None
++    try:
++        values = [float(v) for v in t.split(",")]
++    except ValueError:
++        values = []
++    if not values or len(values) > 2 or values[0] < 0 or (len(values) == 2 and values[1] < 1):
++        raise ValueError("--web-small: give the size in mm and how many times coarser, e.g. 40 or 40,8 (0: off), not %r" % text)
++    if values[0] == 0:
++        return None
++    return (values[0], values[1] if len(values) == 2 else SMALL_AUTO[1])
++
++
++def last_summary():
++    """What the last export did to the small parts, for the "Wrote" line ("" when nothing)"""
++    return _summary["text"]
++
++
++def _coarse_data(shape, deflection):
++    """The triangles of a small part, coarse (no normals: flat; the page works them out) and its
++    edges at the same deflection"""
++    import MeshPart
++
++    mesh = MeshPart.meshFromShape(Shape=shape, LinearDeflection=deflection, AngularDeflection=1.05, Relative=False)  # circles as hexagons
++    pts, facets = mesh.Topology
++    tri = [c for t in facets for k in t for c in (pts[k].x, pts[k].y, pts[k].z)]
++    seg = []
++    for e in shape.Edges:
++        try:
++            straight = e.Curve.TypeId == "Part::GeomLine"
++        except Exception:  # noqa: BLE001
++            straight = False
++        try:
++            q = [e.Vertexes[0].Point, e.Vertexes[-1].Point] if straight else e.discretize(Deflection=deflection)
++        except Exception:  # noqa: BLE001
++            continue
++        for a, b in zip(q, q[1:]):
++            seg += [a.x, a.y, a.z, b.x, b.y, b.z]
++    return tri, [], seg
++
++
+ def _mesh_data(mesh):
+     pts, facets = mesh.Topology if hasattr(mesh, "Topology") else mesh
+     tri = [c for t in facets for k in t for c in (pts[k].x, pts[k].y, pts[k].z)]
+@@ -158,11 +213,12 @@ def _mesh_data(mesh):
+ 
+ 
+ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=None, deflection=0.0,
+-           edges=True, exclude=(), simplify=(), colors=None):  # fmt: skip
++           edges=True, exclude=(), simplify=(), colors=None, small=None):  # fmt: skip
+     """Write the 3D view of `source` (a document, objects or shapes; see PartViews.scene_entries)
+     to the HTML file `path`. walls: {label or name: (x, y, z)} the outward side of a wall,
+     hidden when looked at from that side; alpha: {label or name: 0..1}. deflection: the size of
+-    the triangles' error in mm (0: from the size of the model). Returns the path."""
++    the triangles' error in mm (0: from the size of the model). small: (size mm, times coarser),
++    "auto" or None (see the module). Returns the path."""
+     import PartViews
+ 
+     entries = PartViews.scene_entries(source, colors=colors)
+@@ -171,12 +227,16 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+     clouds = _clouds(source, exclude)
+     if not entries and not clouds:
+         raise RuntimeError("Nothing visible to write")
++    box = App.BoundBox()
++    for e in entries:
++        if hasattr(e.item, "BoundBox"):
++            box.add(e.item.BoundBox)
+     if not deflection:
+-        box = App.BoundBox()
+-        for e in entries:
+-            if hasattr(e.item, "BoundBox"):
+-                box.add(e.item.BoundBox)
+         deflection = max(box.DiagonalLength / 2000.0, 0.01) if box.isValid() else 0.5
++    if small == "auto":
++        small = (SMALL_AUTO[0] * box.DiagonalLength, SMALL_AUTO[1]) if box.isValid() else None
++    coarse = 0
++    _summary["text"] = ""
+     walls = walls or {}
+     alpha = alpha or {}
+     # the groups to show or hide: the outermost group of the document, else the name before
+@@ -192,6 +252,9 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+                 continue
+             if simplify and _matches(e, simplify):
+                 tri, nrm, seg = _simple_data(e.item, deflection)
++            elif small and e.item.BoundBox.DiagonalLength <= small[0]:
++                tri, nrm, seg = _coarse_data(e.item, deflection * small[1])
++                coarse += 1
+             else:
+                 tri, nrm, seg = _shape_data(e.item, deflection, edges)
+         else:
+@@ -238,6 +301,8 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+     data = json.dumps({"title": title, "notes": list(notes), "parts": parts,
+                        "q": {"lo": lo, "step": step}}, ensure_ascii=False)  # fmt: skip
+     html = html.replace("/*__DATA__*/null", data).replace("__TITLE__", title or "3D")
++    if coarse:
++        _summary["text"] = "小さい部品 %d 個（%.0f mm まで）を粗い三角形で。--web-small 0 でほかと同じに" % (coarse, small[0])
+     PartViews._make_parent(path)
+     with open(path, "w", encoding="utf-8") as f:
+         f.write(html)
+-- 
+2.43.0
+

@@ -1,0 +1,692 @@
+From ca1ec492b2ed8558e75e023b2a761f1d6e6dadf8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 19:43:40 +0900
+Subject: [PATCH 805/817] DesignCheckGui: no green OK while something is
+ excluded; excluded issues in the list
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- The status button: "Check: OK (3 excluded)" with a grey dot while any
+  exclusion is in effect, its tooltip says how many, that they are kept in the
+  file and how to review them; errors and warnings get " · Excluded N".
+- The list: the excluded issues after the active ones, greyed, marked
+  Excluded, with where they are kept; picked, they are shown in 3D as the
+  others. "Restore exclusion" and "Restore all exclusions", one undo step each.
+  The heading counts active and excluded problems (and one-item containers,
+  apart: a modelling choice, not an exclusion). A Help button opens the help
+  page (a local copy if one is installed, else the page on GitHub).
+- Saving says the excluded count in one line.
+- Japanese words in UnifiedWording_ja.ts ("Ignore this one" is now
+  「この指摘を除外」).
+- TestDesignCheckGui: the button's text and colour, the list, restore and undo.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt                |   2 +
+ src/Mod/Unified/DesignCheckGui.py             | 251 ++++++++++++++----
+ .../translations/UnifiedWording_ja.ts         | 128 +++++++++
+ src/Mod/Unified/TestDesignCheckGui.py         | 132 +++++++++
+ 4 files changed, 465 insertions(+), 48 deletions(-)
+ create mode 100644 src/Mod/Unified/TestDesignCheckGui.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 4c3364b39..c26cc226d 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -108,6 +108,8 @@ if(BUILD_GUI)
+     list(APPEND Unified_Scripts TestEditionGui.py)
+     # the compass ring of the navigation cube: "FreeCAD -t TestNaviCompassGui"
+     list(APPEND Unified_Scripts TestNaviCompassGui.py)
++    # the design check's exclusions on the status button and in the list: "FreeCAD -t TestDesignCheckGui"
++    list(APPEND Unified_Scripts TestDesignCheckGui.py)
+ endif(BUILD_GUI)
+ 
+ # The A4 sheet with its title block in Japanese (the default sheet of new drawings)
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index fa60984ce..3b7dc72c6 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -11,6 +11,59 @@ translate = App.Qt.translate
+ QT_TRANSLATE_NOOP = App.Qt.QT_TRANSLATE_NOOP
+ 
+ _COLORS = {DesignCheck.ERROR: "#d9534f", DesignCheck.WARNING: "#e0a000", DesignCheck.INFO: "#5b8def"}
++OK_COLOR = "#5cb85c"          # nothing found, nothing excluded
++EXCLUDED_COLOR = "#8a8f98"    # nothing found but something excluded: not a green OK (2026-12-09)
++EXCLUDED_TEXT = "#8a8a8a"     # the excluded lines of the list
++
++# the short help page of the design check (Japanese): a local copy shown in a window, else the page
++HELP_URL = "https://github.com/monyuonyu/freecad-plus/blob/main/docs/design-check.md"
++
++
++def help_file():
++    """A local copy of docs/design-check.md, or None"""
++    import os
++
++    for base in (App.getResourceDir(), App.getHomePath()):
++        for sub in (("doc", "design-check.md"), ("share", "doc", "freecad-plus", "design-check.md"),
++                    ("doc", "freecad-plus", "design-check.md")):  # fmt: skip
++            path = os.path.join(base, *sub)
++            if os.path.isfile(path):
++                return path
++    return None
++
++
++def open_help(parent=None):
++    """The help page: the local copy in a window, else the page on GitHub in the browser"""
++    path = help_file()
++    if path is None:
++        QtGui.QDesktopServices.openUrl(QtCore.QUrl(HELP_URL))
++        return None
++    with open(path, encoding="utf-8") as f:
++        text = f.read()
++    box = QtWidgets.QDialog(parent or Gui.getMainWindow())
++    box.setWindowTitle(translate("DesignCheck", "Design check help"))
++    lay = QtWidgets.QVBoxLayout(box)
++    view = QtWidgets.QTextBrowser()
++    view.setOpenExternalLinks(True)
++    view.setMarkdown(text)
++    lay.addWidget(view)
++    box.resize(640, 560)
++    box.show()
++    return box
++
++
++def excluded_count_text(n):
++    return translate("DesignCheck", "Excluded {0}").format(n)
++
++
++def where_text(issue):
++    """Where the exclusion of issue is kept, in words"""
++    where, pattern = issue.excluded or (None, None)
++    text = translate("DesignCheck", DesignCheck.STORED_WORDS.get(where, where or ""))
++    if pattern:
++        text += " " + translate("DesignCheck", "(the line \"{0}, {1}\": taking it back brings back every pair "
++                                               "it matches)").format(*pattern)
++    return text
+ 
+ 
+ def _severity_text(s):
+@@ -38,6 +91,13 @@ def _summary_text(sm):
+         sm[DesignCheck.ERROR], sm[DesignCheck.WARNING], sm[DesignCheck.INFO])
+ 
+ 
++def _counts(issues):
++    """The counts for the status button: summary() and "excluded" """
++    sm = dict(DesignCheck.summary(issues))
++    sm["excluded"] = len(getattr(issues, "excluded", ()) or ())
++    return sm
++
++
+ class Marker:
+     """問題の場所の赤い印（画面の中だけ。文書にも元に戻す一覧にも残らない）"""
+ 
+@@ -235,7 +295,9 @@ class Panel:
+         row = QtWidgets.QHBoxLayout()
+         self.ignore_btn = QtWidgets.QPushButton(translate("DesignCheck", "Ignore this one"))
+         self.ignore_btn.setToolTip(translate("DesignCheck",
+-            "Mark the selected problem as intended. It is recorded in the file and not shown again."))
++            "Exclude the selected problem as intended. The exclusion is kept in the file (DesignCheckIgnore "
++            "on its objects; for an overlap, the pair on both parts). It stays at the end of this list, "
++            "greyed and marked Excluded, the status button counts it, and Restore exclusion takes it back."))
+         self.ignore_btn.setEnabled(False)
+         self.ignore_btn.clicked.connect(self.on_ignore)
+         row.addWidget(self.ignore_btn)
+@@ -243,7 +305,32 @@ class Panel:
+         self.again_btn.clicked.connect(self.refresh)
+         row.addWidget(self.again_btn)
+         lay.addLayout(row)
++        # the exclusions: taken back one by one or all at once, each one undo step
++        xrow = QtWidgets.QHBoxLayout()
++        self.restore_btn = QtWidgets.QPushButton(translate("DesignCheck", "Restore exclusion"))
++        self.restore_btn.setToolTip(translate("DesignCheck",
++            "Bring the selected excluded problem back into the check: its record is taken out of the file "
++            "(the rule on its objects, the pair on its parts, or the line of the document's pairs; the line "
++            "brings back every pair it matches). One undo step reverts it."))
++        self.restore_btn.setEnabled(False)
++        self.restore_btn.clicked.connect(self.on_restore)
++        xrow.addWidget(self.restore_btn)
++        self.restore_all_btn = QtWidgets.QPushButton(translate("DesignCheck", "Restore all exclusions"))
++        self.restore_all_btn.setToolTip(translate("DesignCheck",
++            "Bring back every exclusion kept in this file: the rules ignored on objects (DesignCheckIgnore), "
++            "the parts' pairs allowed to overlap (DesignCheckOverlapOK) and the document's pairs "
++            "(DesignCheckAllowedPairs). One-item containers stay as they are. One undo step reverts it."))
++        self.restore_all_btn.setEnabled(False)
++        self.restore_all_btn.clicked.connect(self.on_restore_all)
++        xrow.addWidget(self.restore_all_btn)
++        self.help_btn = QtWidgets.QPushButton(translate("DesignCheck", "Help"))
++        self.help_btn.setToolTip(translate("DesignCheck",
++            "What the check finds, what exclusions are, how to review and undo them, and the final check"))
++        self.help_btn.clicked.connect(lambda: open_help(self.form))
++        xrow.addWidget(self.help_btn)
++        lay.addLayout(xrow)
+         self.issues = DesignCheck.Issues()
++        self.rows = []  # (issue, excluded) of each line of the list
+         self.refresh()
+ 
+     def refresh(self):
+@@ -296,8 +383,11 @@ class Panel:
+ 
+     def _set_busy(self, busy):
+         self.busy_box.setVisible(busy)
+-        for w in (self.fix_btn, self.fix_all_btn, self.ignore_btn, self.ai_btn, self.again_btn):
++        for w in (self.fix_btn, self.fix_all_btn, self.ignore_btn, self.ai_btn, self.again_btn,
++                  self.restore_btn, self.restore_all_btn):
+             w.setEnabled(not busy and w in (self.again_btn,))
++        if not busy:
++            self.restore_all_btn.setEnabled(bool(self.issues.excluded))
+         self.tree.setEnabled(not busy)
+         if busy:
+             self.busy_text.setText(translate("DesignCheck", "Checking…"))
+@@ -320,51 +410,101 @@ class Panel:
+ 
+     def _show(self, issues):
+         self.issues = issues
++        excluded = list(getattr(issues, "excluded", ()) or ())
++        self.rows = [(i, False) for i in self.issues] + [(i, True) for i in excluded]
+         self.tree.clear()
+-        for i in self.issues:
++        grey = QtGui.QBrush(QtGui.QColor(EXCLUDED_TEXT))
++        for i, out in self.rows:
+             text = translate("DesignCheck", DesignCheck.RULES[i.rule]) + "\n" + i.message
+-            if i.fix:
++            if out:
++                text += "\n" + translate("DesignCheck", "Excluded; kept in {0}").format(where_text(i))
++            elif i.fix:
+                 text += "\n" + translate("DesignCheck", "→ Can be fixed: {0}").format(
+                     translate("DesignCheck", DesignCheck.FIXES[i.fix][0]))
+-            it = QtWidgets.QTreeWidgetItem([_severity_text(i.severity), text])
+-            it.setIcon(0, _dot(_COLORS[i.severity]))
++            kind = _severity_text(i.severity)
++            if out:
++                kind = translate("DesignCheck", "Excluded") + "\n(" + kind + ")"
++            it = QtWidgets.QTreeWidgetItem([kind, text])
++            it.setIcon(0, _dot(EXCLUDED_COLOR if out else _COLORS[i.severity]))
++            if out:
++                for c in (0, 1):
++                    it.setForeground(c, grey)
++                f = it.font(0)
++                f.setItalic(True)
++                it.setFont(0, f)
++                it.setToolTip(1, i.message + "\n" + translate("DesignCheck", "Excluded; kept in {0}").format(
++                    where_text(i)) + "\n" + translate("DesignCheck", "Excluded as intended: not counted in the "
++                                                                       "result. Restore exclusion brings it back."))
+             self.tree.addTopLevelItem(it)
+         self.tree.resizeColumnToContents(0)
+         sm = DesignCheck.summary(self.issues)
++        lines = []
+         if not self.issues:
+-            self.head.setText(translate("DesignCheck", "No problems found."))
++            lines.append(translate("DesignCheck", "No active problems.") if excluded
++                         else translate("DesignCheck", "No problems found."))
+         else:
+-            self.head.setText(_summary_text(sm))
+-        n_ign = self.issues.ignored
+-        if n_ign:
+-            self.head.setText(self.head.text() + "\n" + translate("DesignCheck", "({0} ignored as intended)").format(n_ign))
+-        indicator.update_from(sm)
++            lines.append(translate("DesignCheck", "Active problems: {0} ({1})").format(len(self.issues), _summary_text(sm)))
++        if excluded:
++            lines.append(translate("DesignCheck", "Excluded: {0} (marked as intended, greyed at the end of the list; "
++                                                  "review them before you call the model finished)").format(len(excluded)))
++        if getattr(issues, "one_items", 0):
++            lines.append(translate("DesignCheck", "One-item containers: {0} (their parts are not checked against "
++                                                  "each other; a modelling choice, not an exclusion)").format(
++                issues.one_items))
++        self.head.setText("\n".join(lines))
++        indicator.update_from(_counts(issues))
+         self.fix_all_btn.setEnabled(any(i.fix for i in self.issues))
+         self.fix_btn.setEnabled(False)
+         self.ignore_btn.setEnabled(False)
+         self.ai_btn.setEnabled(False)
++        self.restore_btn.setEnabled(False)
++        self.restore_all_btn.setEnabled(bool(excluded))
+ 
+-    def on_select(self):
++    def _selected(self):
++        """(issue, excluded) of the selected line, or (None, False)"""
+         items = self.tree.selectedItems()
+         if not items:
+-            return
++            return None, False
+         k = self.tree.indexOfTopLevelItem(items[0])
+-        if 0 <= k < len(self.issues):
+-            issue = self.issues[k]
+-            show_issue(self.doc, issue)
+-            self.fix_btn.setEnabled(issue.fix is not None)
+-            self.fix_btn.setToolTip(translate("DesignCheck", DesignCheck.FIXES[issue.fix][0]) if issue.fix else "")
+-        self.ignore_btn.setEnabled(bool(items))
+-        self.ai_btn.setEnabled(bool(items) and Gui.Command.get("Unified_AIChat") is not None)
++        return self.rows[k] if 0 <= k < len(self.rows) else (None, False)
+ 
+-    def on_ai(self):
+-        items = self.tree.selectedItems()
+-        if not items:
++    def on_select(self):
++        issue, out = self._selected()
++        if issue is None:
+             return
+-        k = self.tree.indexOfTopLevelItem(items[0])
+-        if not (0 <= k < len(self.issues)):
++        show_issue(self.doc, issue)
++        self.fix_btn.setEnabled(issue.fix is not None and not out)
++        self.fix_btn.setToolTip(translate("DesignCheck", DesignCheck.FIXES[issue.fix][0]) if issue.fix else "")
++        self.ignore_btn.setEnabled(not out)
++        # an exclusion given only for this run (--ignore-pairs) is not in the model to take back
++        self.restore_btn.setEnabled(out and (issue.excluded or (None,))[0] != "--ignore-pairs")
++        self.ai_btn.setEnabled(not out and Gui.Command.get("Unified_AIChat") is not None)
++
++    def on_restore(self):
++        issue, out = self._selected()
++        if issue is None or not out:
++            return
++        what = where_text(issue)
++        self.doc.openTransaction(translate("DesignCheck", "Restore a design check exclusion"))
++        where = DesignCheck.unignore(self.doc, issue)
++        self.doc.commitTransaction()
++        marker.clear()
++        self.refresh()
++        if where:
++            self._report([translate("DesignCheck", "Exclusion taken back from {0}.").format(what)])
++
++    def on_restore_all(self):
++        self.doc.openTransaction(translate("DesignCheck", "Restore all design check exclusions"))
++        n = DesignCheck.unignore_all(self.doc)
++        self.doc.commitTransaction()
++        marker.clear()
++        self.refresh()
++        self._report([translate("DesignCheck", "{0} exclusions taken back from the file.").format(n)])
++
++    def on_ai(self):
++        i, out = self._selected()
++        if i is None or out:
+             return
+-        i = self.issues[k]
+         text = translate("DesignCheck", "The design check reports: {0} — {1}. Find the cause and fix it.").format(
+             translate("DesignCheck", DesignCheck.RULES[i.rule]), i.message)
+         import AIChatGui
+@@ -377,15 +517,12 @@ class Panel:
+         self.done.setVisible(bool(lines))
+ 
+     def on_fix(self):
+-        items = self.tree.selectedItems()
+-        if not items:
+-            return
+-        k = self.tree.indexOfTopLevelItem(items[0])
+-        if not (0 <= k < len(self.issues)):
++        issue, out = self._selected()
++        if issue is None or out:
+             return
+         self.doc.openTransaction(translate("DesignCheck", "Fix a design check problem"))
+         try:
+-            msg = DesignCheck.fix(self.doc, self.issues[k])
++            msg = DesignCheck.fix(self.doc, issue)
+         except Exception as e:
+             self.doc.abortTransaction()
+             self._report([translate("DesignCheck", "Could not fix: {0}").format(e)])
+@@ -427,16 +564,14 @@ class Panel:
+         self._report(lines or [translate("DesignCheck", "Nothing to fix.")])
+ 
+     def on_ignore(self):
+-        items = self.tree.selectedItems()
+-        if not items:
++        issue, out = self._selected()
++        if issue is None or out:
+             return
+-        k = self.tree.indexOfTopLevelItem(items[0])
+-        if 0 <= k < len(self.issues):
+-            self.doc.openTransaction(translate("DesignCheck", "Ignore a design check problem"))
+-            DesignCheck.ignore(self.doc, self.issues[k])
+-            self.doc.commitTransaction()
+-            marker.clear()
+-            self.refresh()
++        self.doc.openTransaction(translate("DesignCheck", "Ignore a design check problem"))
++        DesignCheck.ignore(self.doc, issue)
++        self.doc.commitTransaction()
++        marker.clear()
++        self.refresh()
+ 
+     def getStandardButtons(self):
+         return QtWidgets.QDialogButtonBox.Close
+@@ -609,7 +744,7 @@ class Indicator:
+         if isinstance(r, DesignCheck.Issues):
+             self.steps = None
+             self.cancel_button.hide()
+-            self.update_from(DesignCheck.summary(r))
++            self.update_from(_counts(r))
+             self._said_after_save(self.step_doc, r)
+             return
+         if r.total:
+@@ -646,7 +781,13 @@ class Indicator:
+             return
+         waiting.discard(doc.Name)
+         overlaps = [i for i in issues if i.rule in ("interference", "interference_unchecked")]
++        n_out = len(getattr(issues, "excluded", ()) or ())
++        # exclusions are said on every save, in one line: never a silent save over excluded problems
++        out = translate("DesignCheck", " {0} problems are excluded as intended (greyed at the end of the "
++                                       "list).").format(n_out) if n_out else ""
+         if not overlaps:
++            if n_out:
++                App.Console.PrintWarning(translate("DesignCheck", "Saved. No overlaps found.") + out + "\n")
+             return
+         names = []
+         for i in overlaps[:8]:
+@@ -656,21 +797,35 @@ class Indicator:
+         # the notification area and the report view; the save itself is not undone
+         App.Console.PrintWarning(
+             translate("DesignCheck", "Saved. {0} pairs of parts overlap: {1}{2} (the list: the check button "
+-                                     "at the bottom right)").format(len(overlaps), ", ".join(names), more) + "\n")
++                                     "at the bottom right)").format(len(overlaps), ", ".join(names), more) + out + "\n")
+ 
+     def update_from(self, sm):
++        """sm: the counts of summary() and "excluded" (the problems excluded as intended). While any
++        exclusion is in effect there is no green OK: excluded overlaps stayed to the end behind a
++        green "Check: OK" and the model was taken as finished (2026-12-09)"""
+         if self.button is None:
+             return
+         doc = App.ActiveDocument
+         if doc is not None:
+             self.results[doc.Name] = sm
+-        self.button.setToolTip(translate("DesignCheck", "Result of the design check. Click to see the list, again to close it."))
++        n_out = sm.get("excluded", 0)
++        tip = translate("DesignCheck", "Result of the design check. Click to see the list, again to close it.")
++        if n_out:
++            tip += "\n" + translate("DesignCheck",
++                "{0} problems are excluded as intended and not counted here. The exclusions are kept in the "
++                "file. In the list they are at the end, greyed and marked Excluded; Restore exclusion brings "
++                "one back. The final check: --design-check --no-ignore on the command line.").format(n_out)
++        self.button.setToolTip(tip)
+         worst = DesignCheck.ERROR if sm[DesignCheck.ERROR] else DesignCheck.WARNING if sm[DesignCheck.WARNING] else None
+-        self.button.setIcon(_dot(_COLORS[worst]) if worst else _dot("#5cb85c"))
+-        if not sm[DesignCheck.ERROR] and not sm[DesignCheck.WARNING]:
++        self.button.setIcon(_dot(_COLORS[worst] if worst else EXCLUDED_COLOR if n_out else OK_COLOR))
++        if worst is None and n_out:
++            self.button.setText(translate("DesignCheck", "Check: OK ({0} excluded)").format(n_out))
++        elif worst is None:
+             self.button.setText(translate("DesignCheck", "Check: OK"))
+         else:
+-            self.button.setText(translate("DesignCheck", "Check: ") + _summary_text(sm))
++            self.button.setText(translate("DesignCheck", "Check: ") + _summary_text(sm)
++                                + (" · " + excluded_count_text(n_out) if n_out else ""))
++        self.button.setProperty("excluded", n_out)
+         self.button.show()
+ 
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index a11c722c5..f523bb89b 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -12926,4 +12926,132 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>2 つ目の部品を、軸に沿ってここの距離まで動かします。= を打つと式にでき、クランクの角度からバルブの持ち上がりを決める、などに使えます。</translation>
+     </message>
+ </context>
++<context>
++    <name>DesignCheck</name>
++    <!-- the exclusions of the design check (2026-12-09); the module's other words are in Unified_ja.ts -->
++    <message>
++        <source>Excluded {0}</source>
++        <translation>除外 {0}</translation>
++    </message>
++    <message>
++        <source>Excluded</source>
++        <translation>除外中</translation>
++    </message>
++    <message>
++        <source>Check: OK ({0} excluded)</source>
++        <translation>検査: OK（除外 {0}）</translation>
++    </message>
++    <message>
++        <source>{0} problems are excluded as intended and not counted here. The exclusions are kept in the file. In the list they are at the end, greyed and marked Excluded; Restore exclusion brings one back. The final check: --design-check --no-ignore on the command line.</source>
++        <translation>{0} 件の指摘を「わざと」として除外しているため、ここでは数えていません。除外はファイルに記録されています。一覧では最後に灰色で「除外中」として出し、「除外を戻す」で検査に戻せます。出荷前の最終確認はコマンドラインの --design-check --no-ignore で。</translation>
++    </message>
++    <message>
++        <source>Ignore this one</source>
++        <translation>この指摘を除外</translation>
++    </message>
++    <message>
++        <source>Exclude the selected problem as intended. The exclusion is kept in the file (DesignCheckIgnore on its objects; for an overlap, the pair on both parts). It stays at the end of this list, greyed and marked Excluded, the status button counts it, and Restore exclusion takes it back.</source>
++        <translation>選んだ指摘を「わざと」として除外します。除外はファイルに記録されます（物の DesignCheckIgnore。重なりなら両方の部品にその組）。除外した指摘は一覧の最後に灰色で「除外中」として残り、右下のボタンにも件数が出ます。「除外を戻す」で検査に戻せます。</translation>
++    </message>
++    <message>
++        <source>Restore exclusion</source>
++        <translation>除外を戻す</translation>
++    </message>
++    <message>
++        <source>Bring the selected excluded problem back into the check: its record is taken out of the file (the rule on its objects, the pair on its parts, or the line of the document's pairs; the line brings back every pair it matches). One undo step reverts it.</source>
++        <translation>選んだ除外中の指摘を検査に戻します。ファイルの記録（物の規則・部品どうしの組・文書の組の一覧の行）から外します。文書の一覧の行なら、その行に当てはまる組はすべて戻ります。「元に戻す」1 回で取り消せます。</translation>
++    </message>
++    <message>
++        <source>Restore all exclusions</source>
++        <translation>除外をすべて戻す</translation>
++    </message>
++    <message>
++        <source>Bring back every exclusion kept in this file: the rules ignored on objects (DesignCheckIgnore), the parts' pairs allowed to overlap (DesignCheckOverlapOK) and the document's pairs (DesignCheckAllowedPairs). One-item containers stay as they are. One undo step reverts it.</source>
++        <translation>このファイルに記録された除外をすべて検査に戻します: 物で無視する規則（DesignCheckIgnore）、部品どうしの重なってよい組（DesignCheckOverlapOK）、文書の重なってよい組の一覧（DesignCheckAllowedPairs）。「ひとつの物」の入れ物はそのままです。「元に戻す」1 回で取り消せます。</translation>
++    </message>
++    <message>
++        <source>Help</source>
++        <translation>ヘルプ</translation>
++    </message>
++    <message>
++        <source>What the check finds, what exclusions are, how to review and undo them, and the final check</source>
++        <translation>検査で見つかること、除外とは何か、見直し方と戻し方、出荷前の最終確認</translation>
++    </message>
++    <message>
++        <source>Design check help</source>
++        <translation>設計の検査のヘルプ</translation>
++    </message>
++    <message>
++        <source>Excluded; kept in {0}</source>
++        <translation>除外中。記録の場所: {0}</translation>
++    </message>
++    <message>
++        <source>(the line &quot;{0}, {1}&quot;: taking it back brings back every pair it matches)</source>
++        <translation>（行「{0}, {1}」。戻すと、この行に当てはまる組はすべて戻ります）</translation>
++    </message>
++    <message>
++        <source>Excluded as intended: not counted in the result. Restore exclusion brings it back.</source>
++        <translation>「わざと」として除外中で、結果には数えていません。「除外を戻す」で検査に戻せます。</translation>
++    </message>
++    <message>
++        <source>No active problems.</source>
++        <translation>検査に数える問題はありません。</translation>
++    </message>
++    <message>
++        <source>Active problems: {0} ({1})</source>
++        <translation>問題: {0} 件（{1}）</translation>
++    </message>
++    <message>
++        <source>Excluded: {0} (marked as intended, greyed at the end of the list; review them before you call the model finished)</source>
++        <translation>除外中: {0} 件（「わざと」として外したもの。一覧の最後に灰色で出しています。完成とする前に見直してください）</translation>
++    </message>
++    <message>
++        <source>One-item containers: {0} (their parts are not checked against each other; a modelling choice, not an exclusion)</source>
++        <translation>「ひとつの物」の入れ物: {0} 個（中の部品どうしは調べません。作り方の選択で、除外とは別です）</translation>
++    </message>
++    <message>
++        <source>Restore a design check exclusion</source>
++        <translation>設計の検査の除外を戻す</translation>
++    </message>
++    <message>
++        <source>Restore all design check exclusions</source>
++        <translation>設計の検査の除外をすべて戻す</translation>
++    </message>
++    <message>
++        <source>Exclusion taken back from {0}.</source>
++        <translation>除外を戻しました（{0} から外しました）。</translation>
++    </message>
++    <message>
++        <source>{0} exclusions taken back from the file.</source>
++        <translation>ファイルの除外を {0} 件戻しました。</translation>
++    </message>
++    <message>
++        <source>Saved. No overlaps found.</source>
++        <translation>保存しました。重なりはありません。</translation>
++    </message>
++    <message>
++        <source> {0} problems are excluded as intended (greyed at the end of the list).</source>
++        <translation>ただし {0} 件の指摘を「わざと」として除外しています（一覧の最後に灰色で出ます）。</translation>
++    </message>
++    <message>
++        <source>Ignore a design check problem</source>
++        <translation>設計の検査の指摘を除外</translation>
++    </message>
++    <message>
++        <source>the objects' rules to ignore (DesignCheckIgnore, in the file)</source>
++        <translation>物で無視する規則（DesignCheckIgnore、ファイル内）</translation>
++    </message>
++    <message>
++        <source>the parts' pairs allowed to overlap (DesignCheckOverlapOK, in the file)</source>
++        <translation>部品どうしの重なってよい組（DesignCheckOverlapOK、ファイル内）</translation>
++    </message>
++    <message>
++        <source>the document's list of pairs allowed to overlap (DesignCheckAllowedPairs, in the file)</source>
++        <translation>文書の重なってよい組の一覧（DesignCheckAllowedPairs、ファイル内）</translation>
++    </message>
++    <message>
++        <source>the --ignore-pairs file of this run (not in the model)</source>
++        <translation>この実行の --ignore-pairs のファイル（モデルには無い）</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+new file mode 100644
+index 000000000..83f7dfc4e
+--- /dev/null
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -0,0 +1,132 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The exclusions of the design check cannot be overlooked: overlaps excluded during the design
++# stayed to the end behind a green "Check: OK" (2026-12-09). Needs the GUI (a screen, or xvfb):
++#   FreeCAD -t TestDesignCheckGui
++
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtGui, QtWidgets
++
++import DesignCheck
++import DesignCheckGui
++
++
++def wait_for(cond, ms=60000):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while not cond() and timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++    return cond()
++
++
++def box(doc, name, x, y, z, l=10, w=10, h=10):
++    o = doc.addObject("Part::Box", name)
++    o.Length, o.Width, o.Height = l, w, h
++    o.Placement.Base = App.Vector(x, y, z)
++    return o
++
++
++def dot_color(button):
++    img = button.icon().pixmap(12, 12).toImage()
++    return QtGui.QColor(img.pixel(6, 6)).name()
++
++
++class IndicatorTest(unittest.TestCase):
++    def setUp(self):
++        DesignCheckGui.indicator.install()
++        self.doc = App.newDocument("DesignCheckGui")
++        self.button = DesignCheckGui.indicator.button
++
++    def tearDown(self):
++        DesignCheckGui.check_dock.hide()
++        App.closeDocument(self.doc.Name)
++
++    def counts(self, e=0, w=0, i=0, excluded=0):
++        return {DesignCheck.ERROR: e, DesignCheck.WARNING: w, DesignCheck.INFO: i, "excluded": excluded}
++
++    def test_no_green_ok_with_exclusions(self):
++        DesignCheckGui.indicator.update_from(self.counts())
++        self.assertEqual(self.button.text(), "Check: OK")
++        self.assertEqual(dot_color(self.button), DesignCheckGui.OK_COLOR)
++        DesignCheckGui.indicator.update_from(self.counts(i=2, excluded=3))
++        self.assertEqual(self.button.text(), "Check: OK (3 excluded)")
++        self.assertEqual(dot_color(self.button), DesignCheckGui.EXCLUDED_COLOR)
++        self.assertNotEqual(dot_color(self.button), DesignCheckGui.OK_COLOR)
++        tip = self.button.toolTip()
++        self.assertIn("3 problems are excluded", tip)
++        self.assertIn("kept in the file", tip)
++        self.assertIn("--no-ignore", tip)
++
++    def test_errors_keep_their_look_with_the_count(self):
++        DesignCheckGui.indicator.update_from(self.counts(e=1, excluded=2))
++        self.assertTrue(self.button.text().endswith(" · Excluded 2"), self.button.text())
++        self.assertIn("Errors 1", self.button.text())
++        self.assertEqual(dot_color(self.button), DesignCheckGui._COLORS[DesignCheck.ERROR])
++        DesignCheckGui.indicator.update_from(self.counts(e=1))
++        self.assertNotIn("Excluded", self.button.text())
++
++
++class PanelTest(unittest.TestCase):
++    def setUp(self):
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheckGui.indicator.install()
++        self.doc = App.newDocument("DesignCheckPanel")
++        self.doc.UndoMode = 1
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        self.post = box(self.doc, "Post", 40, 40, 5, l=10, w=10, h=40)
++        self.doc.recompute()
++        DesignCheck.allow_overlap(self.doc.Base, self.post)
++        DesignCheckGui.check_dock.show()
++        self.panel = DesignCheckGui.check_dock.panel
++        self.assertTrue(wait_for(lambda: self.panel._steps is None))
++
++    def tearDown(self):
++        DesignCheckGui.check_dock.hide()
++        App.closeDocument(self.doc.Name)
++
++    def excluded_rows(self):
++        return [k for k, (_, out) in enumerate(self.panel.rows) if out]
++
++    def test_excluded_listed_greyed_and_restored(self):
++        p = self.panel
++        self.assertEqual(len(self.excluded_rows()), 1)
++        head = p.head.text()
++        self.assertIn("No active problems.", head)
++        self.assertIn("Excluded: 1", head)
++        item = p.tree.topLevelItem(self.excluded_rows()[0])
++        self.assertTrue(item.text(0).startswith("Excluded"))
++        self.assertEqual(item.foreground(1).color().name(), DesignCheckGui.EXCLUDED_TEXT)
++        self.assertIn("DesignCheckOverlapOK", item.text(1))
++        self.assertTrue(p.restore_all_btn.isEnabled())
++        # picked: shown in 3D as the others (the parts selected), Restore exclusion on, Ignore off
++        p.tree.setCurrentItem(item)
++        self.assertEqual(sorted(o.Name for o in Gui.Selection.getSelection()), ["Base", "Post"])
++        self.assertTrue(p.restore_btn.isEnabled())
++        self.assertFalse(p.ignore_btn.isEnabled())
++        self.assertFalse(p.fix_btn.isEnabled())
++        p.on_restore()
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        self.assertEqual(self.excluded_rows(), [])
++        self.assertIn(["Base", "Post"], [sorted(i.objects) for i in p.issues if i.rule == "interference"])
++        self.assertEqual(self.post.DesignCheckOverlapOK, [])
++        self.assertIn("Restore a design check exclusion", self.doc.UndoNames[0])
++        self.doc.undo()  # one step brings the exclusion back
++        self.assertEqual(self.post.DesignCheckOverlapOK, ["Base"])
++        p.refresh()
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        p.on_restore_all()
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        self.assertEqual(self.excluded_rows(), [])
++        self.assertIn("Restore all design check exclusions", self.doc.UndoNames[0])
++
++    def test_tooltips_say_the_file(self):
++        p = self.panel
++        for b in (p.ignore_btn, p.restore_btn, p.restore_all_btn):
++            self.assertIn("file", b.toolTip())
++        self.assertTrue(p.help_btn.toolTip())
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

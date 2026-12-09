@@ -13,6 +13,77 @@
 重さはエラー・警告・情報の 3 つ。右下のボタンに結果が常に出ます。押すと一覧が開き、行を選ぶと
 その部品を選んで画面を寄せ、場所に赤い印が出ます。
 
+## 重なりチェック → 修正 → 再チェック
+
+そのまま貼って使える流れです（`model.FCStd` を自分のファイルに読み替えてください）。出力は JSON です（`--json` は要りません）。
+
+```
+# 1. 重なりを調べ、結果を残す（標準出力には件数の 1 行と、部品の組ごとの表）
+FreeCADCmd model.FCStd --design-check interference --design-check-out check1.json
+
+# 2. どこが重なっているかを絵で見る（重なった体積だけ赤、ほかの部品は薄く）
+FreeCADCmd model.FCStd --render overlaps.png --view iso --highlight-interference
+
+# 3. モデルを直して保存したら、前回と比べる（直った・新しい・残っている）
+FreeCADCmd model.FCStd --design-check interference --compare check1.json --design-check-out check2.json
+```
+
+件数の行の例: `0 overlaps (12 exclusions hide 83 overlaps, 4,500 mm³)`。
+**除外が隠している件数と体積**が必ず付きます。0 件でも、除外で隠れているなら安心しないでください。
+
+部品の組ごとの表（件数・体積の合計・場所の箱）は、`--design-check-out` を付けたときは標準出力、
+付けないとき（JSON が標準出力）は標準エラーに出ます。JSON では:
+
+| キー | 中身 |
+|---|---|
+| `interferences[].bbox`（all では `issues[].bbox`） | 重なりそのものの外形 `[xmin, ymin, zmin, xmax, ymax, zmax]` |
+| `groups` | 部品の組ごと（`B10_3` は `B10` にまとめる）: `parts`・`count`・`volume`・`bbox`・`center` |
+| `hidden` / `hidden_groups` | 除外が隠している件数・体積と、その組ごとの表 |
+| `allowed` | 許したもの: ねじのかかり（`kind: thread`、長さ `length`）と、範囲の中の重なり（`kind: region`） |
+| `compare` | `--compare` のとき: `fixed`・`new`・`still`（前回と今回の体積） |
+
+## 範囲を決めて許す（組全体を除外しない）
+
+組全体の除外（`set_allowed_pairs`、`DesignCheckOverlapOK`、`--ignore-pairs` の「A, B」）は、
+その組の重なりを**全部**隠します。ねじのために「ねじ × モーター」を除外したら、
+ねじの頭がモーターに 22 mm 食い込んでいるのも見えなくなった、という報告がありました（試作で使ったときの報告）。
+
+重なってよい場所だけを、円柱か箱で許してください。**範囲の外の重なりは干渉として出ます。**
+
+```python
+import DesignCheck
+doc = App.ActiveDocument
+# ねじの軸（呼び径 5、点 (30, 0, -12.5) から +Z へ 12 mm）の中だけ許す
+DesignCheck.allow_overlap_in(doc, "Screw*", "Motor", cylinder=((30, 0, -12.5), (0, 0, 1), 5, 12))
+# 箱で許す
+DesignCheck.allow_overlap_in(doc, "Belt", "Pulley", box=(0, 0, 0, 40, 20, 10), note="歯の簡略形状")
+DesignCheck.allowed_regions(doc)          # 一覧
+DesignCheck.remove_allowed_region(doc, DesignCheck.allowed_regions(doc)[0])   # 取り消し
+```
+
+`--ignore-pairs` のファイルでは、行の後ろに `|` と範囲を書きます（その実行だけ）。
+
+```
+Screw*, Motor | cylinder 30 0 -12.5  0 0 1  5 12     # 点 x y z、向き x y z、直径、長さ
+Belt, Pulley  | box 0 0 0 40 20 10                   # 最小の角 x y z、最大の角 x y z
+```
+
+画面では、重なりの行を選んで「**この範囲だけ許す**」。重なりを囲む円柱の面（ねじの軸・穴）が見つかれば円柱、
+無ければ重なりの箱が入った状態で開きます。除外中の重なりから開くと「組全体の除外を戻す」も選べます。
+記録は文書の `DesignCheckAllowedRegions` で、許した分は一覧に「範囲を決めて許した重なり」として出ます
+（その行の「除外を戻す」で取り消し）。古い版の FreeCAD でもファイルはそのまま開けます（範囲は使われません）。
+
+## ねじのかかりは自動で許す
+
+ねじ・ボルトの軸が、相手の部品の**穴**（呼び径より少し小さい下穴）の中で重なる分は、除外しなくても許します。
+一覧には「**ねじのかかり**」として長さが出ます（短すぎれば「ねじのかかりが短い」の警告）。
+
+- ねじかどうかは、締結部品の情報（「ねじを置く」の `FastenerKind`・`FastenerShank*`、部品棚、Fasteners）を最初に見て、
+  無ければ軸＋頭の形、ラベルや部品の種類（screw・bolt・ねじ・ボルト・`M5x12` など）で判断します。
+  「ねじを置く」で置いたねじは、軸の位置・向き・長さ・呼び径をその情報から取ります。ナット・座金は「ねじ」とみなしません。
+- 許すのは「軸の円柱（呼び径）× 穴と軸が重なる長さ」の中だけです。**頭や座面が相手に食い込んだ分は干渉**です。
+- 穴が無い（開け忘れた）、穴が細すぎる、ねじと判断できない — どれも干渉として出します。
+
 ## 除外とは
 
 「わざと」重ねている部品（ロープとアイボルト、溶接した部材など）を、問題として数えないようにすることです。
@@ -23,6 +94,7 @@
 | 物のプロパティ `DesignCheckIgnore` | その物の、ある規則の指摘 | 一覧の「この指摘を除外」（重なり以外） |
 | 部品のプロパティ `DesignCheckOverlapOK` | 2 つの部品の重なり | 重なりの「この指摘を除外」、`DesignCheck.allow_overlap(a, b)` |
 | 文書の `DesignCheckAllowedPairs` | 一覧の行に当てはまる組の重なり（`*` `?` が使える） | `DesignCheck.set_allowed_pairs(doc, "A, B")` |
+| 文書の `DesignCheckAllowedRegions` | 範囲（円柱・箱）の中の重なりだけ | 「この範囲だけ許す」、`DesignCheck.allow_overlap_in(doc, a, b, cylinder=...)` |
 
 コマンドラインの `--ignore-pairs pairs.txt` は、その実行だけの除外です（ファイルには残りません）。
 
@@ -34,7 +106,8 @@
 - 除外が 1 つでもあると、右下のボタンは緑の「検査: OK」にならず、灰色の「**検査: OK（除外 3）**」になります。
   エラー・警告があるときは「… · 除外 3」が付きます。ボタンに指を置くと、何件除外しているかと見直し方が出ます。
 - 一覧では、除外した指摘が最後に**灰色で「除外中」**として出ます。見出しに「問題: N 件」と「除外中: N 件」。
-- 保存したときにも、除外があれば件数を 1 行で知らせます。
+- ボタンと一覧の見出しには、**除外が隠している重なりの件数と体積**も出ます（例: 「除外が隠す重なり 83 件・4,500 mm³」）。
+- 保存したときにも、除外があれば件数と、隠している件数・体積を知らせます。
 
 ## 見直し方・戻し方
 

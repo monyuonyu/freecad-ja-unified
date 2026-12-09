@@ -1,0 +1,435 @@
+From cd9501b9e26d7a670ba9368a7ed949b52e03a724 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:16:11 +0900
+Subject: [PATCH 816/817] DesignCheckGui: "This region only" on an overlap;
+ what the exclusions hide on the button and in the list
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- The list: "This region only" (この範囲だけ許す) on an overlap, also an
+  excluded one, opens the region filled in from the overlap (a round face
+  around it, else its box), a cylinder or a box; from an excluded pair it
+  takes back the pair's exclusion too. One undo step. An overlap allowed in
+  a region is a line of its own; Restore exclusion takes it back.
+- The status button, its tooltip, the heading of the list and the note on
+  save say the overlaps the exclusions hide and their volume, and suggest
+  the region for a pair excluded as a whole. The heading says the thread
+  engagements and the regions allowed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheckGui.py     | 213 +++++++++++++++++++++++++-
+ src/Mod/Unified/TestDesignCheckGui.py | 106 +++++++++++++
+ 2 files changed, 312 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index f1f5067db..2f9fa0615 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -96,12 +96,145 @@ def _summary_text(sm):
+ 
+ 
+ def _counts(issues):
+-    """The counts for the status button: summary() and "excluded" """
++    """The counts for the status button: summary(), "excluded" and what the exclusions hide
++    ("hidden": hidden_totals)"""
+     sm = dict(DesignCheck.summary(issues))
+     sm["excluded"] = len(getattr(issues, "excluded", ()) or ())
++    hidden = getattr(issues, "hidden", None)
++    if hidden:
++        sm["hidden"] = hidden
+     return sm
+ 
+ 
++def hidden_line(hidden):
++    """"Exclusions hide 83 overlaps, 4,500 mm³" for the button, the list and the tooltip"""
++    if not hidden or not hidden.get("overlaps"):
++        return ""
++    return translate("DesignCheck", "exclusions hide {0} overlaps, {1} mm³").format(
++        hidden["overlaps"], DesignCheck.volume_text(hidden["volume"]))
++
++
++class RegionDialog(QtWidgets.QDialog):
++    """「この範囲だけ許す」: the region where the two parts may overlap, a cylinder or a box, filled in
++    from the overlap (a round face around it, else its box). Only the overlap inside is allowed"""
++
++    def __init__(self, doc, issue, parent=None):
++        super().__init__(parent or Gui.getMainWindow())
++        self.doc, self.issue = doc, issue
++        self.setWindowTitle(translate("DesignCheck", "Allow the overlap in this region only"))
++        lay = QtWidgets.QVBoxLayout(self)
++        a, b = (doc.getObject(n) for n in issue.objects)
++        intro = QtWidgets.QLabel(translate(
++            "DesignCheck", "{0} and {1} may overlap only inside this region; what overlaps outside it is "
++            "still reported. Filled in from the overlap: a round face around it (a shank, a hole) or its box. "
++            "Kept in the file (DesignCheckAllowedRegions).").format(a.Label if a else "?", b.Label if b else "?"))
++        intro.setWordWrap(True)
++        lay.addWidget(intro)
++        self.kind = QtWidgets.QComboBox()
++        self.kind.addItem(translate("DesignCheck", "Cylinder"), "cylinder")
++        self.kind.addItem(translate("DesignCheck", "Box"), "box")
++        lay.addWidget(self.kind)
++        form = QtWidgets.QFormLayout()
++        self.fields = {}
++        for key, text in (("point", translate("DesignCheck", "Point on the axis (x, y, z)")),
++                          ("direction", translate("DesignCheck", "Direction (x, y, z)")),
++                          ("diameter", translate("DesignCheck", "Diameter (mm)")),
++                          ("length", translate("DesignCheck", "Length (mm)")),
++                          ("min", translate("DesignCheck", "Lowest corner (x, y, z)")),
++                          ("max", translate("DesignCheck", "Highest corner (x, y, z)"))):  # fmt: skip
++            edit = QtWidgets.QLineEdit()
++            self.fields[key] = edit
++            form.addRow(text, edit)
++        lay.addLayout(form)
++        self.form = form
++        self.unexclude = QtWidgets.QCheckBox(translate("DesignCheck", "Take back the exclusion of the whole pair"))
++        self.unexclude.setToolTip(translate("DesignCheck", "While the whole pair is excluded, the overlap outside "
++                                                           "the region stays hidden"))
++        self.unexclude.setChecked(True)
++        self.unexclude.setVisible(bool(issue.excluded))
++        lay.addWidget(self.unexclude)
++        self.error = QtWidgets.QLabel()
++        self.error.setStyleSheet("color: #d9534f;")
++        self.error.hide()
++        lay.addWidget(self.error)
++        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
++        buttons.accepted.connect(self.accept)
++        buttons.rejected.connect(self.reject)
++        lay.addWidget(buttons)
++        self.kind.currentIndexChanged.connect(self._kind_changed)
++        try:
++            region = DesignCheck.suggest_region(doc, issue)
++        except Exception:
++            region = None
++        self.fill(region)
++
++    @staticmethod
++    def _xyz(v):
++        return ", ".join(DesignCheck._g(x) for x in v)
++
++    def fill(self, region):
++        bbox = self.issue.bbox
++        if region is not None and "box" in region:
++            bbox = region["box"]
++        if bbox:
++            self.fields["min"].setText(self._xyz(bbox[:3]))
++            self.fields["max"].setText(self._xyz(bbox[3:]))
++        if region is not None and "cylinder" in region:
++            c = region["cylinder"]
++            for k in ("point", "direction"):
++                self.fields[k].setText(self._xyz(c[k]))
++            self.fields["diameter"].setText(DesignCheck._g(c["diameter"]))
++            self.fields["length"].setText(DesignCheck._g(c["length"]))
++        self.kind.setCurrentIndex(0 if region is not None and "cylinder" in region else 1)
++        self._kind_changed()
++
++    def _kind_changed(self):
++        cyl = self.kind.currentData() == "cylinder"
++        for k, edit in self.fields.items():
++            show = (k in ("point", "direction", "diameter", "length")) == cyl
++            edit.setVisible(show)
++            self.form.labelForField(edit).setVisible(show)
++
++    def region(self):
++        """The region of the fields (make_region); ValueError when a field is not numbers"""
++        def nums(key, n):
++            words = self.fields[key].text().replace(",", " ").split()
++            try:
++                v = [float(w) for w in words]
++            except ValueError:
++                v = []
++            if len(v) != n:
++                raise ValueError(translate("DesignCheck", "{0} numbers are needed: {1}").format(
++                    n, self.form.labelForField(self.fields[key]).text()))
++            return v
++        if self.kind.currentData() == "cylinder":
++            return DesignCheck.make_region(cylinder=(nums("point", 3), nums("direction", 3), nums("diameter", 1)[0],
++                                                     nums("length", 1)[0]))  # fmt: skip
++        return DesignCheck.make_region(box=nums("min", 3) + nums("max", 3))
++
++    def apply(self):
++        """Keep the region in the file (one undo step). Returns the entry"""
++        region = self.region()
++        a, b = (self.doc.getObject(n) for n in self.issue.objects)
++        self.doc.openTransaction(translate("DesignCheck", "Allow an overlap in a region"))
++        try:
++            if self.issue.excluded and self.unexclude.isChecked():
++                DesignCheck.unignore(self.doc, self.issue)
++            entry = DesignCheck.allow_overlap_in(self.doc, a, b, **region)
++        finally:
++            self.doc.commitTransaction()
++        return entry
++
++    def accept(self):
++        try:
++            self.apply()
++        except ValueError as e:
++            self.error.setText(str(e))
++            self.error.show()
++            return
++        super().accept()
++
++
+ class Marker:
+     """問題の場所の赤い印（画面の中だけ。文書にも元に戻す一覧にも残らない）"""
+ 
+@@ -305,6 +438,15 @@ class Panel:
+         self.ignore_btn.setEnabled(False)
+         self.ignore_btn.clicked.connect(self.on_ignore)
+         row.addWidget(self.ignore_btn)
++        self.region_btn = QtWidgets.QPushButton(translate("DesignCheck", "This region only"))
++        self.region_btn.setToolTip(translate("DesignCheck",
++            "Allow the selected overlap only inside a region, a cylinder or a box, filled in from the overlap "
++            "(a round face around it, else its box). What overlaps outside it is still reported: excluding the "
++            "whole pair hides its real clashes too, a screw head in a motor. Kept in the file "
++            "(DesignCheckAllowedRegions); Restore exclusion on its line takes it back."))
++        self.region_btn.setEnabled(False)
++        self.region_btn.clicked.connect(self.on_region)
++        row.addWidget(self.region_btn)
+         self.again_btn = QtWidgets.QPushButton(translate("DesignCheck", "Check again"))
+         self.again_btn.clicked.connect(self.refresh)
+         row.addWidget(self.again_btn)
+@@ -388,7 +530,7 @@ class Panel:
+     def _set_busy(self, busy):
+         self.busy_box.setVisible(busy)
+         for w in (self.fix_btn, self.fix_all_btn, self.ignore_btn, self.ai_btn, self.again_btn,
+-                  self.restore_btn, self.restore_all_btn):
++                  self.restore_btn, self.restore_all_btn, self.region_btn):
+             w.setEnabled(not busy and w in (self.again_btn,))
+         if not busy:
+             self.restore_all_btn.setEnabled(bool(self.issues.excluded))
+@@ -451,6 +593,24 @@ class Panel:
+         if excluded:
+             lines.append(translate("DesignCheck", "Excluded: {0} (marked as intended, greyed at the end of the list; "
+                                                   "review them before you call the model finished)").format(len(excluded)))
++        hidden = getattr(issues, "hidden", None) or {}
++        if hidden.get("overlaps"):
++            lines.append(translate("DesignCheck", "The exclusions hide {0} overlaps, {1} mm³ in all.").format(
++                hidden["overlaps"], DesignCheck.volume_text(hidden["volume"])))
++            if hidden.get("pairwide"):
++                lines.append(translate("DesignCheck", "An exclusion of a whole pair hides every overlap of the pair, "
++                                                      "a screw head in a part as well: pick an excluded overlap and "
++                                                      "use This region only."))
++        allowed = list(getattr(issues, "allowed", ()) or ())
++        if allowed:
++            threads = [x for x in allowed if x["kind"] == "thread"]
++            regions = [x for x in allowed if x["kind"] == "region"]
++            if threads:
++                lines.append(translate("DesignCheck", "Thread engagement allowed: {0} screws ({1} mm).").format(
++                    len(threads), DesignCheck._lengths_text([x["length"] for x in threads])))
++            if regions:
++                lines.append(translate("DesignCheck", "Allowed inside their regions: {0} overlaps, {1} mm³.").format(
++                    len(regions), DesignCheck.volume_text(sum(x["volume"] for x in regions))))
+         if getattr(issues, "one_items", 0):
+             lines.append(translate("DesignCheck", "One-item containers: {0} (their parts are not checked against "
+                                                   "each other; a modelling choice, not an exclusion)").format(
+@@ -462,7 +622,8 @@ class Panel:
+         self.ignore_btn.setEnabled(False)
+         self.ai_btn.setEnabled(False)
+         self.restore_btn.setEnabled(False)
+-        self.restore_all_btn.setEnabled(bool(excluded))
++        self.region_btn.setEnabled(False)
++        self.restore_all_btn.setEnabled(bool(excluded) or any(i.region for i in self.issues))
+ 
+     def _selected(self):
+         """(issue, excluded) of the selected line, or (None, False)"""
+@@ -480,13 +641,39 @@ class Panel:
+         self.fix_btn.setEnabled(issue.fix is not None and not out)
+         self.fix_btn.setToolTip(translate("DesignCheck", DesignCheck.FIXES[issue.fix][0]) if issue.fix else "")
+         self.ignore_btn.setEnabled(not out)
++        self.region_btn.setEnabled(issue.rule == "interference" and len(issue.objects) == 2)
+         # an exclusion given only for this run (--ignore-pairs) is not in the model to take back
+-        self.restore_btn.setEnabled(out and (issue.excluded or (None,))[0] != "--ignore-pairs")
++        self.restore_btn.setEnabled((out and (issue.excluded or (None,))[0] != "--ignore-pairs")
++                                    or (issue.region is not None and issue.region[0] == DesignCheck.REGIONS_META))
+         self.ai_btn.setEnabled(not out and Gui.Command.get("Unified_AIChat") is not None)
+ 
++    def on_region(self):
++        issue, out = self._selected()
++        if issue is None or issue.rule != "interference":
++            return
++        box = RegionDialog(self.doc, issue, self.form)
++        self.region_dialog = box  # for the tests
++        if box.exec() == QtWidgets.QDialog.Accepted:
++            marker.clear()
++            self.refresh()
++            self._report([translate("DesignCheck", "Allowed only inside the region; outside it the overlap is "
++                                                   "still checked.")])
++
+     def on_restore(self):
+         issue, out = self._selected()
+-        if issue is None or not out:
++        if issue is None:
++            return
++        if not out and issue.region is not None:
++            where = issue.region[0]
++            self.doc.openTransaction(translate("DesignCheck", "Restore a design check exclusion"))
++            DesignCheck.unignore(self.doc, issue)
++            self.doc.commitTransaction()
++            marker.clear()
++            self.refresh()
++            self._report([translate("DesignCheck", "Exclusion taken back from {0}.").format(
++                translate("DesignCheck", DesignCheck.STORED_WORDS[where]))])
++            return
++        if not out:
+             return
+         what = where_text(issue)
+         self.doc.openTransaction(translate("DesignCheck", "Restore a design check exclusion"))
+@@ -789,6 +976,9 @@ class Indicator:
+         # exclusions are said on every save, in one line: never a silent save over excluded problems
+         out = translate("DesignCheck", " {0} problems are excluded as intended (greyed at the end of the "
+                                        "list).").format(n_out) if n_out else ""
++        hidden = hidden_line(getattr(issues, "hidden", None))
++        if hidden:
++            out += " " + translate("DesignCheck", "The {0}.").format(hidden)
+         if not overlaps:
+             if n_out:
+                 App.Console.PrintWarning(translate("DesignCheck", "Saved. No overlaps found.") + out + "\n")
+@@ -819,16 +1009,25 @@ class Indicator:
+                 "{0} problems are excluded as intended and not counted here. The exclusions are kept in the "
+                 "file. In the list they are at the end, greyed and marked Excluded; Restore exclusion brings "
+                 "one back. The final check: --design-check --no-ignore on the command line.").format(n_out)
++        hidden = hidden_line(sm.get("hidden"))
++        if hidden:
++            tip += "\n" + translate("DesignCheck", "The {0}.").format(hidden)
++            if sm["hidden"].get("pairwide"):
++                tip += " " + translate("DesignCheck", "An exclusion of a whole pair hides every overlap of the pair, "
++                                                      "a screw head in a part as well: pick an excluded overlap and "
++                                                      "use This region only.")
+         self.button.setToolTip(tip)
+         worst = DesignCheck.ERROR if sm[DesignCheck.ERROR] else DesignCheck.WARNING if sm[DesignCheck.WARNING] else None
+         self.button.setIcon(_dot(_COLORS[worst] if worst else EXCLUDED_COLOR if n_out else OK_COLOR))
+         if worst is None and n_out:
+-            self.button.setText(translate("DesignCheck", "Check: OK ({0} excluded)").format(n_out))
++            self.button.setText(translate("DesignCheck", "Check: OK ({0} excluded)").format(n_out)
++                                + (" · " + hidden if hidden else ""))
+         elif worst is None:
+             self.button.setText(translate("DesignCheck", "Check: OK"))
+         else:
+             self.button.setText(translate("DesignCheck", "Check: ") + _summary_text(sm)
+-                                + (" · " + excluded_count_text(n_out) if n_out else ""))
++                                + (" · " + excluded_count_text(n_out) if n_out else "")
++                                + (" · " + hidden if hidden else ""))
+         self.button.setProperty("excluded", n_out)
+         self.button.show()
+ 
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 83f7dfc4e..bf3c9b324 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -128,5 +128,111 @@ class PanelTest(unittest.TestCase):
+         self.assertTrue(p.help_btn.toolTip())
+ 
+ 
++class RegionTest(unittest.TestCase):
++    """「この範囲だけ許す」 and what the exclusions hide, on the button and in the list (2026-12-09)"""
++
++    def setUp(self):
++        import Part
++
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._DETAIL_CACHE.clear()
++        DesignCheckGui.indicator.install()
++        self.doc = App.newDocument("DesignCheckRegion")
++        self.doc.UndoMode = 1
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        # a 6 mm pin through the base and a foot 2 mm into it
++        self.post = self.doc.addObject("Part::Feature", "Post")
++        self.post.Shape = Part.makeCylinder(3, 40, App.Vector(20, 20, -5)).fuse(
++            Part.makeBox(10, 10, 4, App.Vector(60, 60, 8)))
++        self.doc.recompute()
++        DesignCheckGui.check_dock.show()
++        self.panel = DesignCheckGui.check_dock.panel
++        self.assertTrue(wait_for(lambda: self.panel._steps is None))
++
++    def tearDown(self):
++        DesignCheckGui.check_dock.hide()
++        App.closeDocument(self.doc.Name)
++
++    def row(self, rule, excluded=False):
++        for k, (i, out) in enumerate(self.panel.rows):
++            if i.rule == rule and out == excluded:
++                return k, i
++        return None, None
++
++    def test_this_region_only(self):
++        p = self.panel
++        k, issue = self.row("interference")
++        self.assertIsNotNone(issue)
++        self.assertEqual(len(issue.bbox), 6)
++        p.tree.setCurrentItem(p.tree.topLevelItem(k))
++        self.assertTrue(p.region_btn.isEnabled())
++        self.assertIn("file", p.region_btn.toolTip())
++        box_ = DesignCheckGui.RegionDialog(self.doc, issue)
++        # the overlap is a pin and a foot: no round face holds both, so its box
++        self.assertEqual(box_.kind.currentData(), "box")
++        self.assertEqual([float(v) for v in box_.fields["min"].text().split(",")][2], -0.01)
++        # the pin only: a cylinder given by hand
++        box_.kind.setCurrentIndex(0)
++        box_.fields["point"].setText("20, 20, -5")
++        box_.fields["direction"].setText("0 0 1")
++        box_.fields["diameter"].setText("6.2")
++        box_.fields["length"].setText("40")
++        box_.apply()
++        self.assertIn("Allow an overlap in a region", self.doc.UndoNames[0])
++        self.assertEqual(len(DesignCheck.allowed_regions(self.doc)), 1)
++        p.refresh()
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        k, issue = self.row("interference")
++        self.assertAlmostEqual(issue.volume, 200, places=2)  # the foot is still there
++        k, allowed = self.row("overlap_allowed")
++        self.assertIsNotNone(allowed)
++        self.assertIn("Allowed inside their regions: 1 overlaps", p.head.text())
++        # taken back from its line
++        p.tree.setCurrentItem(p.tree.topLevelItem(k))
++        self.assertTrue(p.restore_btn.isEnabled())
++        p.on_restore()
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        self.assertEqual(DesignCheck.allowed_regions(self.doc), [])
++        # a wrong field is said, nothing kept
++        box_ = DesignCheckGui.RegionDialog(self.doc, self.row("interference")[1])
++        box_.kind.setCurrentIndex(0)
++        box_.fields["diameter"].setText("x")
++        box_.accept()
++        self.assertTrue(box_.error.isVisible() or box_.error.text())
++        self.assertEqual(DesignCheck.allowed_regions(self.doc), [])
++
++    def test_from_an_excluded_pair(self):
++        p = self.panel
++        DesignCheck.allow_overlap(self.doc.Base, self.post)
++        p.refresh()
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        self.assertIn("The exclusions hide 1 overlaps", p.head.text())
++        self.assertIn("This region only", p.head.text())
++        k, issue = self.row("interference", excluded=True)
++        p.tree.setCurrentItem(p.tree.topLevelItem(k))
++        self.assertTrue(p.region_btn.isEnabled())
++        box_ = DesignCheckGui.RegionDialog(self.doc, issue)
++        self.assertTrue(box_.unexclude.isChecked())
++        box_.kind.setCurrentIndex(1)
++        box_.fields["min"].setText("15 15 -5")
++        box_.fields["max"].setText("25 25 10")
++        box_.apply()
++        self.assertEqual(self.post.DesignCheckOverlapOK, [])  # the whole pair is no longer excluded
++        p.refresh()
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        self.assertEqual(self.row("interference", excluded=True), (None, None))
++        self.assertAlmostEqual(self.row("interference")[1].volume, 200, places=2)
++
++    def test_the_button_says_what_is_hidden(self):
++        b = DesignCheckGui.indicator.button
++        DesignCheckGui.indicator.update_from({DesignCheck.ERROR: 0, DesignCheck.WARNING: 0, DesignCheck.INFO: 0,
++                                              "excluded": 12, "hidden": {"overlaps": 83, "volume": 4500.0,
++                                                                         "pairwide": 83, "exclusions": 12,
++                                                                         "issues": 83}})  # fmt: skip
++        self.assertEqual(b.text(), "Check: OK (12 excluded) · exclusions hide 83 overlaps, 4,500 mm³")
++        self.assertIn("This region only", b.toolTip())
++        self.assertEqual(dot_color(b), DesignCheckGui.EXCLUDED_COLOR)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

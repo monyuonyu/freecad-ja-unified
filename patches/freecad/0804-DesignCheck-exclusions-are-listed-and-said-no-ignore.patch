@@ -1,0 +1,744 @@
+From 2b79bc46c043001bfb5ee6f9797534e6d1fb5fe3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 19:43:40 +0900
+Subject: [PATCH 804/817] DesignCheck: exclusions are listed and said,
+ --no-ignore for the final check
+
+Overlaps excluded during the design stayed in effect to the end and the check
+said OK: the model was taken as finished with overlaps in it (2026-12-09).
+
+- Pairs allowed to overlap (the parts' DesignCheckOverlapOK, the document's
+  DesignCheckAllowedPairs, --ignore-pairs) are measured now; what they exclude
+  is kept in Issues.excluded with where it is stored (Issue.excluded), not
+  dropped unseen. Issues.ignored is the number of excluded issues (it counted
+  the allowed pairs whose boxes met, overlapping or not).
+- unignore() / unignore_all() take exclusions back out of the file.
+- --design-check: "ignored" in the JSON (rule, objects, stored, pattern),
+  "one_items", "no_ignore", and a line with the excluded count (stderr when the
+  JSON is on stdout). Excluded issues do not fail --strict.
+- --no-ignore: checked as if nothing were excluded. --help has a section on the
+  design check (rules, options, the pairs file, where exclusions are kept, the
+  final check), in Japanese under a Japanese locale.
+- The check on save says the excluded count in one line.
+
+test_pairs_ignored_are_not_measured expected the old behaviour (an allowed
+pair never measured, so never seen); it is now
+test_pairs_ignored_are_measured_and_listed_as_excluded.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp            |  85 ++++++++++-
+ src/Mod/Unified/CheckOnSave.py     |   8 +-
+ src/Mod/Unified/DesignCheck.py     | 219 ++++++++++++++++++++++++-----
+ src/Mod/Unified/TestDesignCheck.py | 138 ++++++++++++++++--
+ 4 files changed, 401 insertions(+), 49 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index ff59f8f07..d7357fd01 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2528,6 +2528,80 @@ std::string nearestOption(const std::string& name, const boost::program_options:
+     return best;
+ }
+ 
++// The section of --help on the design check. In Japanese when the locale is Japanese (LC_ALL,
++// LC_MESSAGES, LANG, as gettext reads them): --help is printed before the preferences and the Qt
++// translations are loaded, so it cannot go through the .ts files
++static bool helpInJapanese()
++{
++    for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
++        const char* value = std::getenv(name);
++        if (value && *value) {
++            return std::string(value).rfind("ja", 0) == 0;
++        }
++    }
++    return false;
++}
++
++static std::string designCheckHelp(const std::string& prog)
++{
++    std::stringstream str;
++    if (helpInJapanese()) {
++        str << "設計の検査（--design-check）:\n"
++               "  開いた .FCStd を、基板の DRC のように規則で一括して調べ、指摘を JSON で出します。\n"
++               "  調べること: 部品の重なり（interference）、重なりを調べられなかった組（interference_unchecked）、\n"
++               "  浮いている部品（floating）、ねじのかかりが短い（thread_short）、ファイルから読めなかった形\n"
++               "  （shape_not_loaded）、失敗した手順（feature_error）、空のボディ・使われない手順、壊れた形・分かれた形・\n"
++               "  立体でない形・とても短い辺、スケッチの拘束の矛盾・重複・不正・自由度、図面の寸法・ビュー、\n"
++               "  成り立たないジョイント。重さはエラー / 警告 / 情報。\n"
++               "  --design-check [all|interference|sweep]  調べるもの（既定は all。カンマで複数: interference,sweep）\n"
++               "  --design-check-out report.json  JSON をこのファイルに書き、標準出力には件数の 1 行\n"
++               "  --strict      警告でも終了コード 1。除外したものは --no-ignore を付けない限り失敗にしない\n"
++               "  --ignore-pairs pairs.txt  わざと重ねている組（この実行だけ）。1 行に 1 組「A, B」（タブ区切りも可）。\n"
++               "                ラベルか名前、部品の入ったグループ・Part の名前でもよい。* と ? が使える。# から後は注釈\n"
++               "  --no-ignore   除外を一切効かせずに調べる（出荷前の最終確認に）\n"
++               "  除外（わざととして外したもの）の記録の場所:\n"
++               "    - 物のプロパティ DesignCheckIgnore: その物で無視する規則（画面の「この指摘を除外」）\n"
++               "    - 部品のプロパティ DesignCheckOverlapOK: 重なってよい相手（重なりの「この指摘を除外」、\n"
++               "      DesignCheck.allow_overlap）\n"
++               "    - 文書の DesignCheckAllowedPairs: 重なってよい組の一覧（DesignCheck.set_allowed_pairs）\n"
++               "    除外した指摘は JSON の \"ignored\"（規則・物・記録の場所 stored）に載り、件数を 1 行で出します。\n"
++               "    「ひとつの物」の入れ物（DesignCheckOneItem）は作り方の選択で除外ではなく、中の部品どうしは\n"
++               "    --no-ignore でも調べません（JSON の \"one_items\"）。\n"
++               "  出荷前の最終確認の例:\n"
++               "    " << prog << " model.FCStd --design-check --no-ignore --strict --design-check-out final.json\n\n";
++    }
++    else {
++        str << "The design check (--design-check):\n"
++               "  Checks the open .FCStd by rules, like the design rule check of a circuit board tool, and\n"
++               "  writes the issues as JSON. It finds: overlapping parts (interference), pairs whose overlap\n"
++               "  could not be measured (interference_unchecked), floating parts (floating), screws held by too\n"
++               "  short a thread (thread_short), shapes not read from the file (shape_not_loaded), failed steps\n"
++               "  (feature_error), empty bodies and unused steps, broken, split or non-solid shapes and very\n"
++               "  short edges, conflicting, redundant, malformed or free sketch constraints, drawing dimensions\n"
++               "  and views that lost their geometry, joints that do not hold. Severities: error, warning, info.\n"
++               "  --design-check [all|interference|sweep]  what to check (default all; several: interference,sweep)\n"
++               "  --design-check-out report.json  the JSON in this file; a line with the counts on stdout\n"
++               "  --strict      exit code 1 on a warning too; what is excluded does not fail unless --no-ignore\n"
++               "  --ignore-pairs pairs.txt  pairs overlapping on purpose, for this run: one pair a line \"A, B\"\n"
++               "                (or a tab between); labels or names, also of the groups and parts they are in;\n"
++               "                * and ? match any characters; # begins a comment\n"
++               "  --no-ignore   check as if nothing were excluded (the final check before a release)\n"
++               "  Where exclusions are kept:\n"
++               "    - the property DesignCheckIgnore of an object: rules ignored for it ('Ignore this one')\n"
++               "    - the property DesignCheckOverlapOK of a part: parts it may overlap ('Ignore this one' on\n"
++               "      an overlap, DesignCheck.allow_overlap)\n"
++               "    - DesignCheckAllowedPairs of the document: pairs allowed to overlap\n"
++               "      (DesignCheck.set_allowed_pairs)\n"
++               "    Excluded issues are listed in \"ignored\" of the JSON (rule, objects, where it is stored) and\n"
++               "    their count is said in one line. Containers marked as one item (DesignCheckOneItem) are a\n"
++               "    modelling choice, not an exclusion: their parts are not checked against each other, not\n"
++               "    even with --no-ignore (\"one_items\" in the JSON).\n"
++               "  The final check before a release:\n"
++               "    " << prog << " model.FCStd --design-check --no-ignore --strict --design-check-out final.json\n\n";
++    }
++    return str.str();
++}
++
+ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::program_options::variables_map& vm)
+ {
+     // Declare a group of options that will be
+@@ -2606,7 +2680,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     unified_checks.add_options()
+     ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlap check alone: overlaps, and parts floating or screws as 'all' says them), sweep (parts turned, --sweep); several with commas: interference,sweep")
+     ("design-check-out", boost::program_options::value<std::string>(), "With --design-check: write the JSON to this file instead of standard output (then a line with the counts on standard output)")
+-    ("strict", "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked)")
++    ("strict", "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked); what is excluded does not fail the run unless --no-ignore is given")
++    ("no-ignore", "With --design-check: check as if nothing were excluded (the rules ignored on objects, the pairs allowed to overlap kept in the file, --ignore-pairs): the final check before a release")
+     ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment)")
+     ("sweep", boost::program_options::value<std::string>(), "Turn parts and check their overlaps at each step (implies --design-check sweep): a JSON file {\"moving\": [\"Bar*\"], \"axis\": [px, py, pz, dx, dy, dz], \"from\": 0, \"to\": 80, \"step\": 5}; \"carry\": {\"from\": [\"Bolts\"], \"margin\": 3} also turns the solids of those parts whose centre is in the moving parts' box; {\"joint\": \"Revolute\", \"from\": 0, \"to\": 360, \"step\": 10} turns an assembly's revolute joint instead, the parts moving as the joints and formulas say")
+     ("no-check-on-save", "Do not check the overlaps of the parts when a document is saved (on by default: one line a pair on stderr)")
+@@ -2750,6 +2825,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  " << prog << " model.FCStd --render cut.png --section z=10       a section in each part's colour\n"
+                "  " << prog << " model.FCStd --design-check > report.json        check it (exit code 1 on an error)\n"
+                "  " << prog << " model.FCStd --design-check interference --ignore-pairs pairs.txt\n"
++               "  " << prog << " model.FCStd --design-check --no-ignore --strict   the final check: nothing excluded\n"
+                "  " << prog << " model.FCStd --export-web model.html             a 3D page for a browser\n"
+                "  " << prog << " model.FCStd --export-drawings sheet.pdf         the drawing pages as PDF\n"
+                "  " << prog << " model.FCStd --export-plates cut/               cutting drawings of the plates\n"
+@@ -2771,6 +2847,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  10  --check-update: a newer release is out\n"
+                "Errors are one line on standard error; the output (JSON, \"Wrote ...\") on standard output.\n\n";
+         str << visible << '\n';
++        str << designCheckHelp(prog);
+         str << "In scripts (freecad-plus; help(module) says more):\n"
+                "  DesignCheck.interference_report(doc)      overlaps as a dict: pairs, where, parts checked and not\n"
+                "  DesignCheck.set_allowed_pairs(doc, \"A, B\")  pairs overlapping on purpose, kept in the file\n"
+@@ -2947,7 +3024,11 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if (vm.contains("strict")) {
+         mConfig["DesignCheckStrict"] = "1";
+     }
+-    if ((vm.contains("strict") || vm.contains("design-check-out")) && !mConfig.contains("DesignCheck")) {
++    if (vm.contains("no-ignore")) {
++        mConfig["DesignCheckNoIgnore"] = "1";
++    }
++    if ((vm.contains("strict") || vm.contains("design-check-out") || vm.contains("no-ignore"))
++        && !mConfig.contains("DesignCheck")) {
+         mConfig["DesignCheck"] = "all";  // options of the check: they ask for it
+     }
+     if (vm.contains("with-2d")) {
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+index 1ac39a017..cb7efe744 100644
+--- a/src/Mod/Unified/CheckOnSave.py
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -9,8 +9,8 @@ The save itself is never stopped: the result is only said.
+   - Without (FreeCADCmd, freecadcmd scripts): checked at once; on standard error one line for the
+     count and one per pair:  design-check: 2 overlaps in model.FCStd / design-check:   A x B 12.5 mm3 at (x, y, z)
+ Pairs overlapping on purpose: DesignCheck.set_allowed_pairs(doc, ...) (kept in the file) or the
+-parts' own lists (DesignCheck.allow_overlap). Off: --no-check-on-save on the command line,
+-CheckOnSave.set_enabled(False) in a script (this run only), or the preference
++parts' own lists (DesignCheck.allow_overlap); what they exclude is said in one line. Off:
++--no-check-on-save on the command line, CheckOnSave.set_enabled(False) in a script (this run only), or the preference
+ BaseApp/Preferences/Mod/Unified/DesignCheck/CheckOnSave = false. The first report of a run says so.
+ """
+ 
+@@ -57,6 +57,10 @@ def report_lines(doc, filename, rep):
+         lines.append("design-check:   %s x %s %.1f mm3%s" % (f["a"], f["b"], f["volume"], at))
+     for s in rep["skipped"]:
+         lines.append("design-check:   not checked: %s (%s)" % (s["label"], s["why"]))
++    excluded = rep.get("ignored") or []
++    if excluded:  # never silent about what is excluded (2026-12-09)
++        lines.append("design-check:   %d excluded as intended, not counted (%s; --design-check --no-ignore "
++                     "checks them)" % (len(excluded), ", ".join(sorted({" x ".join(i["objects"]) for i in excluded}))))
+     global _hint_said
+     if not _hint_said:  # how to turn it off, once a run
+         _hint_said = True
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index bb2771721..2d4dc435e 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -113,6 +113,9 @@ class Issue:
+         self.location = location              # App.Vector（その場所に寄せるため）か None
+         self.fix = fix                        # 自動で直す方法（FIXES の名前）か None
+         self.volume = None                    # 干渉なら重なりの体積 [mm³]
++        # 除外されていれば (記録の場所, 組の型 (a, b) か None)。記録の場所は IGNORE_PROP（物の規則）、
++        # PAIRS_PROP（部品どうしの組）、PAIRS_META（文書の組の一覧）、"--ignore-pairs"（その実行だけ）
++        self.excluded = None
+ 
+     def as_dict(self, doc=None):
+         def label(n):
+@@ -993,10 +996,12 @@ def iter_interference(doc, issues, opt, shapes):
+         return ((fa, fb) if fa <= fb else (fb, fa)) + tol
+ 
+     one = {n: one_items(doc.getObject(n)) for n in shapes}
+-    allowed = _pair_rule(doc, opt.get("ignore_pairs"))
+-    # the pairs said to overlap on purpose, and the parts of one item, are not measured at all
++    allowed = _pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
++    # the parts of one item are not measured at all (a modelling choice: one chair). The pairs said
++    # to overlap on purpose are measured: an overlap there is listed as excluded, not dropped
++    # unseen (excluded overlaps stayed to the end behind a green "Check: OK", 2026-12-09)
+     todo = {(na, nb) for (na, _), (nb, _) in pairs
+-            if _PAIR_CACHE.get(key(na, nb)) is None and not (one[na] & one[nb] or allowed(na, nb))}
++            if _PAIR_CACHE.get(key(na, nb)) is None and not one[na] & one[nb]}
+     measured = {}
+     if todo:
+         import threading
+@@ -1013,15 +1018,24 @@ def iter_interference(doc, issues, opt, shapes):
+             yield p
+             worker.join(0.05)
+         measured = box.get("r", {})
+-    opt["allowed_pairs"] = 0
++    def excluded(start, where):
++        # what this pair's check found is excluded (the note of a thread that fits is not a problem)
++        if where:
++            for i in issues[start:]:
++                if i.rule in EXCLUDABLE_PAIR_RULES:
++                    i.excluded = where
++
+     for k, ((na, a), (nb, b)) in enumerate(pairs):
+         yield Progress(k, len(pairs), message(k))
+-        if one[na] & one[nb] or allowed(na, nb):
+-            opt["allowed_pairs"] += 0 if one[na] & one[nb] else 1
+-            # the parts of one item (a chair, a bed welded together), a pair said to overlap on
+-            # purpose (a line through its eyebolt): not checked
++        if one[na] & one[nb]:
++            # the parts of one item (a chair, a bed welded together): not checked
+             touch[na] = touch[nb] = True
+             continue
++        kept_in = allowed(na, nb)  # (not "where": the thread's place below has that name)
++        if kept_in:
++            # a pair said to overlap on purpose (a line through its eyebolt) holds its parts
++            touch[na] = touch[nb] = True
++        start = len(issues)
+         # もう接していると分かっている部品どうしは、浮きのためには距離を測らない
+         pair_touch = need_touch and not (touch[na] and touch[nb])
+         k_ab = key(na, nb)
+@@ -1046,6 +1060,7 @@ def iter_interference(doc, issues, opt, shapes):
+                                 translate("DesignCheck", "Could not check whether {0} and {1} overlap (the boolean "
+                                           "operation failed)").format(doc.getObject(na).Label, doc.getObject(nb).Label),
+                                 [na, nb], a.BoundBox.Center))  # fmt: skip
++            excluded(start, kept_in)
+             continue
+         if pair_touch and not t and _fitted(prep(na), prep(nb)):
+             t = True  # a pin in a hole with a clearance fit is held by it, not floating
+@@ -1083,6 +1098,7 @@ def iter_interference(doc, issues, opt, shapes):
+                                 [na, nb], center))  # fmt: skip
+         if t:
+             touch[na] = touch[nb] = True
++        excluded(start, kept_in)
+     if need_touch:
+         for n, t in touch.items():
+             if not t:
+@@ -1415,13 +1431,18 @@ def allow_overlap(a, b, on=True):
+         setattr(x, PAIRS_PROP, names + [y.Name] if on else names)
+ 
+ 
+-def _pair_rule(doc, patterns=None):
+-    """A test (name a, name b) -> True for a pair allowed to overlap: by the parts' own list
+-    (allow_overlap) or by `patterns` [(a, b)] matched to the labels or names of the parts or of
+-    the groups and parts they are in"""
++def _pair_rule(doc, patterns=None, no_ignore=False):
++    """A test (name a, name b) -> where the pair is allowed to overlap, or None: by the parts' own
++    list (allow_overlap: (PAIRS_PROP, None)), by `patterns` [(a, b)] of --ignore-pairs
++    (("--ignore-pairs", (a, b))) or by the document's pairs ((PAIRS_META, (a, b))), matched to the
++    labels or names of the parts or of the groups and parts they are in. no_ignore: always None
++    (--no-ignore, the final check as if nothing were excluded)"""
+     import fnmatch
+ 
+-    patterns = list(patterns or []) + allowed_pairs(doc)  # and those kept in the document
++    if no_ignore:
++        return lambda na, nb: None
++    patterns = [("--ignore-pairs", tuple(p)) for p in (patterns or [])] \
++        + [(PAIRS_META, p) for p in allowed_pairs(doc)]  # and those kept in the document
+     memo = {}
+ 
+     def names(n):
+@@ -1442,8 +1463,11 @@ def _pair_rule(doc, patterns=None):
+         for x, y in ((na, nb), (nb, na)):
+             o = doc.getObject(x)
+             if o is not None and y in (getattr(o, PAIRS_PROP, None) or []):
+-                return True
+-        return any((matches(na, p) and matches(nb, q)) or (matches(na, q) and matches(nb, p)) for p, q in patterns)
++                return (PAIRS_PROP, None)
++        for where, (p, q) in patterns:
++            if (matches(na, p) and matches(nb, q)) or (matches(na, q) and matches(nb, p)):
++                return (where, (p, q))
++        return None
+ 
+     return allowed
+ 
+@@ -1524,7 +1548,7 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+         angles.append(round(a, 9))
+         a += step if end >= start else -step
+     angles.append(float(end))
+-    allowed = _pair_rule(doc, opt.get("ignore_pairs"))
++    allowed = _pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
+     one = {n: one_items(base(n)) for n in shapes}
+     fixed = [n for n in shapes if n not in movers]
+     wanted = {(m, f) for m in movers for f in fixed
+@@ -1613,19 +1637,24 @@ def sweep_joint(joint, start=0.0, end=360.0, step=10.0, progress=None, **options
+             "first": moving[0]["angle"] if moving else None, "stopped": stopped}  # fmt: skip
+ 
+ 
+-def interferences(doc=None, others=None, **options):
++def interferences(doc=None, others=None, excluded=None, **options):
+     """Only the overlaps of the parts, as the design check finds them (the same measure from a
+     script): [{"a", "b" (labels), "names", "volume" (mm³; None: could not be checked),
+     "center"}]. Parts of one item are left out.
+     others: a list that gets the other issues of the interference check (floating, thread_fit,
+-    thread_short; floating is then looked for, as in the whole check). None: overlaps only"""
++    thread_short; floating is then looked for, as in the whole check). None: overlaps only.
++    excluded: a list that gets the issues excluded (Issue.excluded says where the exclusion is
++    kept). no_ignore=True: nothing is excluded"""
+     doc = doc or App.ActiveDocument
+     opt = dict(DEFAULTS, floating=others is not None, **options)
+     issues = []
+     check_interference(doc, issues, opt, parts(doc))
+     out = []
+     for i in issues:
+-        if _is_ignored(doc, i):
++        _mark_ignored(doc, i, opt)
++        if i.excluded:
++            if excluded is not None and (others is not None or i.rule in ("interference", "interference_unchecked")):
++                excluded.append(i)
+             continue
+         if i.rule not in ("interference", "interference_unchecked"):
+             if others is not None:
+@@ -1670,18 +1699,25 @@ def skipped_parts(doc):
+     return out
+ 
+ 
+-def interference_report(doc=None, ignore_pairs=None, others=None):
++def interference_report(doc=None, ignore_pairs=None, others=None, no_ignore=False):
+     """The overlaps of the parts as a dict, for the end of a script that builds a model:
+     {"count": overlaps, "interferences": [{"a", "b", "names", "volume", "center"}],
+-    "checked": [labels], "skipped": [{"name", "label", "why"}], "allowed_pairs": [[a, b]]}.
++    "checked": [labels], "skipped": [{"name", "label", "why"}], "allowed_pairs": [[a, b]],
++    "ignored": [excluded_dict]}.
+     ignore_pairs [(a, b)] as --ignore-pairs; the pairs kept in the document count too.
+-    others: an Issues that gets the other rules of the check (see interferences)"""
++    others: an Issues that gets the other rules of the check (see interferences).
++    no_ignore: as if nothing were excluded (--no-ignore)"""
+     doc = doc or App.ActiveDocument
+-    found = interferences(doc, others, **({"ignore_pairs": list(ignore_pairs)} if ignore_pairs else {}))
++    options = {"ignore_pairs": list(ignore_pairs)} if ignore_pairs else {}
++    if no_ignore:
++        options["no_ignore"] = True
++    excluded = []
++    found = interferences(doc, others, excluded, **options)
+     return {"count": sum(1 for f in found if f["volume"] is not None), "interferences": found,
+             "checked": sorted(doc.getObject(n).Label for n in parts(doc)),
+             "skipped": skipped_parts(doc),
+-            "allowed_pairs": [list(p) for p in allowed_pairs(doc)] + [list(p) for p in (ignore_pairs or [])]}
++            "allowed_pairs": [list(p) for p in allowed_pairs(doc)] + [list(p) for p in (ignore_pairs or [])],
++            "ignored": [excluded_dict(i, doc) for i in excluded]}
+ 
+ 
+ def ignored_rules(obj):
+@@ -1715,10 +1751,97 @@ def _is_ignored(doc, issue):
+     return bool(objs) and all(issue.rule in ignored_rules(o) for o in objs)
+ 
+ 
++# what the check of a pair finds that a pair allowed to overlap excludes
++EXCLUDABLE_PAIR_RULES = ("interference", "interference_unchecked", "thread_short")
++
++
++def _mark_ignored(doc, issue, opt):
++    """issue.excluded set when its objects ignore its rule (DesignCheckIgnore); no_ignore: never"""
++    if opt.get("no_ignore"):
++        issue.excluded = None
++    elif issue.excluded is None and _is_ignored(doc, issue):
++        issue.excluded = (IGNORE_PROP, None)
++
++
++# where an exclusion is kept, in words (the panel, the tooltip)
++STORED_WORDS = {
++    IGNORE_PROP: QT_TRANSLATE_NOOP("DesignCheck", "the objects' rules to ignore (DesignCheckIgnore, in the file)"),
++    PAIRS_PROP: QT_TRANSLATE_NOOP("DesignCheck", "the parts' pairs allowed to overlap (DesignCheckOverlapOK, "
++                                                 "in the file)"),
++    PAIRS_META: QT_TRANSLATE_NOOP("DesignCheck", "the document's list of pairs allowed to overlap "
++                                                 "(DesignCheckAllowedPairs, in the file)"),
++    "--ignore-pairs": QT_TRANSLATE_NOOP("DesignCheck", "the --ignore-pairs file of this run (not in the model)"),
++}
++
++
++def excluded_dict(issue, doc=None):
++    """An excluded issue for the JSON: as_dict and "stored" (IGNORE_PROP, PAIRS_PROP, PAIRS_META or
++    "--ignore-pairs") and "pattern" ([a, b] of the pairs' list that matched, or None)"""
++    d = issue.as_dict(doc)
++    where, pattern = issue.excluded or (None, None)
++    d["stored"] = where
++    d["pattern"] = list(pattern) if pattern else None
++    return d
++
++
++def unignore(doc, issue):
++    """Bring an excluded issue back (「除外を戻す」): its rule taken off its objects
++    (DesignCheckIgnore), the pair taken off the parts' own lists (DesignCheckOverlapOK) or the
++    matching line taken out of the document's pairs (set_allowed_pairs; every pair that line
++    matched comes back). Returns where it was kept (or None: nothing in the model to take back,
++    e.g. an --ignore-pairs file)"""
++    where, pattern = issue.excluded or (None, None)
++    if where == IGNORE_PROP:
++        for n in issue.objects:
++            o = doc.getObject(n)
++            if o is not None and issue.rule in ignored_rules(o):
++                setattr(o, IGNORE_PROP, [r for r in ignored_rules(o) if r != issue.rule])
++    elif where == PAIRS_PROP and len(issue.objects) == 2:
++        a, b = (doc.getObject(n) for n in issue.objects)
++        if a is not None and b is not None:
++            allow_overlap(a, b, on=False)
++    elif where == PAIRS_META and pattern:
++        kept = [p for p in allowed_pairs(doc) if tuple(p) != tuple(pattern)]
++        set_allowed_pairs(doc, kept)
++    else:
++        return None
++    issue.excluded = None
++    return where
++
++
++def unignore_all(doc):
++    """Every exclusion kept in the document taken back (「除外をすべて戻す」): the objects' rules,
++    the parts' pairs and the document's pairs. The parts of one item stay one item (that is a
++    modelling choice, not an exclusion). Returns the number of records taken back"""
++    n, pairs_seen = 0, set()
++    for o in doc.Objects:
++        for prop in (IGNORE_PROP, PAIRS_PROP):
++            if prop in o.PropertiesList and getattr(o, prop):
++                if prop == IGNORE_PROP:
++                    n += len(getattr(o, prop))
++                else:  # each pair is on both parts
++                    pairs_seen |= {frozenset((o.Name, x)) for x in getattr(o, prop)}
++                setattr(o, prop, [])
++    n += len(pairs_seen)
++    pairs = allowed_pairs(doc)
++    if pairs:
++        n += len(pairs)
++        set_allowed_pairs(doc, [])
++    return n
++
++
++def one_item_containers(doc):
++    """The containers marked as one item (a modelling choice, counted apart from the exclusions)"""
++    return [o for o in doc.Objects if getattr(o, ONE_ITEM_PROP, False)]
++
++
+ class Issues(list):
+-    """検査の結果（Issue のリスト）。ignored は「わざと」として無視した指摘の数。
+-    checks は調べた検査ごとの {"check", "rules", "seconds"}、not_checked は調べなかった規則と理由"""
++    """検査の結果（Issue のリスト）。excluded は除外した指摘（Issue.excluded に記録の場所）、ignored はその数。
++    checks は調べた検査ごとの {"check", "rules", "seconds"}、not_checked は調べなかった規則と理由、
++    one_items は「ひとつの物」の入れ物の数（モデルの作り方で、除外とは別に数える）"""
+     ignored = 0
++    excluded = ()
++    one_items = 0
+     checks = ()
+     not_checked = ()
+ 
+@@ -1756,8 +1879,12 @@ def iter_run(doc=None, **options):
+     yield from iter_interference(doc, issues, opt, shapes)
+     rules = [r for r in CHECK_RULES["interference"] if r != "floating" or "floating" not in opt.get("not_checked", {})]
+     checks.append({"check": "interference", "rules": rules, "seconds": round(time.perf_counter() - start, 3)})
+-    kept = Issues(i for i in issues if not _is_ignored(doc, i))
+-    kept.ignored = len(issues) - len(kept) + opt.get("allowed_pairs", 0)
++    for i in issues:
++        _mark_ignored(doc, i, opt)
++    kept = Issues(i for i in issues if not i.excluded)
++    kept.excluded = sorted((i for i in issues if i.excluded), key=lambda i: ORDER[i.severity])
++    kept.ignored = len(kept.excluded)
++    kept.one_items = len(one_item_containers(doc))
+     kept.sort(key=lambda i: ORDER[i.severity])
+     kept.checks = checks
+     kept.not_checked = [{"rule": r, "why": why} for r, why in opt.get("not_checked", {}).items()]
+@@ -1884,10 +2011,13 @@ def _run_sweep(doc, spec, options):
+ 
+ def cli_main():
+     """FreeCADCmd model.FCStd --design-check [all|interference|sweep|interference,sweep]
+-    [--ignore-pairs pairs.txt] [--sweep motion.json] [--design-check-out report.json] [--strict]:
+-    the open document checked, the issues as JSON on stdout (or in the file), exit code 1 on an
+-    error (--strict: also on a warning; sweep: on a hit at any angle). A wrong name, a file that
+-    cannot be read: one line (RuntimeError, said by the caller without a traceback) and exit code 1"""
++    [--ignore-pairs pairs.txt] [--sweep motion.json] [--design-check-out report.json] [--strict]
++    [--no-ignore]: the open document checked, the issues as JSON on stdout (or in the file), exit
++    code 1 on an error (--strict: also on a warning; sweep: on a hit at any angle). What is excluded
++    (DesignCheckIgnore, the pairs allowed to overlap, --ignore-pairs) is in "ignored" of the JSON
++    and a line says how many; it does not fail the run, even with --strict. --no-ignore: checked
++    as if nothing were excluded (the final check). A wrong name, a file that cannot be read: one
++    line (RuntimeError, said by the caller without a traceback) and exit code 1"""
+     import json
+     import sys
+     import time
+@@ -1898,6 +2028,7 @@ def cli_main():
+         raise RuntimeError("--design-check: no document is open (give a .FCStd file)")
+     progress = App.ConfigGet("RenderProgress") == "1"
+     strict = App.ConfigGet("DesignCheckStrict") == "1"
++    no_ignore = App.ConfigGet("DesignCheckNoIgnore") == "1"
+     out_file = App.ConfigGet("DesignCheckOut")
+     pairs_file = App.ConfigGet("DesignCheckIgnorePairs")
+     if pairs_file:
+@@ -1907,6 +2038,8 @@ def cli_main():
+             raise RuntimeError("--ignore-pairs: cannot read %s: %s" % (pairs_file, e.strerror or e)) from None
+     else:
+         options = {}
++    if no_ignore:
++        options["no_ignore"] = True
+     spec = None
+     if "sweep" in what:
+         spec_file = App.ConfigGet("DesignCheckSweep")
+@@ -1918,6 +2051,8 @@ def cli_main():
+     doc.recompute()
+ 
+     data, lines, checks = {}, [], []
++    data["no_ignore"] = no_ignore
++    data["ignored"] = []
+     errors = False
+     for name in what:
+         start = time.perf_counter()
+@@ -1931,7 +2066,8 @@ def cli_main():
+             # the other rules of the interference check (floating, thread_fit, thread_short) as in
+             # 'all': floating was left out here though the checks list names it (trial report 2026-12, P3)
+             others = Issues()
+-            rep = interference_report(doc, options.get("ignore_pairs"), others=others)
++            rep = interference_report(doc, options.get("ignore_pairs"), others=others, no_ignore=no_ignore)
++            data["ignored"] = rep["ignored"]
+             lost = [doc.getObject(n).Label for n in shapes_not_loaded(doc)]
+             unchecked = sum(1 for f in rep["interferences"] if f["volume"] is None)
+             skipped = {r["rule"] for r in others.not_checked}
+@@ -1960,11 +2096,21 @@ def cli_main():
+                     shown, last = r.message, time.monotonic()
+             counts = summary(issues)
+             data.update({"summary": counts, "issues": grouped_dicts(issues, doc),
+-                         "not_checked": list(issues.not_checked)})  # fmt: skip
++                         "not_checked": list(issues.not_checked),
++                         "ignored": [excluded_dict(i, doc) for i in issues.excluded]})  # fmt: skip
+             checks.extend(issues.checks)
+             lines.append("%d errors, %d warnings, %d notes" % (counts[ERROR], counts[WARNING], counts[INFO]))
+             errors = errors or bool(counts[ERROR]) or (strict and bool(counts[WARNING]))
+     data["checks"] = checks
++    data["one_items"] = sorted(o.Label for o in one_item_containers(doc))
++    # what is excluded is said, never silent (a green OK hid excluded overlaps, 2026-12-09); it
++    # does not fail the run, even with --strict: --no-ignore checks it as if nothing were excluded
++    said = None
++    if data["ignored"]:
++        said = ("design-check: %d excluded as intended, not counted (\"ignored\" in the JSON; "
++                "--no-ignore checks as if nothing were excluded)" % len(data["ignored"]))  # fmt: skip
++    elif no_ignore:
++        said = "design-check: --no-ignore: checked as if nothing were excluded"
+ 
+     text = json.dumps(data, ensure_ascii=False, indent=1, default=lambda v: list(v))
+     if out_file:
+@@ -1975,9 +2121,14 @@ def cli_main():
+         except OSError as e:
+             raise RuntimeError("--design-check-out: cannot write %s: %s" % (out_file, e.strerror or e)) from None
+         print("Wrote %s (%s)" % (out_file, "; ".join(lines)))
++        if said:
++            print(said)
+     else:
+         print(text)
++        if said:
++            sys.stderr.write(said + "\n")  # stdout is the JSON alone
+     sys.stdout.flush()
++    sys.stderr.flush()
+     if errors:
+         sys.exit(1)
+ 
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 395d8a7f1..304cb2c54 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -87,21 +87,19 @@ class DesignCheckOverlapTest(unittest.TestCase):
+         self.assertFalse([i for i in DesignCheck.run(self.doc) if i.rule == "tiny_edge"])
+         self.assertTrue([i for i in DesignCheck.run(self.doc, tiny_edge_imported=True) if i.rule == "tiny_edge"])
+ 
+-    def test_pairs_ignored_are_not_measured(self):
++    def test_pairs_ignored_are_measured_and_listed_as_excluded(self):
++        # They were not measured at all: an excluded overlap was invisible and the check said OK
++        # (2026-12-09). Now measured, kept out of the result and listed as excluded
+         box(self.doc, "A", 0, 0, 0)
+         box(self.doc, "B", 5, 5, 5)
+         box(self.doc, "C", 8, 0, 0)
+         self.doc.recompute()
+-        seen = []
+-        real = DesignCheck._measure_overlaps
+-        DesignCheck._measure_overlaps = lambda items, wanted, opt: seen.extend(sorted(tuple(sorted(p)) for p in wanted)) \
+-            or real(items, wanted, opt)  # fmt: skip
+-        try:
+-            DesignCheck.run(self.doc, ignore_pairs=[("A", "B")])
+-        finally:
+-            DesignCheck._measure_overlaps = real
+-        self.assertNotIn(("A", "B"), seen)
+-        self.assertIn(("A", "C"), seen)
++        issues = DesignCheck.run(self.doc, ignore_pairs=[("A", "B")])
++        self.assertNotIn(["A", "B"], [sorted(i.objects) for i in issues])
++        self.assertIn(["A", "C"], [sorted(i.objects) for i in issues if i.rule == "interference"])
++        self.assertEqual([(sorted(i.objects), i.excluded) for i in issues.excluded],
++                         [(["A", "B"], ("--ignore-pairs", ("A", "B")))])  # fmt: skip
++        self.assertEqual(issues.ignored, 1)
+ 
+     def test_touching_among_many_solids_is_quick(self):
+         # two shapes of 60 cubes each, one cube of one on one of the other: touching, found
+@@ -258,6 +256,65 @@ class DesignCheckPairsTest(unittest.TestCase):
+         self.assertIn(["Bolt", "Wall"], pairs)
+         self.assertGreaterEqual(issues.ignored, 1)
+ 
++    def test_un_ignore_restores_the_issue(self):
++        # each way of excluding, taken back: the issue is active again
++        def active():
++            return sorted(sorted(i.objects) for i in DesignCheck.run(self.doc) if i.rule == "interference")
++
++        before = active()
++        self.assertIn(["Bolt", "Line"], before)
++        # the parts' own pair ("Ignore this one" on an overlap)
++        issue = [i for i in DesignCheck.run(self.doc) if sorted(i.objects) == ["Bolt", "Line"]][0]
++        DesignCheck.ignore(self.doc, issue)
++        issues = DesignCheck.run(self.doc)
++        self.assertNotIn(["Bolt", "Line"], [sorted(i.objects) for i in issues])
++        out = [i for i in issues.excluded if sorted(i.objects) == ["Bolt", "Line"]][0]
++        self.assertEqual(out.excluded, (DesignCheck.PAIRS_PROP, None))
++        self.assertEqual(DesignCheck.unignore(self.doc, out), DesignCheck.PAIRS_PROP)
++        self.assertEqual(active(), before)
++        # a rule on the objects (DesignCheckIgnore)
++        issue = [i for i in DesignCheck.run(self.doc) if sorted(i.objects) == ["Bolt", "Wall"]][0]
++        for n in issue.objects:
++            o = self.doc.getObject(n)
++            o.addProperty("App::PropertyStringList", DesignCheck.IGNORE_PROP, "DesignCheck")
++            setattr(o, DesignCheck.IGNORE_PROP, ["interference"])
++        issues = DesignCheck.run(self.doc)
++        out = [i for i in issues.excluded if sorted(i.objects) == ["Bolt", "Wall"]][0]
++        self.assertEqual(out.excluded, (DesignCheck.IGNORE_PROP, None))
++        DesignCheck.unignore(self.doc, out)
++        self.assertEqual(self.bolt.DesignCheckIgnore, [])
++        self.assertEqual(active(), before)
++        # a line of the document's pairs: the line goes, the other lines stay
++        DesignCheck.set_allowed_pairs(self.doc, "テグス, アイボルト\nWall, Nothing\n")
++        issues = DesignCheck.run(self.doc)
++        out = [i for i in issues.excluded if sorted(i.objects) == ["Bolt", "Line"]][0]
++        self.assertEqual(out.excluded, (DesignCheck.PAIRS_META, ("テグス", "アイボルト")))
++        DesignCheck.unignore(self.doc, out)
++        self.assertEqual(DesignCheck.allowed_pairs(self.doc), [("Wall", "Nothing")])
++        self.assertEqual(active(), before)
++        # all at once, and --no-ignore without taking anything back
++        DesignCheck.allow_overlap(self.line, self.wall)
++        DesignCheck.set_allowed_pairs(self.doc, "Bolt, Line\n")
++        self.assertEqual(DesignCheck.run(self.doc).ignored, 2)
++        self.assertEqual(sorted(sorted(i.objects) for i in DesignCheck.run(self.doc, no_ignore=True)
++                                if i.rule == "interference"), before)  # fmt: skip
++        self.assertEqual(DesignCheck.run(self.doc, no_ignore=True).ignored, 0)
++        self.assertEqual(DesignCheck.unignore_all(self.doc), 2)  # the parts' pair and the document's line
++        self.assertEqual(DesignCheck.run(self.doc).ignored, 0)
++        self.assertEqual(active(), before)
++
++    def test_un_ignore_is_one_undo_step(self):
++        self.doc.UndoMode = 1
++        issue = [i for i in DesignCheck.run(self.doc) if sorted(i.objects) == ["Bolt", "Line"]][0]
++        DesignCheck.ignore(self.doc, issue)
++        out = DesignCheck.run(self.doc).excluded[0]
++        self.doc.openTransaction("restore")
++        DesignCheck.unignore(self.doc, out)
++        self.doc.commitTransaction()
++        self.assertEqual(DesignCheck.run(self.doc).ignored, 0)
++        self.doc.undo()
++        self.assertEqual(DesignCheck.run(self.doc).ignored, 1)
++
+     def test_load_pairs(self):
+         tmp = tempfile.mkdtemp()
+         try:
+@@ -518,6 +575,65 @@ def design_check(path, *args):
+     return proc.returncode, (json.loads(out[out.index("{"):]) if "{" in out else None), log
+ 
+ 
++class DesignCheckExcludedCommandLineTest(unittest.TestCase):
++    """What is excluded is in the JSON and said in a line; --no-ignore checks it (2026-12-09)"""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.mkdtemp()
++        doc = App.newDocument("dcexcl")
++        try:
++            box(doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++            post = box(doc, "Post", 40, 40, 5, l=10, w=10, h=40)  # 5 mm into the base
++            DesignCheck.allow_overlap(doc.Base, post)
++            doc.recompute()
++            cls.path = os.path.join(cls.tmp, "m.FCStd")
++            doc.saveAs(cls.path)
++        finally:
++            App.closeDocument(doc.Name)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.tmp)
++
++    def test_ignored_in_the_json(self):
++        for what in ("all", "interference"):
++            code, data, log = design_check(self.path, what, "--strict")
++            self.assertEqual(code, 0, log)  # excluded: not a failure, even with --strict
++            self.assertEqual([(sorted(i["objects"]), i["rule"], i["stored"]) for i in data["ignored"]],
++                             [(["Base", "Post"], "interference", "DesignCheckOverlapOK")], what)  # fmt: skip
++            self.assertIn("design-check: 1 excluded as intended", log)
++            self.assertFalse(data["no_ignore"])
++        out = os.path.join(self.tmp, "r.json")
++        code, data, log = design_check(self.path, "--design-check-out", out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("1 excluded as intended", log)
++        with open(out, encoding="utf-8") as f:
++            self.assertEqual(len(json.load(f)["ignored"]), 1)
++
++    def test_no_ignore(self):
++        for what in ("all", "interference"):
++            code, data, log = design_check(self.path, what, "--no-ignore")
++            self.assertEqual(code, 1, log)  # the overlap is an error again
++            self.assertEqual(data["ignored"], [])
++            self.assertTrue(data["no_ignore"])
++            self.assertIn("--no-ignore: checked as if nothing were excluded", log)
++        self.assertEqual([sorted((f["a"], f["b"])) for f in data["interferences"]], [["Base", "Post"]])
++
++    def test_help_says_the_final_check(self):
++        import DrawingPdf
++
++        proc = subprocess.run([DrawingPdf._freecadcmd(), "--help"], capture_output=True, timeout=120,
++                              stdin=subprocess.DEVNULL, env=dict(os.environ, LANG="C", LC_ALL="", LC_MESSAGES=""))  # fmt: skip
++        out = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
++        for word in ("--no-ignore", "DesignCheckIgnore", "DesignCheckAllowedPairs", "DesignCheckOneItem",
++                     "--design-check --no-ignore --strict"):  # fmt: skip
++            self.assertIn(word, out)
++        proc = subprocess.run([DrawingPdf._freecadcmd(), "--help"], capture_output=True, timeout=120,
++                              stdin=subprocess.DEVNULL, env=dict(os.environ, LANG="ja_JP.UTF-8", LC_ALL="", LC_MESSAGES=""))  # fmt: skip
++        self.assertIn("出荷前の最終確認", proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace"))
++
++
+ class DesignCheckModesTest(unittest.TestCase):
+     """--design-check interference says what its checks list names (trial report 2026-12, P3)"""
+ 
+-- 
+2.43.0
+

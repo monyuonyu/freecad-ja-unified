@@ -1,0 +1,319 @@
+From 553949a844909e3e367538c3aa77d635729ba718 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:11:29 +0900
+Subject: [PATCH 810/817] Core: no backup files in a git work tree, and a
+ folder for them
+
+Saving a file in a git work tree left a *.FCBak beside it at every save
+(field report 2026-12-09, FreeCAD 6). FreeCAD's own preferences stay
+(Document/CreateBackupFiles, CountBackupFiles, UseFCBakExtension) and two
+are added:
+
+- NoBackupInGit (on by default): a file with .git in its folder or above
+  gets no backup; git keeps the history.
+- BackupFolder: empty keeps them beside the file as FreeCAD does; a name
+  such as .freecad-backup puts them in that folder beside the file, an
+  absolute path in one folder (made when missing, copied when it is on
+  another disk).
+
+Preferences, General, Backups sets them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/BackupPolicy.cpp              | 77 +++++++++++++++++++++++++--
+ src/App/BackupPolicy.h                | 10 ++++
+ src/App/Document.cpp                  |  9 ++++
+ src/Mod/Unified/InitGui.py            |  1 +
+ src/Mod/Unified/UnifiedPreferences.py | 66 +++++++++++++++++++++++
+ 5 files changed, 158 insertions(+), 5 deletions(-)
+
+diff --git a/src/App/BackupPolicy.cpp b/src/App/BackupPolicy.cpp
+index 46523d495..2aa1a0a39 100644
+--- a/src/App/BackupPolicy.cpp
++++ b/src/App/BackupPolicy.cpp
+@@ -23,7 +23,9 @@
+ 
+ #include <boost/algorithm/string/replace.hpp>
+ #include <boost/regex.hpp>
++#include <filesystem>
+ #include <string>
++#include <system_error>
+ 
+ #include <Base/TimeInfo.h>
+ #include <Base/Console.h>
+@@ -53,8 +55,64 @@ void BackupPolicy::setDateFormat(const std::string& fmt)
+ {
+     saveBackupDateFormat = fmt;
+ }
++void BackupPolicy::setBackupFolder(const std::string& folder)
++{
++    backupFolder = folder;
++}
++
++std::string BackupPolicy::backupFolderFor(const std::string& targetname) const
++{
++    const Base::FileInfo fi(targetname);
++    if (backupFolder.empty()) {
++        return fi.dirPath();
++    }
++    const std::filesystem::path folder = Base::FileInfo::stringToPath(backupFolder);
++    if (folder.is_absolute()) {
++        return Base::FileInfo::pathToString(folder);
++    }
++    return Base::FileInfo::pathToString(Base::FileInfo::stringToPath(fi.dirPath()) / folder);
++}
++
++bool BackupPolicy::insideGitWorkTree(const std::string& path)
++{
++    std::error_code ec;
++    std::filesystem::path dir = std::filesystem::absolute(Base::FileInfo::stringToPath(path), ec).parent_path();
++    for (int depth = 0; !dir.empty() && depth < 64; depth++) {
++        if (std::filesystem::exists(dir / ".git", ec)) {
++            return true;
++        }
++        if (dir == dir.parent_path()) {
++            break;
++        }
++        dir = dir.parent_path();
++    }
++    return false;
++}
++
++bool BackupPolicy::makeBackupFolder(const std::string& targetname)
++{
++    if (backupFolder.empty()) {
++        return true;
++    }
++    std::error_code ec;
++    const std::filesystem::path folder = Base::FileInfo::stringToPath(backupFolderFor(targetname));
++    if (std::filesystem::is_directory(folder, ec)) {
++        return true;
++    }
++    if (std::filesystem::create_directories(folder, ec) || std::filesystem::is_directory(folder, ec)) {
++        return true;
++    }
++    Base::Console().warning("Cannot make the backup folder {} ({}): the backup is kept beside the file\n",
++                            Base::FileInfo::pathToString(folder), ec.message());
++    backupFolder.clear();
++    return false;
++}
++
+ void BackupPolicy::apply(const std::string& sourcename, const std::string& targetname)
+ {
++    if (numberOfFiles > 0) {
++        makeBackupFolder(targetname);
++    }
+     switch (policy) {
+         case Standard:
+             applyStandard(sourcename, targetname);
+@@ -72,7 +130,7 @@ void BackupPolicy::applyStandard(const std::string& sourcename, const std::strin
+         if (numberOfFiles > 0) {
+             int nSuff = 0;
+             std::string fn = fi.fileName();
+-            Base::FileInfo di(fi.dirPath());
++            Base::FileInfo di(backupFolderFor(targetname));
+             std::vector<Base::FileInfo> backup;
+             std::vector<Base::FileInfo> files = di.getDirectoryContent();
+             for (const Base::FileInfo& it : files) {
+@@ -106,7 +164,7 @@ void BackupPolicy::applyStandard(const std::string& sourcename, const std::strin
+             else {
+                 // create a new backup file
+                 std::stringstream str;
+-                str << fi.filePath() << (nSuff + 1);
++                str << di.filePath() << "/" << fi.fileName() << (nSuff + 1);
+                 fn = str.str();
+             }
+ 
+@@ -141,6 +199,9 @@ void BackupPolicy::applyTimeStamp(const std::string& sourcename, const std::stri
+         bn = fi.filePath() + ".";
+         pbn = fi.fileName() + ".";
+     }
++    if (!backupFolder.empty()) {
++        bn = backupFolderFor(targetname) + "/" + pbn;  // the backups in their own folder
++    }
+ 
+     bool backupManagementError = false;  // Note error and report at the end
+     if (fi.exists()) {
+@@ -150,7 +211,7 @@ void BackupPolicy::applyTimeStamp(const std::string& sourcename, const std::stri
+             {
+                 // Remove all extra backups
+                 std::string filename = fi.fileName();
+-                Base::FileInfo di(fi.dirPath());
++                Base::FileInfo di(backupFolderFor(targetname));
+                 std::vector<Base::FileInfo> backup;
+                 std::vector<Base::FileInfo> files = di.getDirectoryContent();
+                 for (const Base::FileInfo& it : files) {
+@@ -290,7 +351,7 @@ void BackupPolicy::applyTimeStamp(const std::string& sourcename, const std::stri
+                     while (ext2 < numberOfFiles + 10) {
+                         // linux just replace the file if exists, and then the existence is to
+                         // be tested before rename
+-                        if (renameFileNoErase(fi, fi.filePath() + std::to_string(ext2))) {
++                        if (renameFileNoErase(fi, backupFolderFor(targetname) + "/" + fi.fileName() + std::to_string(ext2))) {
+                             break;
+                         }
+                         ext2++;
+@@ -369,7 +430,13 @@ bool BackupPolicy::renameFileNoErase(Base::FileInfo fi, const std::string& newNa
+     // linux just replaces the file if it exists, so the existence is to be tested before rename
+     const Base::FileInfo nf(newName);
+     if (!nf.exists()) {
+-        return fi.renameFile(newName.c_str());
++        if (fi.renameFile(newName.c_str())) {
++            return true;
++        }
++        // a backup folder on another disk: copied, then the file removed
++        if (!backupFolder.empty() && fi.copyTo(newName.c_str())) {
++            return fi.deleteFile();
++        }
+     }
+     return false;
+ }
+diff --git a/src/App/BackupPolicy.h b/src/App/BackupPolicy.h
+index d5cf26f6c..3261cd7f0 100644
+--- a/src/App/BackupPolicy.h
++++ b/src/App/BackupPolicy.h
+@@ -44,6 +44,13 @@ public:
+     void setNumberOfFiles(const int count);
+     void useBackupExtension(const bool on);
+     void setDateFormat(const std::string& fmt);
++    // freecad-plus: the backups in this folder instead of beside the file (made when missing);
++    // empty: beside the file, as FreeCAD does
++    void setBackupFolder(const std::string& folder);
++    // the folder the backups of targetname go to
++    std::string backupFolderFor(const std::string& targetname) const;
++    // whether path is inside a git work tree (a .git folder or file in it or above it)
++    static bool insideGitWorkTree(const std::string& path);
+     void apply(const std::string& sourcename, const std::string& targetname);
+ 
+ private:
+@@ -57,11 +64,14 @@ private:
+                               const std::string& ext) const;
+     bool checkDigits(const std::string& cmpl) const;
+     bool renameFileNoErase(Base::FileInfo fi, const std::string& newName);
++    // the backup folder made, or false (then the backups stay beside the file)
++    bool makeBackupFolder(const std::string& targetname);
+ 
+ private:
+     Policy policy {Standard};
+     int numberOfFiles {1};
+     bool useFCBakExtension {true};
+     std::string saveBackupDateFormat {"%Y%m%d-%H%M%S"};
++    std::string backupFolder;
+ };
+ }  // namespace App
+\ No newline at end of file
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index e65f12de3..ffd3ae539 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -2161,6 +2161,14 @@ bool Document::saveToFile(const char* filename) const
+         bool backup = GetApplication()
+                           .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document")
+                           ->GetBool("CreateBackupFiles", true);
++        // freecad-plus: no backups of a file inside a git work tree (git keeps its history; on by
++        // default), and the backups in a folder of their own (BackupFolder: empty beside the file
++        // as FreeCAD does, a name such as ".freecad-backup" a folder beside the file, an absolute
++        // path one folder for all). Field report 2026-12-09: *.FCBak piling up in a git work tree
++        auto hDoc = GetApplication().GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document");
++        if (backup && hDoc->GetBool("NoBackupInGit", true) && BackupPolicy::insideGitWorkTree(nativePath)) {
++            count_bak = -1;
++        }
+         if (!backup) {
+             count_bak = -1;
+         }
+@@ -2183,6 +2191,7 @@ bool Document::saveToFile(const char* filename) const
+             backupPolicy.setPolicy(BackupPolicy::Standard);
+         }
+         backupPolicy.setNumberOfFiles(count_bak);
++        backupPolicy.setBackupFolder(hDoc->GetASCII("BackupFolder", ""));
+         backupPolicy.apply(fn, nativePath);
+     }
+ 
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 4fae8e480..df52df782 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -175,6 +175,7 @@ try:
+     Gui.addPreferencePage(UnifiedPreferences.NetworkPage, "General")
+     Gui.addPreferencePage(UnifiedPreferences.AIChatPage, "General")
+     Gui.addPreferencePage(UnifiedPreferences.ScreenPage, "General")
++    Gui.addPreferencePage(UnifiedPreferences.BackupPage, "General")
+     UnifiedPreferences.apply_qt_proxy()
+ except Exception as e:
+     FreeCAD.Console.PrintWarning("Unified preferences: %s\n" % e)
+diff --git a/src/Mod/Unified/UnifiedPreferences.py b/src/Mod/Unified/UnifiedPreferences.py
+index 9cadcf5e6..1efe5d3fc 100644
+--- a/src/Mod/Unified/UnifiedPreferences.py
++++ b/src/Mod/Unified/UnifiedPreferences.py
+@@ -283,3 +283,69 @@ class ScreenPage:
+     def saveSettings(self):
+         p = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified")
+         p.SetBool("ClassicChrome", self.classic.isChecked())
++
++
++class BackupPage:
++    """保存のときのバックアップ（*.FCBak）の置き場所。FreeCAD の設定（Document の CreateBackupFiles・
++    CountBackupFiles）に、freecad-plus の BackupFolder と NoBackupInGit を足したもの"""
++
++    GROUP = "User parameter:BaseApp/Preferences/Document"
++    FOLDER = ".freecad-backup"
++
++    def __init__(self, parent=None):
++        self.form = QtWidgets.QWidget(parent)
++        self.form.setWindowTitle("バックアップ")
++        lay = QtWidgets.QVBoxLayout(self.form)
++        self.create = QtWidgets.QCheckBox("保存のたびに前の版をバックアップ（.FCBak）として残す")
++        lay.addWidget(self.create)
++        self.no_git = QtWidgets.QCheckBox("git の作業フォルダの中のファイルでは作らない（履歴は git に残る）")
++        lay.addWidget(self.no_git)
++        box = QtWidgets.QGroupBox("置き場所")
++        g = QtWidgets.QGridLayout(box)
++        self.beside = QtWidgets.QRadioButton("ファイルと同じフォルダ（FreeCAD と同じ）")
++        self.sub = QtWidgets.QRadioButton("ファイルの横のフォルダ %s" % self.FOLDER)
++        self.fixed = QtWidgets.QRadioButton("このフォルダにまとめる:")
++        self.path = QtWidgets.QLineEdit()
++        browse = QtWidgets.QPushButton("選ぶ…")
++        browse.clicked.connect(self._browse)
++        g.addWidget(self.beside, 0, 0, 1, 3)
++        g.addWidget(self.sub, 1, 0, 1, 3)
++        g.addWidget(self.fixed, 2, 0)
++        g.addWidget(self.path, 2, 1)
++        g.addWidget(browse, 2, 2)
++        lay.addWidget(box)
++        note = QtWidgets.QLabel("1 つのフォルダにまとめると、別のフォルダの同じ名前のファイルのバックアップも"
++                                "そこに並ぶ（古いものから数を超えた分が消える）。")
++        note.setWordWrap(True)
++        lay.addWidget(note)
++        lay.addStretch(1)
++
++    def _browse(self):
++        d = QtWidgets.QFileDialog.getExistingDirectory(self.form, "バックアップのフォルダ", self.path.text())
++        if d:
++            self.path.setText(d)
++            self.fixed.setChecked(True)
++
++    def loadSettings(self):
++        p = App.ParamGet(self.GROUP)
++        self.create.setChecked(p.GetBool("CreateBackupFiles", True))
++        self.no_git.setChecked(p.GetBool("NoBackupInGit", True))
++        folder = p.GetString("BackupFolder", "")
++        if not folder:
++            self.beside.setChecked(True)
++        elif os.path.isabs(folder):
++            self.fixed.setChecked(True)
++            self.path.setText(folder)
++        else:
++            self.sub.setChecked(True)
++
++    def saveSettings(self):
++        p = App.ParamGet(self.GROUP)
++        p.SetBool("CreateBackupFiles", self.create.isChecked())
++        p.SetBool("NoBackupInGit", self.no_git.isChecked())
++        if self.fixed.isChecked() and self.path.text().strip():
++            p.SetString("BackupFolder", self.path.text().strip())
++        elif self.sub.isChecked():
++            p.SetString("BackupFolder", self.FOLDER)
++        else:
++            p.SetString("BackupFolder", "")
+-- 
+2.43.0
+

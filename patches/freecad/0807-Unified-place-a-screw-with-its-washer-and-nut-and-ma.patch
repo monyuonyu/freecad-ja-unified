@@ -1,0 +1,2463 @@
+From ed5043940ac0bb64f94b32b2d8f415bcab0bd793 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:00:50 +0900
+Subject: [PATCH 807/817] Unified: place a screw with its washer and nut and
+ make the holes it needs (Fastener)
+
+Fastener.place(kind, size, length, position, direction, through=[...], tapped=[...],
+washer, nut) puts a JIS socket head cap screw, countersunk screw or hex bolt
+(M2-M12, the sizes checked against the standards' tables in FastenerData.json),
+cuts JIS B 1001 clearance holes (class 1-3, countersink or counterbore) in the
+parts it goes through and a tapped hole with a cosmetic thread in the part it
+screws into (PartDesign Hole in a body, else cut from the shape), so that the
+design check sees no overlap without exclusions.
+
+The length is the shortest standard one that engages enough (1.0 d steel,
+1.5 d aluminium or unknown, a thin part all through; 2 pitches out of a nut)
+and does not hit what is beyond the tip (a T-slot's bottom, a blind hole's
+bottom); too short or too long is warned. The holes are recorded on the parts
+for hole tables (CSV), the placed parts are shelf originals and links that the
+assembly's BOM counts, and the screws carry FastenerShank* properties for the
+design check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt    |    4 +
+ src/Mod/Unified/Fastener.py       | 1353 +++++++++++++++++++++++++++++
+ src/Mod/Unified/FastenerData.json |  715 +++++++++++++++
+ src/Mod/Unified/TestFastener.py   |  326 +++++++
+ 4 files changed, 2398 insertions(+)
+ create mode 100644 src/Mod/Unified/Fastener.py
+ create mode 100644 src/Mod/Unified/FastenerData.json
+ create mode 100644 src/Mod/Unified/TestFastener.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index d119600b2..0bef2702d 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -90,6 +90,10 @@ if(BUILD_GUI)
+     list(APPEND Unified_Scripts SnapToolsGui.py SnapFaces.svg SnapAxes.svg PointToFace.svg MovePointToPoint.svg)
+ endif(BUILD_GUI)
+ 
++# Placing a screw with its washer and nut, and the clearance and tapped holes in the parts
++# (ねじを置く): JIS tables in FastenerData.json, tested headless ("FreeCADCmd -t TestFastener")
++list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
++
+ # Push/pull a face (面を動かす) and the dimensions on the model (形の上の寸法): what changes,
+ # tested headless ("FreeCADCmd -t TestPushPull", "FreeCADCmd -t TestDimensionLabels")
+ list(APPEND Unified_Scripts PushPull.py TestPushPull.py DimensionLabels.py TestDimensionLabels.py)
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+new file mode 100644
+index 000000000..f9cb75d3c
+--- /dev/null
++++ b/src/Mod/Unified/Fastener.py
+@@ -0,0 +1,1353 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""ねじを置く（締結部品の一括配置）: ボルト・座金・ナットを 1 回で置き、相手の部品に穴を開ける。
++
++ねじが通る部品にはキリ穴（JIS B 1001、既定は 2 級）、ねじ込む部品にはタップ穴（下穴＋化粧ねじ）を
++開けるので、ねじと部品が重ならない（設計の検査で除外を使わずに済む）。ねじの長さは、締める厚さ・
++座金・ナット・ねじ込み深さと、ねじの先にある部品（T 溝の奥の壁、止まり穴の底）から JIS の標準長さを
++選ぶ。寸法は FastenerData.json（規格の番号と出典つき）。
++
++使い方（FreeCAD の Python コンソール、またはスクリプト）::
++
++    import Fastener
++    plate = App.ActiveDocument.getObject("Plate")
++    block = App.ActiveDocument.getObject("Block")
++    # 六角穴付きボルト M5、長さは自動、板を通してブロックにねじ込む（平座金つき）
++    r = Fastener.place("CB", "M5", None, (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block])
++    print(r.length, r.warnings)
++    # 長さだけ知りたい（何も変えない）
++    print(Fastener.suggest("CB", "M5", (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block]))
++    # 皿ボルト、六角ボルト＋ナット
++    Fastener.place("皿", "M4", 12, (10, 10, 6), (0, 0, -1), through=[plate], tapped=[block], washer=None)
++    Fastener.place("六角ボルト", "M6", None, (30, 10, 6), (0, 0, -1), through=[plate, block], nut="hex")
++    # 穴の表（図面用）と部品表
++    Fastener.hole_table_csv([plate, block], "穴の表.csv")
++    Fastener.bom_csv(App.ActiveDocument, "ねじの部品表.csv")
++
++コマンドラインの使い方は ``freecadcmd-ja -c "import Fastener; Fastener.main()" -- --help``。
++
++The geometry and the bookkeeping are here (no GUI: FastenerGui.py is the task panel, tested
++headless by TestFastener.py). The parts placed are shelf parts (PartsShelf.py): a hidden original
++per kind, size and length, and a link to it for each one placed, so that the assembly's parts list
++(BOM) counts them.
++
++Properties for other tools (the design check reads them; see FASTENER_PROPERTIES below):
++on the original of a screw (``link.getLinkedObject(True)``), in the original's own coordinates —
++apply the link's ``getGlobalPlacement()`` to get them in the model:
++
++- FastenerShankDiameter (Length): the nominal diameter d of the shank (drawn at d, no thread)
++- FastenerShankStart (Vector): where the shank begins (under the head; a countersunk screw: where
++  its cone ends)
++- FastenerShankAxis (Vector): unit vector from the head toward the tip
++- FastenerShankLength (Length): from FastenerShankStart to the tip
++- FastenerTapDrill (Length), FastenerThreadPitch (Float): the thread
++- FastenerKind, FastenerSize, FastenerLength, FastenerStandard: what it is (also on nuts and washers)
++
++On each part that got holes: FastenerHoles (StringList, one JSON object per hole, in the part's own
++coordinates; see hole_records()).
++"""
++
++import json
++import math
++import os
++
++import FreeCAD as App
++
++import PartsShelf
++
++TOL = 1e-6
++HERE = os.path.dirname(os.path.abspath(__file__))
++DATA_FILE = os.path.join(HERE, "FastenerData.json")
++
++# The names other tools may read (the design check): kept in one place
++FASTENER_PROPERTIES = (
++    "FastenerKind", "FastenerSize", "FastenerLength", "FastenerStandard",
++    "FastenerShankDiameter", "FastenerShankStart", "FastenerShankAxis", "FastenerShankLength",
++    "FastenerTapDrill", "FastenerThreadPitch", "FastenerThreadDiameter",
++)
++HOLES_PROPERTY = "FastenerHoles"
++
++# Design conventions (not values of a standard; changeable by the caller where it matters)
++ENGAGE_STEEL = 1.0  # thread engagement in steel / cast iron: 1.0 d
++ENGAGE_ALUMINIUM = 1.5  # in aluminium and other soft materials, and when the material is unknown
++NUT_PROTRUSION_PITCHES = 2  # the screw comes out of a nut by at least 2 pitches
++THREAD_RUNOUT_PITCHES = 2  # a blind tapped hole: thread deeper than the screw goes by 2 pitches
++DRILL_BEYOND_PITCHES = 3  # the tap drill deeper than the full thread by 3 pitches (the tap's lead)
++DRILL_POINT_ANGLE = 118.0
++MIN_WALL = 1.0  # material left under a blind hole's drill point (mm)
++
++
++# --------------------------------------------------------------------------- the table
++_data = None
++
++
++def data():
++    """The dimension tables (FastenerData.json)"""
++    global _data
++    if _data is None:
++        with open(DATA_FILE, encoding="utf-8") as f:
++            _data = json.load(f)
++    return _data
++
++
++# The kinds by key, with the names people use for them
++KIND_ALIASES = {
++    "socket_head": ("socket_head", "cb", "shcs", "cap", "capscrew", "六角穴付きボルト", "キャップボルト", "キャップスクリュー",
++                    "六角穴付きボルト（キャップボルト）", "jis b 1176", "iso 4762", "iso4762"),
++    "countersunk": ("countersunk", "fcb", "csk", "flat", "皿", "皿ボルト", "六角穴付き皿ボルト", "皿キャップ",
++                    "jis b 1194", "iso 10642", "iso10642"),
++    "hex_bolt": ("hex_bolt", "hb", "hex", "hexbolt", "六角ボルト", "jis b 1180", "iso 4017", "iso4017"),
++    "hex_nut": ("hex_nut", "nut", "n", "ナット", "六角ナット", "jis b 1181", "iso 4032", "iso4032"),
++    "plain_washer": ("plain_washer", "plain", "washer", "w", "平座金", "平ワッシャ", "ワッシャ", "座金", "jis b 1256",
++                     "iso 7089", "iso7089"),
++}
++SCREWS = ("socket_head", "countersunk", "hex_bolt")
++
++
++def kind_key(kind):
++    """The key of a kind from what people call it ("CB", "皿", "六角ボルト" …); ValueError if unknown"""
++    text = str(kind).strip().lower()
++    for key, names in KIND_ALIASES.items():
++        if text in names:
++            return key
++    raise ValueError("ねじの種類が分かりません: {}（使えるもの: CB・皿・六角ボルト・六角ナット・平座金）".format(kind))
++
++
++def kind_info(kind):
++    return data()["kinds"][kind_key(kind)]
++
++
++def kind_name(kind):
++    return kind_info(kind)["name"]
++
++
++def size_name(size):
++    """"M5" from "M5", "m5", 5"""
++    if isinstance(size, (int, float)):
++        text = "M{:g}".format(size)
++    else:
++        text = str(size).strip().upper()
++        if not text.startswith("M"):
++            text = "M" + text
++    if text not in data()["sizes"]:
++        raise ValueError("ねじの呼びが表にありません: {}（{}）".format(size, "・".join(sizes())))
++    return text
++
++
++def sizes():
++    return list(data()["sizes"].keys())
++
++
++def size_info(size):
++    return data()["sizes"][size_name(size)]
++
++
++def dims(kind, size):
++    """The dimensions of a kind in a size (dict); ValueError if the table has none"""
++    key = kind_key(kind)
++    s = size_name(size)
++    table = data()["kinds"][key]["dims"]
++    if s not in table:
++        raise ValueError("{} の {} は表にありません（規格の表で確かめられた呼びだけ: {}）".format(
++            kind_name(key), s, "・".join(table.keys())))
++    return table[s]
++
++
++def standard_lengths(kind, size):
++    """The standard lengths of a screw (mm, shortest first); [] for a nut or a washer"""
++    key = kind_key(kind)
++    lengths = data()["kinds"][key].get("lengths", {})
++    return [float(x) for x in lengths.get(size_name(size), [])]
++
++
++def clearance(size, cls=2):
++    """The clearance hole of JIS B 1001 (class 1, 2 or 3)"""
++    c = size_info(size)["clearance"]
++    if cls not in (1, 2, 3):
++        raise ValueError("キリ穴の等級は 1・2・3 のどれか（JIS B 1001）: {}".format(cls))
++    return float(c[cls - 1])
++
++
++def thread_name(size):
++    """"M5x0.8": the name PartDesign's hole uses"""
++    pitch = "{:g}".format(size_info(size)["pitch"])
++    if "." not in pitch:
++        pitch += ".0"  # "M6x1.0", as PartDesign names it
++    return "{}x{}".format(size_name(size), pitch)
++
++
++def standard_text(kind):
++    info = kind_info(kind)
++    return info["standard"]
++
++
++# --------------------------------------------------------------------------- the shapes
++_shapes = {}
++
++
++def _hexagon(across_flats, height, z0=0.0):
++    import Part
++
++    r = across_flats / math.sqrt(3)  # circumradius
++    pts = [App.Vector(r * math.cos(math.radians(30 + 60 * i)), r * math.sin(math.radians(30 + 60 * i)), z0)
++           for i in range(6)]
++    face = Part.Face(Part.makePolygon(pts + [pts[0]]))
++    return face.extrude(App.Vector(0, 0, height))
++
++
++def _one_solid(shape):
++    try:
++        shape = shape.removeSplitter()
++    except Exception:
++        pass
++    if shape.ShapeType == "Compound" and len(shape.Solids) == 1:
++        return shape.Solids[0]
++    return shape
++
++
++def fastener_shape(kind, size, length=None):
++    """The shape of a fastener (drawn without thread, at the nominal diameter).
++
++    Screws: axis Z, the underside of the head on z = 0 and the shank toward -Z (a countersunk screw:
++    its top flush at z = 0, its length overall). Nuts and washers: on z = 0, toward +Z."""
++    import Part
++
++    key = kind_key(kind)
++    s = size_name(size)
++    cache = (key, s, float(length or 0))
++    if cache in _shapes:
++        return _shapes[cache].copy()
++    info = size_info(s)
++    d = float(info["d"])
++    m = dims(key, s)
++    V = App.Vector
++    if key in SCREWS:
++        if not length or float(length) <= 0:
++            raise ValueError("ねじの長さがありません")
++        L = float(length)
++        if key == "socket_head":
++            head = Part.makeCylinder(m["dk"] / 2, m["k"])
++            socket = _hexagon(m["s"], m["t"] + 1, m["k"] - m["t"])
++            head = head.cut(socket)
++            shank = Part.makeCylinder(d / 2, L, V(0, 0, -L))
++        elif key == "countersunk":
++            k = m["k"]
++            if L <= k:
++                raise ValueError("皿ボルトの長さが頭の高さ以下です")
++            head = Part.makeCone(d / 2, m["dk"] / 2, k, V(0, 0, -k))
++            # the socket's depth is drawn at 60 % of the head (a picture; not a value of the table)
++            socket = _hexagon(m["s"], 0.6 * k + 1, -0.6 * k)
++            head = head.cut(socket)
++            shank = Part.makeCylinder(d / 2, L - k, V(0, 0, -L))
++        else:  # hex_bolt
++            head = _hexagon(m["s"], m["k"])
++            shank = Part.makeCylinder(d / 2, L, V(0, 0, -L))
++        shape = _one_solid(head.fuse(shank))
++    elif key == "hex_nut":
++        # the thread is drawn at the tap drill (the design check takes a screw at d in it for a thread)
++        shape = _hexagon(m["s"], m["m"]).cut(Part.makeCylinder(info["tap_drill"] / 2, m["m"] + 2, V(0, 0, -1)))
++        shape = _one_solid(shape)
++    elif key == "plain_washer":
++        shape = Part.makeCylinder(m["d2"] / 2, m["h"]).cut(Part.makeCylinder(m["d1"] / 2, m["h"] + 2, V(0, 0, -1)))
++        shape = _one_solid(shape)
++    else:
++        raise ValueError(key)
++    if shape.isNull() or not shape.isValid() or len(shape.Solids) != 1:
++        raise ValueError("{} {} の形を作れませんでした".format(kind_name(key), s))
++    _shapes[cache] = shape
++    return shape.copy()
++
++
++def fastener_label(kind, size, length=None):
++    key = kind_key(kind)
++    s = size_name(size)
++    if key in SCREWS and length:
++        return "{} {}×{:g}".format(kind_name(key), s, float(length))
++    return "{} {}".format(kind_name(key), s)
++
++
++def _set(obj, name, ptype, value, doc, group="Fastener"):
++    if not hasattr(obj, name):
++        obj.addProperty(ptype, name, group, doc)
++    setattr(obj, name, value)
++
++
++def fastener_original(doc, kind, size, length=None):
++    """The hidden original of a fastener in this document (one per kind, size and length), with
++    the properties a parts list and the design check read"""
++    key = kind_key(kind)
++    s = size_name(size)
++    L = float(length) if (key in SCREWS and length) else None
++    okey = "fastener-jis:{}:{}:{}".format(key, s, "{:g}".format(L) if L else "")
++    label = fastener_label(key, s, L)
++    standard = standard_text(key)
++    props = {
++        "PartName": (kind_name(key), "Name of the part"),
++        "Standard": (standard, "Standard"),
++        "Size": ("{}×{:g}".format(s, L) if L else s, "Nominal size"),
++        "ShelfKind": ("fastener", "Kind of shelf part"),
++    }
++    obj = PartsShelf.ensure_original(doc, okey, label, lambda: fastener_shape(key, s, L), props)
++    info = size_info(s)
++    d = float(info["d"])
++    # What PartsShelf and the design check already read
++    for name, value, text in (("ThreadDiameter", d, "Nominal thread diameter"),
++                              ("TapDrill", float(info["tap_drill"]), "Tap drill diameter of the thread"),
++                              ("ScrewLength", L or 0.0, "Nominal length")):
++        _set(obj, name, "App::PropertyLength", value, text, "Shelf")
++    _set(obj, "FastenerKind", "App::PropertyString", key, "socket_head, countersunk, hex_bolt, hex_nut, plain_washer")
++    _set(obj, "FastenerSize", "App::PropertyString", s, "Nominal size (M5)")
++    _set(obj, "FastenerLength", "App::PropertyLength", L or 0.0, "Nominal length (0 for a nut or a washer)")
++    _set(obj, "FastenerStandard", "App::PropertyString", standard, "Standard")
++    _set(obj, "FastenerTapDrill", "App::PropertyLength", float(info["tap_drill"]), "Tap drill of the thread")
++    _set(obj, "FastenerThreadPitch", "App::PropertyFloat", float(info["pitch"]), "Pitch of the thread (coarse)")
++    _set(obj, "FastenerThreadDiameter", "App::PropertyLength", d, "Nominal diameter of the thread")
++    if key in SCREWS:
++        start = -dims(key, s)["k"] if key == "countersunk" else 0.0
++        _set(obj, "FastenerShankDiameter", "App::PropertyLength", d,
++             "The shank, drawn at the nominal diameter (the design check: the overlap with a tapped hole is the thread)")
++        _set(obj, "FastenerShankStart", "App::PropertyVector", App.Vector(0, 0, start),
++             "Where the shank begins, in the original's coordinates")
++        _set(obj, "FastenerShankAxis", "App::PropertyVector", App.Vector(0, 0, -1),
++             "From the head toward the tip, in the original's coordinates")
++        _set(obj, "FastenerShankLength", "App::PropertyLength", L + start,
++             "From FastenerShankStart to the tip")
++    obj.Label2 = standard
++    return obj
++
++
++# --------------------------------------------------------------------------- the parts
++def _global_shape(obj):
++    """The shape of a part in the model's coordinates"""
++    import Part
++
++    s = Part.getShape(obj, "", needSubElement=False, transform=False).copy()
++    pl = obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else App.Placement(obj.Placement)
++    s.Placement = pl
++    return s
++
++
++def _part_of(obj):
++    """The object that stands for a part: a feature inside a body is its body; a part that got
++    holes in a cut of its own (a parametric shape) is that cut"""
++    if obj is None:
++        return None
++    try:
++        body = obj.getParentGeoFeatureGroup()
++    except Exception:
++        body = None
++    if body is not None and body.isDerivedFrom("PartDesign::Body"):
++        obj = body
++    for o in getattr(obj, "InList", []):
++        if o.isDerivedFrom("Part::Cut") and hasattr(o, "FastenerCut") and o.Base == obj:
++            return o
++    return obj
++
++
++def _visible(obj):
++    try:
++        return PartsShelf._visible(obj)
++    except Exception:
++        return True
++
++
++def _is_fastener(obj):
++    return PartsShelf.is_fastener(obj)
++
++
++def other_solids(doc, skip=()):
++    """[(object, global shape)] of the visible parts of a document but `skip` and the fasteners"""
++    out = []
++    skip_names = {o.Name for o in skip if o is not None}
++    for o in doc.Objects:
++        if o.Name in skip_names or _is_fastener(o) or o.Name == PartsShelf.SHELF_GROUP:
++            continue
++        if o.isDerivedFrom("PartDesign::Body") or o.isDerivedFrom("App::Link"):
++            pass
++        elif o.isDerivedFrom("Part::Feature"):
++            parent = o.getParentGeoFeatureGroup() if hasattr(o, "getParentGeoFeatureGroup") else None
++            if parent is not None and parent.isDerivedFrom("PartDesign::Body"):
++                continue
++            if o.isDerivedFrom("Part::Part2DObject") or o.TypeId.startswith(("PartDesign::", "Sketcher::")):
++                continue
++            if any(g.Name == PartsShelf.SHELF_GROUP for g in o.InList):
++                continue
++            # the base of a cut is drawn by the cut
++            if any(p.isDerivedFrom("Part::Cut") or p.isDerivedFrom("Part::MultiCommon") or p.isDerivedFrom("Part::Fuse")
++                   for p in o.InList):
++                continue
++        else:
++            continue
++        if not _visible(o):
++            continue
++        try:
++            s = _global_shape(o)
++        except Exception:
++            continue
++        if s.isNull() or not s.Solids:
++            continue
++        out.append((o, s))
++    return out
++
++
++def _points(shape):
++    pts = [App.Vector(v.Point) for v in shape.Vertexes]
++    for e in shape.Edges:
++        try:
++            pts.extend(e.discretize(24))
++        except Exception:
++            pass
++    return pts
++
++
++def _probe(shape, origin, axis, radius, reach):
++    """Where along the axis (t from origin, mm) a shape has material within `radius` of it:
++    (t first, t last) or None"""
++    import Part
++
++    cyl = Part.makeCylinder(radius, 2 * reach, origin - axis * reach, axis)
++    try:
++        common = shape.common(cyl)
++    except Exception:
++        return None
++    if common.isNull() or common.Volume < 1e-7:
++        return None
++    ts = [(p - origin).dot(axis) for p in _points(common)]
++    if not ts:
++        return None
++    return min(ts), max(ts)
++
++
++def _reach(shapes, origin):
++    box = App.BoundBox()
++    for s in shapes:
++        box.add(s.BoundBox)
++    if not box.isValid():
++        return 100.0
++    return box.DiagonalLength + (box.Center - origin).Length + 10.0
++
++
++def _material_name(obj):
++    for name in ("ShapeMaterial", "Material"):
++        m = getattr(obj, name, None)
++        if m is None:
++            continue
++        text = getattr(m, "Name", None) or (m.get("Name") if isinstance(m, dict) else None) or str(m)
++        if text:
++            return text
++    return ""
++
++
++def engagement_factor(obj):
++    """How deep a screw goes into a part, as a multiple of d: 1.0 in steel, 1.5 in aluminium and
++    when the material is not known (the safe side)"""
++    text = _material_name(obj).lower()
++    if any(w in text for w in ("alu", "アルミ", "a50", "a60", "a70", "a20", "a10", "brass", "黄銅", "resin", "樹脂")):
++        return ENGAGE_ALUMINIUM
++    if any(w in text for w in ("steel", "鋼", "ss400", "s45c", "sus", "stainless", "iron", "鉄", "fc", "scm", "spcc")):
++        return ENGAGE_STEEL
++    return ENGAGE_ALUMINIUM
++
++
++# --------------------------------------------------------------------------- the plan
++class HoleSpec:
++    """A hole to make in a part: along the axis from t0 to t1 (mm from the surface where the screw
++    comes in), its kind ("clear" or "tap") and what goes with it"""
++
++    def __init__(self, part, kind, size, diameter, t0, t1, through):
++        self.part = part
++        self.kind = kind
++        self.size = size
++        self.diameter = diameter
++        self.t0 = t0
++        self.t1 = t1
++        self.through = through
++        self.clearance_class = None
++        self.cbore = None  # (diameter, depth)
++        self.csink = None  # (diameter, angle)
++        self.thread_depth = None  # tapped, blind
++        self.drill_depth = None
++
++    def __repr__(self):
++        return "HoleSpec({}, {}, {}, ⌀{:g}, {:.2f}..{:.2f}{})".format(
++            self.part.Label, self.kind, self.size, self.diameter, self.t0, self.t1, ", through" if self.through else "")
++
++
++class Plan:
++    """What place() is going to do: the length, the parts and where they go, the holes, what to
++    know (warnings, in Japanese)"""
++
++    def __init__(self):
++        self.kind = None
++        self.size = None
++        self.length = None
++        self.suggested = None  # the length the table gives for these parts (also when one was given)
++        self.lengths = []
++        self.origin = None  # on the surface, where the screw comes in
++        self.direction = None
++        self.seat = 0.0  # where the head sits (t)
++        self.grip = 0.0
++        self.tip_min = None
++        self.tip_max = None
++        self.blocker = None  # what the tip would hit (label)
++        self.items = []  # [(kind, size, length, placement)]
++        self.holes = []  # [HoleSpec]
++        self.warnings = []
++        self.notes = []
++        self.engagement = None  # the thread engaged (mm), or the nut's
++        self.engagement_needed = None
++        self.washer = None
++        self.nut = None
++        self.through = []
++        self.tapped = []
++        self.tap_mode = None  # "through" / "blind" / None
++
++    @property
++    def tip(self):
++        return self._tip(self.length) if self.length else None
++
++    def _tip(self, length):
++        return length if self.kind == "countersunk" else self.seat + length
++
++    def describe(self):
++        bits = [fastener_label(self.kind, self.size, self.length)]
++        if self.suggested and self.length != self.suggested:
++            bits.append("（表から選ぶなら {:g}）".format(self.suggested))
++        return "".join(bits)
++
++    def __repr__(self):
++        return "Plan({}, L={}, warnings={})".format(fastener_label(self.kind, self.size, self.length), self.length,
++                                                     self.warnings)
++
++
++def _placement(direction_into, at, local_up):
++    """The placement of a shape made along Z: its +Z along -direction_into (head up, out of the
++    material) when local_up is True, along direction_into when False; its origin at `at`"""
++    z = -direction_into if local_up else App.Vector(direction_into)
++    rot = App.Rotation(App.Vector(0, 0, 1), z)
++    return App.Placement(at, rot)
++
++
++def _objects(items):
++    out = []
++    for o in items or ():
++        if o is None:
++            continue
++        if isinstance(o, str):
++            doc = App.ActiveDocument
++            got = doc.getObject(o) if doc else None
++            if got is None and doc is not None:
++                found = doc.getObjectsByLabel(o)
++                got = found[0] if found else None
++            if got is None:
++                raise ValueError("部品が見つかりません: {}".format(o))
++            o = got
++        out.append(_part_of(o))
++    return out
++
++
++def plan(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), through=(), tapped=(),
++         washer="plain", nut=None, clearance_class=2, counterbore=False, engagement=None, tap_depth=None,
++         doc=None, obstacles=None):
++    """What place() would do, without changing anything. Same arguments as place()."""
++    p = Plan()
++    key = kind_key(kind)
++    if key not in SCREWS:
++        raise ValueError("ねじ（CB・皿・六角ボルト）を指定してください。ナット・座金は nut= と washer= で付けます")
++    s = size_name(size)
++    m = dims(key, s)  # ValueError if the table has no such size
++    info = size_info(s)
++    d, pitch, tap = float(info["d"]), float(info["pitch"]), float(info["tap_drill"])
++    p.kind, p.size = key, s
++    p.lengths = standard_lengths(key, s)
++    n = App.Vector(direction)
++    if n.Length < TOL:
++        raise ValueError("向きが 0 です")
++    n.normalize()
++    origin = App.Vector(position)
++    through = _objects(through)
++    tapped = _objects(tapped)
++    p.through, p.tapped = through, tapped
++    if doc is None:
++        doc = (through + tapped)[0].Document if (through or tapped) else App.ActiveDocument
++    washer_key = None
++    if washer:
++        washer_key = kind_key(washer)
++        if washer_key != "plain_washer":
++            raise ValueError("座金は平座金（\"plain\"）だけです")
++        dims(washer_key, s)
++    nut_key = None
++    if nut:
++        nut_key = "hex_nut" if (nut is True or str(nut).lower() in ("hex", "六角")) else kind_key(nut)
++        if nut_key != "hex_nut":
++            raise ValueError("ナットは六角ナット（\"hex\"）だけです")
++        dims(nut_key, s)
++    if key == "countersunk" and washer_key:
++        washer_key = None  # a countersunk head sits in its countersink, without a washer
++    if counterbore and key != "socket_head":
++        p.warnings.append("ざぐりは六角穴付きボルト（CB）だけです。ざぐりは付けません。")
++        counterbore = False
++    if counterbore and not info.get("counterbore"):
++        p.warnings.append("{} のざぐりの寸法は表にありません。ざぐりは付けません。".format(s))
++        counterbore = False
++    if counterbore and washer_key:
++        washer_key = None  # the washer is wider than the counterbore
++        p.notes.append("ざぐりに入るので平座金は付けません。")
++    p.washer, p.nut = washer_key, nut_key
++
++    # The parts along the axis: their extent under the head (an existing hole is inside it)
++    foot = max(m.get("dk", 0), m.get("s", 0) * 2 / math.sqrt(3), dims("plain_washer", s)["d2"] if washer_key else 0, 2 * d) / 2 + 0.5
++    shapes = {}
++    for o in through + tapped:
++        try:
++            shapes[o.Name] = _global_shape(o)
++        except Exception as e:
++            raise ValueError("{} の形を読めません: {}".format(o.Label, e))
++    reach = _reach(list(shapes.values()) or [], origin)
++    spans = {}
++    for o in through + tapped:
++        iv = _probe(shapes[o.Name], origin, n, foot, reach)
++        if iv is None:
++            p.warnings.append("{} はねじの軸の上にありません。穴は開けません。".format(o.Label))
++        else:
++            spans[o.Name] = iv
++    through = [o for o in through if o.Name in spans]
++    tapped = [o for o in tapped if o.Name in spans]
++    if not through and not tapped:
++        raise ValueError("ねじの軸の上に、通す部品もねじ込む部品もありません（位置と向きを確かめてください）")
++    # The surface: where the first part begins (a point clicked a little off is moved onto it)
++    t0 = min(spans[o.Name][0] for o in through + tapped)
++    if abs(t0) > 0.05:
++        p.notes.append("位置を部品の面まで {:+.2f} mm 動かしました。".format(t0))
++    origin = origin + n * t0
++    spans = {k: (a - t0, b - t0) for k, (a, b) in spans.items()}
++    p.origin, p.direction = origin, n
++    through.sort(key=lambda o: spans[o.Name][0])
++    tapped.sort(key=lambda o: spans[o.Name][0])
++
++    # Where the head sits
++    if key == "countersunk":
++        p.seat = 0.0
++    elif counterbore:
++        p.seat = float(info["counterbore"][1])
++    elif washer_key:
++        p.seat = -float(dims(washer_key, s)["h"])
++    else:
++        p.seat = 0.0
++    grip_end = max((spans[o.Name][1] for o in through), default=0.0)
++    p.grip = grip_end - max(p.seat, 0.0)
++
++    # The holes in the parts it goes through
++    c = clearance(s, clearance_class)
++    for i, o in enumerate(through):
++        a, b = spans[o.Name]
++        h = HoleSpec(o, "clear", s, c, a, b, True)
++        h.clearance_class = clearance_class
++        if i == 0 and a < 0.05:
++            if key == "countersunk":
++                h.csink = (float(m["dk"]), 90.0)
++            elif counterbore:
++                h.cbore = (float(info["counterbore"][0]), float(info["counterbore"][1]))
++        p.holes.append(h)
++        if i > 0:
++            gap = a - spans[through[i - 1].Name][1]
++            if gap > 0.05:
++                p.notes.append("{} と {} の間に {:.2f} mm のすき間があります。".format(through[i - 1].Label, o.Label, gap))
++
++    # How long the screw has to be (tip_min) and may be (tip_max)
++    other = obstacles if obstacles is not None else other_solids(doc, skip=through + tapped)
++    tip_max, blocker = None, None
++    probe_r = min(d / 2 * 0.98, tap / 2 + 0.5 * (d - tap) / 2)
++    for o, shape in other:
++        iv = _probe(shape, origin, n, probe_r, reach)
++        if iv is None or iv[1] <= max(p.seat, 0.0) + 0.05:
++            continue  # behind the head (or above it)
++        if iv[0] < grip_end - 0.05:
++            p.warnings.append("{} がねじの通り道にあります（通す部品にもねじ込む部品にも入っていません）。".format(o.Label))
++        if tip_max is None or iv[0] < tip_max:
++            tip_max, blocker = iv[0], o.Label
++    tip_min = None
++    if tapped:
++        tp = tapped[0]
++        if len(tapped) > 1:
++            p.warnings.append("ねじ込む部品は 1 つだけ使います（{}）。".format(tp.Label))
++        a, b = spans[tp.Name]
++        if a - grip_end > 0.05:
++            p.notes.append("{} までに {:.2f} mm 何もない所を通ります。".format(tp.Label, a - grip_end))
++        thick = b - a
++        factor = float(engagement) if engagement else engagement_factor(tp)
++        need = factor * d
++        cone = (tap / 2) / math.tan(math.radians(DRILL_POINT_ANGLE / 2))
++        extra = (THREAD_RUNOUT_PITCHES + DRILL_BEYOND_PITCHES) * pitch
++        mode = tap_depth
++        if mode is None:
++            # Blind when the part is thick enough for the thread, the tap's lead and a wall under it
++            mode = "blind" if thick >= need + extra + cone + MIN_WALL else "through"
++        if isinstance(mode, (int, float)) and not isinstance(mode, bool):
++            mode = float(mode)
++        p.tap_mode = "through" if mode == "through" else "blind"
++        if p.tap_mode == "through":
++            tip_min = a + min(need, thick)
++            if need > thick + 1e-6:
++                p.notes.append("{} は {:.1f} mm 厚で、ねじ込み {:.1f} mm（{:g}d）に足りません。全部の厚さにかけます。".format(
++                    tp.Label, thick, need, factor))
++        else:
++            tip_min = a + need
++            room = thick - extra - cone - MIN_WALL
++            if isinstance(mode, float):
++                room = min(room, mode - THREAD_RUNOUT_PITCHES * pitch)
++            limit = a + room
++            if tip_max is None or limit < tip_max:
++                tip_max, blocker = limit, "{} の止まり穴の底".format(tp.Label)
++        h = HoleSpec(tp, "tap", s, tap, a, b, p.tap_mode == "through")
++        p.holes.append(h)
++        p.engagement_needed = min(need, thick) if p.tap_mode == "through" else need
++    elif nut_key:
++        nm = dims(nut_key, s)
++        start = grip_end + (float(dims(washer_key, s)["h"]) if washer_key else 0.0)
++        tip_min = start + float(nm["m"]) + NUT_PROTRUSION_PITCHES * pitch
++    else:
++        tip_min = grip_end
++        p.warnings.append("ねじ込む部品もナットもありません。ねじは何にもかかりません。")
++    p.tip_min, p.tip_max, p.blocker = tip_min, tip_max, blocker
++
++    # The length: the shortest standard one that holds and does not hit
++    fits = [L for L in p.lengths if p._tip(L) >= tip_min - 1e-6 and (tip_max is None or p._tip(L) <= tip_max + 1e-6)]
++    if fits:
++        p.suggested = fits[0]
++    elif p.lengths:
++        long_enough = [L for L in p.lengths if p._tip(L) >= tip_min - 1e-6]
++        short_enough = [L for L in p.lengths if tip_max is None or p._tip(L) <= tip_max + 1e-6]
++        if not long_enough:
++            p.suggested = p.lengths[-1]
++            p.warnings.append("標準の長さ（{:g} mm まで）では足りません。{:.1f} mm 以上が要ります。".format(
++                p.lengths[-1], tip_min - (0 if key == "countersunk" else p.seat)))
++        elif short_enough:
++            # Nothing both holds and fits: one that does not hit (and says it holds too little)
++            p.suggested = short_enough[-1]
++        else:
++            p.suggested = long_enough[0]
++    p.length = float(length) if length else p.suggested
++    if not p.length:
++        raise ValueError("{} の標準の長さが表にありません".format(fastener_label(key, s)))
++    if length and p.lengths and float(length) not in p.lengths:
++        p.notes.append("{:g} mm は JIS の標準の長さではありません（{}）。".format(
++            float(length), "・".join("{:g}".format(x) for x in p.lengths)))
++
++    # What the length gives: too short, too long
++    tip = p._tip(p.length)
++    if tip < tip_min - 1e-6:
++        if tapped:
++            p.warnings.append("ねじが短すぎます: {} へのかかりが {:.1f} mm（{:.1f} mm 以上ほしい）。".format(
++                tapped[0].Label, max(0.0, tip - spans[tapped[0].Name][0]), tip_min - spans[tapped[0].Name][0]))
++        elif nut_key:
++            p.warnings.append("ねじが短すぎます: ナットから {:.1f} mm しか出ません（{:g} 山 = {:.1f} mm 以上ほしい）。".format(
++                tip - (tip_min - NUT_PROTRUSION_PITCHES * pitch), NUT_PROTRUSION_PITCHES, NUT_PROTRUSION_PITCHES * pitch))
++        else:
++            p.warnings.append("ねじが短すぎます: 締める部品を通り抜けません。")
++    if tip_max is not None and tip > tip_max + 1e-6:
++        p.warnings.append("ねじが長すぎます: 先が {} に {:.1f} mm 当たります（{:g} mm までなら当たりません）。".format(
++            blocker, tip - tip_max, max([L for L in p.lengths if p._tip(L) <= tip_max + 1e-6], default=0)))
++    if tapped:
++        a = spans[tapped[0].Name][0]
++        b = spans[tapped[0].Name][1]
++        p.engagement = max(0.0, min(tip, b) - a)
++        h = p.holes[-1]
++        if p.tap_mode == "blind":
++            thread = max(0.0, tip - a) + THREAD_RUNOUT_PITCHES * pitch
++            if isinstance(tap_depth, (int, float)) and not isinstance(tap_depth, bool):
++                thread = float(tap_depth)
++            thread = math.ceil(thread * 2 - 1e-9) / 2  # to 0.5 mm
++            drill = thread + DRILL_BEYOND_PITCHES * pitch
++            drill = math.ceil(drill * 2 - 1e-9) / 2
++            if drill + cone > b - a - 1e-6:
++                p.warnings.append("{} の止まり穴（下穴 {:g} mm＋先端）が部品を突き抜けます。".format(tapped[0].Label, drill))
++                drill = max(thread, b - a - cone - 0.1)
++            h.thread_depth, h.drill_depth = thread, drill
++            h.t1 = a + drill
++        else:
++            h.thread_depth = b - a
++    elif nut_key:
++        start = grip_end + (float(dims(washer_key, s)["h"]) if washer_key else 0.0)
++        p.engagement = max(0.0, min(tip, start + float(dims(nut_key, s)["m"])) - start)
++
++    # The parts and where they go
++    L = p.length
++    p.items.append((key, s, L, _placement(n, origin + n * p.seat, True)))
++    if washer_key:
++        p.items.append((washer_key, s, None, _placement(n, origin + n * p.seat, False)))
++    if nut_key and not tapped:
++        at = grip_end
++        if washer_key:
++            p.items.append((washer_key, s, None, _placement(n, origin + n * at, False)))
++            at += float(dims(washer_key, s)["h"])
++        p.items.append((nut_key, s, None, _placement(n, origin + n * at, False)))
++    elif nut_key and tapped:
++        p.notes.append("ねじ込む部品があるのでナットは付けません。")
++    return p
++
++
++def suggest(kind, size, position, direction, through=(), tapped=(), **options):
++    """The standard length for these parts and what to know: (length, [warnings])"""
++    p = plan(kind, size, None, position, direction, through, tapped, **options)
++    return p.suggested, list(p.warnings)
++
++
++# --------------------------------------------------------------------------- the holes
++def _local_frame(part):
++    """The placement from the part's own coordinates to the model's"""
++    try:
++        return part.getGlobalPlacement()
++    except Exception:
++        return App.Placement(part.Placement)
++
++
++def _tool(h, origin, n):
++    """The solid a hole spec cuts (model coordinates)"""
++    import Part
++
++    def cyl(r, t0, t1):
++        return Part.makeCylinder(r, t1 - t0, origin + n * t0, n)
++
++    pieces = []
++    if h.through:
++        pieces.append(cyl(h.diameter / 2, h.t0 - 1.0, h.t1 + 1.0))
++    else:
++        depth = h.drill_depth
++        pieces.append(cyl(h.diameter / 2, h.t0 - 1.0, h.t0 + depth))
++        cone_h = (h.diameter / 2) / math.tan(math.radians(DRILL_POINT_ANGLE / 2))
++        pieces.append(Part.makeCone(h.diameter / 2, 0, cone_h, origin + n * (h.t0 + depth), n))
++    if h.cbore:
++        pieces.append(cyl(h.cbore[0] / 2, h.t0 - 1.0, h.t0 + h.cbore[1]))
++    if h.csink:
++        D = h.csink[0]
++        # 90°: from ⌀D on the surface (and wider above it) down to the clearance hole
++        depth = (D - h.diameter) / 2
++        pieces.append(Part.makeCone(D / 2 + 1.0, h.diameter / 2, depth + 1.0, origin + n * (h.t0 - 1.0), n))
++    tool = pieces[0]
++    for x in pieces[1:]:
++        tool = tool.fuse(x)
++    return _one_solid(tool)
++
++
++def _record(h, origin, n, frame, fastener_name):
++    """The hole as a dict, in the part's own coordinates"""
++    inv = frame.inverse()
++    at = inv.multVec(origin + n * h.t0)
++    axis = inv.Rotation.multVec(n)
++    rec = {
++        "kind": h.kind,
++        "size": h.size,
++        "diameter": round(h.diameter, 4),
++        "through": bool(h.through),
++        "depth": round(h.t1 - h.t0, 4),
++        "at": [round(at.x, 4), round(at.y, 4), round(at.z, 4)],
++        "axis": [round(axis.x, 6), round(axis.y, 6), round(axis.z, 6)],
++        "fastener": fastener_name or "",
++    }
++    if h.kind == "clear":
++        rec["clearance_class"] = h.clearance_class
++        rec["standard"] = "JIS B 1001"
++    if h.kind == "tap":
++        rec["thread"] = thread_name(h.size)
++        rec["thread_depth"] = round(h.thread_depth, 4) if h.thread_depth is not None else None
++        rec["drill_depth"] = round(h.drill_depth, 4) if h.drill_depth is not None else None
++        rec["cosmetic_thread"] = True
++    if h.cbore:
++        rec["cbore"] = [h.cbore[0], h.cbore[1]]
++    if h.csink:
++        rec["csink"] = [h.csink[0], h.csink[1]]
++    return rec
++
++
++def _add_record(part, rec):
++    if not hasattr(part, HOLES_PROPERTY):
++        part.addProperty("App::PropertyStringList", HOLES_PROPERTY, "Fastener",
++                         "The holes made for fasteners (JSON each, in the part's coordinates): for hole tables")
++    part.FastenerHoles = list(part.FastenerHoles) + [json.dumps(rec, ensure_ascii=False)]
++
++
++def hole_records(part):
++    """The holes recorded on a part: [dict] with kind ("clear"/"tap"), size, diameter, through,
++    depth, at (the hole's start on the surface), axis (into the part), thread, thread_depth,
++    drill_depth, cbore [⌀, depth], csink [⌀, angle], clearance_class, fastener (the link's name)"""
++    part = _part_of(part)
++    out = []
++    for text in getattr(part, HOLES_PROPERTY, []) or []:
++        try:
++            out.append(json.loads(text))
++        except ValueError:
++            pass
++    return out
++
++
++def _cut_part(part, tool):
++    """Cut a solid (model coordinates) out of a part that is no body. A plain Part::Feature gets
++    the new shape; a parametric one (a box, a cut …) gets a Part::Cut of its own that stays
++    parametric. Returns the object that is now the part."""
++    frame = _local_frame(part)
++    if part.TypeId == "Part::Feature":
++        local = part.Shape.copy()
++        local.Placement = App.Placement()
++        # the tool in the part's own coordinates (those of its shape without its placement)
++        t = tool.copy()
++        t.transformShape(frame.inverse().toMatrix())
++        result = _one_solid(local.cut(t))
++        result.Placement = part.Placement
++        part.Shape = result
++        return part
++    if part.isDerivedFrom("Part::Cut") and hasattr(part, "FastenerCut"):
++        holder = part.Tool
++        t = tool.copy()
++        t.transformShape(_local_frame(part).multiply(part.Placement.inverse()).inverse().toMatrix())
++        holder.Shape = holder.Shape.fuse(t).removeSplitter() if not holder.Shape.isNull() else t
++        part.touch()
++        return part
++    doc = part.Document
++    parent = part.getParentGeoFeatureGroup() if hasattr(part, "getParentGeoFeatureGroup") else None
++    holder = doc.addObject("Part::Feature", "FastenerHoleTool")
++    t = tool.copy()
++    # in the coordinates of the container (the cut's shape is there)
++    container = frame.multiply(part.Placement.inverse())
++    t.transformShape(container.inverse().toMatrix())
++    holder.Shape = t
++    holder.Label = "{} の穴（ねじ）".format(part.Label)
++    cut = doc.addObject("Part::Cut", "FastenerCut")
++    cut.Base = part
++    cut.Tool = holder
++    label = part.Label
++    cut.addProperty("App::PropertyBool", "FastenerCut", "Fastener", "Holes for fasteners cut out of the base")
++    cut.FastenerCut = True
++    if parent is not None:
++        parent.addObject(cut)
++        try:
++            parent.addObject(holder)
++        except Exception:
++            pass
++    part.Label = label + "（穴の前）"
++    cut.Label = label
++    for o in (part, holder):
++        try:
++            o.Visibility = False
++        except Exception:
++            pass
++    # what was recorded on the base goes with the part
++    if hasattr(part, HOLES_PROPERTY):
++        for text in part.FastenerHoles:
++            _add_record(cut, json.loads(text))
++    return cut
++
++
++def _hole_in_body(body, h, origin, n):
++    """A PartDesign hole in a body: a sketch with the circle on the hole's surface, and the hole
++    (a tapped one with its cosmetic thread)"""
++    frame = _local_frame(body)
++    inv = frame.inverse()
++    at = inv.multVec(origin + n * h.t0)
++    out = inv.Rotation.multVec(-n)  # the sketch's normal: out of the material
++    sk = body.newObject("Sketcher::SketchObject", "FastenerHoleSketch")
++    try:
++        sk.AttachmentSupport = []
++    except Exception:
++        pass
++    sk.MapMode = "Deactivated"
++    sk.Placement = App.Placement(at, App.Rotation(App.Vector(0, 0, 1), out))
++    import Part
++
++    sk.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), h.diameter / 2), False)
++    sk.Visibility = False
++    hole = body.newObject("PartDesign::Hole", "FastenerHole")
++    hole.Profile = sk
++    if h.kind == "tap":
++        hole.ThreadType = "ISOMetricProfile"
++        hole.ThreadSize = thread_name(h.size)
++        hole.Threaded = True
++        hole.ModelThread = False
++        try:
++            hole.CosmeticThread = True
++        except Exception:
++            pass
++    else:
++        hole.ThreadType = "None"
++        hole.Threaded = False
++        hole.Diameter = h.diameter
++    if h.through:
++        hole.DepthType = "ThroughAll"
++    else:
++        hole.DepthType = "Dimension"
++        hole.Depth = h.drill_depth
++        hole.DrillPoint = "Angled"
++        try:
++            hole.ThreadDepthType = "Dimension"
++            hole.ThreadDepth = h.thread_depth
++        except Exception:
++            pass
++    if h.cbore:
++        hole.HoleCutType = "Counterbore"
++        hole.HoleCutCustomValues = True
++        hole.HoleCutDiameter = h.cbore[0]
++        hole.HoleCutDepth = h.cbore[1]
++    elif h.csink:
++        hole.HoleCutType = "Countersink"
++        hole.HoleCutCustomValues = True
++        hole.HoleCutDiameter = h.csink[0]
++        hole.HoleCutCountersinkAngle = h.csink[1]
++    hole.Label = "{} {}".format("タップ穴" if h.kind == "tap" else "キリ穴", h.size)
++    hole.Document.recompute()
++    if h.kind == "tap" and abs(float(hole.Diameter) - h.diameter) > 1e-6:
++        # the hole of PartDesign has the same tap drills (ISO 2306); if not, ours
++        App.Console.PrintWarning("Fastener: tap drill {} of PartDesign, {} in the table\n".format(
++            float(hole.Diameter), h.diameter))
++    return hole
++
++
++def make_hole(h, origin, n, fastener_name=None):
++    """Make a hole spec in its part; returns the object that is now the part"""
++    part = h.part
++    if part.isDerivedFrom("PartDesign::Body"):
++        _hole_in_body(part, h, origin, n)
++        target = part
++    else:
++        target = _cut_part(part, _tool(h, origin, n))
++    _add_record(target, _record(h, origin, n, _local_frame(target), fastener_name))
++    return target
++
++
++# --------------------------------------------------------------------------- placing
++class Result:
++    """What place() did: the screw, washers and nut (links), the length, the parts with holes,
++    and what to know"""
++
++    def __init__(self, plan):
++        self.plan = plan
++        self.screw = None
++        self.washers = []
++        self.nut = None
++        self.objects = []
++        self.parts = []
++        self.length = plan.length
++        self.suggested = plan.suggested
++        self.warnings = list(plan.warnings)
++        self.notes = list(plan.notes)
++
++    def __repr__(self):
++        return "Result({}, warnings={})".format(fastener_label(self.plan.kind, self.plan.size, self.length),
++                                                self.warnings)
++
++
++def place(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), through=(), tapped=(),
++          washer="plain", nut=None, clearance_class=2, counterbore=False, engagement=None, tap_depth=None,
++          holes=True, container=None, doc=None):
++    """Place a screw (with a plain washer under the head, and a nut) and make its holes.
++
++    kind: "CB" (六角穴付きボルト, JIS B 1176), "皿" / "FCB" (六角穴付き皿ボルト, JIS B 1194), "六角ボルト" /
++        "HB" (JIS B 1180, 全ねじ); size: "M2" … "M12"; length: mm, or None to take the shortest
++        standard length that holds and does not hit what is beyond.
++    position: where the screw comes in, on the surface of the first part (model coordinates);
++        direction: into the parts (toward the tip).
++    through: the parts it goes through (clearance holes, JIS B 1001 class `clearance_class` 1–3;
++        the first one gets the countersink of a countersunk screw, or a counterbore if
++        `counterbore` is true); tapped: the part it screws into (a tapped hole with a cosmetic
++        thread: a PartDesign hole in a body, else cut out of the shape, with the thread recorded).
++    washer: "plain" or None (also under the nut); nut: "hex" (or True) or None.
++    engagement: how deep into the tapped part, × d (default 1.0 in steel, 1.5 in aluminium or an
++        unknown material); tap_depth: None (blind if the part is thick enough), "through", or the
++        thread depth in mm.
++    holes: False to place the parts only. Returns a Result (links, length, warnings)."""
++    p = plan(kind, size, length, position, direction, through, tapped, washer=washer, nut=nut,
++             clearance_class=clearance_class, counterbore=counterbore, engagement=engagement,
++             tap_depth=tap_depth, doc=doc)
++    if doc is None:
++        doc = (p.through + p.tapped)[0].Document if (p.through or p.tapped) else App.ActiveDocument
++    r = Result(p)
++    for k, s, L, pl in p.items:
++        original = fastener_original(doc, k, s, L)
++        link = PartsShelf.place_link(doc, original, pl, container)
++        if not hasattr(link, "FastenerQuantity"):
++            link.addProperty("App::PropertyInteger", "FastenerQuantity", "Fastener", "How many this link stands for")
++        link.FastenerQuantity = 1
++        r.objects.append(link)
++        if k in SCREWS:
++            r.screw = link
++        elif k == "plain_washer":
++            r.washers.append(link)
++        elif k == "hex_nut":
++            r.nut = link
++    if r.screw is not None:
++        # The screw goes with its hole when the hole moves (FollowGui)
++        first = p.holes[0] if p.holes else None
++        if first is not None:
++            class _H:
++                pass
++
++            hh = _H()
++            hh.entry, hh.direction, hh.diameter = p.origin, p.direction, first.diameter
++            for link in r.objects:
++                try:
++                    PartsShelf._remember_hole(link, hh)
++                except Exception:
++                    pass
++    if holes:
++        for h in p.holes:
++            target = make_hole(h, p.origin, p.direction, r.screw.Name if r.screw else None)
++            if target not in r.parts:
++                r.parts.append(target)
++    doc.recompute()
++    for w in r.warnings:
++        App.Console.PrintWarning("ねじを置く: {}\n".format(w))
++    return r
++
++
++# --------------------------------------------------------------------------- hole table
++def hole_spec_text(rec):
++    """The hole as a drawing says it: "⌀5.5キリ", "M5タップ 深さ10（下穴⌀4.2 深さ12.5）" …"""
++    if rec.get("kind") == "tap":
++        size = rec.get("size", "")
++        if rec.get("through"):
++            text = "{}タップ 通し".format(size)
++        else:
++            text = "{}タップ 深さ{:g}（下穴⌀{:g} 深さ{:g}）".format(size, rec.get("thread_depth") or 0,
++                                                            rec.get("diameter"), rec.get("drill_depth") or 0)
++    else:
++        text = "⌀{:g}キリ".format(rec.get("diameter"))
++        if rec.get("through", True):
++            text += " 通し"
++    if rec.get("cbore"):
++        text += "、⌀{:g}深ざぐり 深さ{:g}".format(rec["cbore"][0], rec["cbore"][1])
++    if rec.get("csink"):
++        text += "、皿ざぐり ⌀{:g}×{:g}°".format(rec["csink"][0], rec["csink"][1])
++    return text
++
++
++def hole_depth_text(rec):
++    if rec.get("through", True):
++        return "通し"
++    if rec.get("kind") == "tap":
++        return "{:g}".format(rec.get("thread_depth") or 0)
++    return "{:g}".format(rec.get("depth") or 0)
++
++
++def _mark(i):
++    letters = ""
++    i += 1
++    while i:
++        i, r = divmod(i - 1, 26)
++        letters = chr(ord("A") + r) + letters
++    return letters
++
++
++def hole_table(parts):
++    """The hole table of parts (or of a document): the same holes together, in the parts' own
++    coordinates. [{"part", "mark", "spec", "kind" ("キリ"/"タップ"), "depth", "count",
++    "positions": [(x, y, z)]}]"""
++    if hasattr(parts, "Objects"):
++        parts = [o for o in parts.Objects if hasattr(o, HOLES_PROPERTY)]
++    rows = []
++    for part in parts:
++        part = _part_of(part)
++        groups = {}
++        order = []
++        for rec in hole_records(part):
++            spec = hole_spec_text(rec)
++            if spec not in groups:
++                groups[spec] = []
++                order.append(spec)
++            groups[spec].append(rec)
++        for spec in order:
++            recs = groups[spec]
++            rows.append({
++                "part": part.Label,
++                "mark": _mark(len([r for r in rows if r["part"] == part.Label])),
++                "spec": spec,
++                "kind": "タップ" if recs[0].get("kind") == "tap" else "キリ",
++                "size": recs[0].get("size"),
++                "depth": hole_depth_text(recs[0]),
++                "count": len(recs),
++                "positions": [tuple(r["at"]) for r in recs],
++            })
++    return rows
++
++
++HOLE_TABLE_HEADER = ["部品", "記号", "X", "Y", "Z", "種類", "呼び", "穴", "深さ", "個数"]
++
++
++def hole_table_lines(parts):
++    """The hole table as rows of text (the header first), one row per hole"""
++    out = [HOLE_TABLE_HEADER]
++    for row in hole_table(parts):
++        for i, (x, y, z) in enumerate(row["positions"]):
++            out.append([row["part"], "{}{}".format(row["mark"], i + 1), "{:g}".format(round(x, 3)),
++                        "{:g}".format(round(y, 3)), "{:g}".format(round(z, 3)), row["kind"], row["size"],
++                        row["spec"], row["depth"], str(row["count"])])
++    return out
++
++
++def hole_table_csv(parts, path):
++    """Write the hole table as CSV (UTF-8 with BOM, opens in Excel); returns the number of holes"""
++    import csv
++
++    lines = hole_table_lines(parts)
++    with open(path, "w", encoding="utf-8-sig", newline="") as f:
++        csv.writer(f).writerows(lines)
++    return len(lines) - 1
++
++
++def hole_table_annotation(page, parts, x=None, y=None):
++    """The hole table on a drawing page: a text block with one line per kind of hole (記号・穴・
++    深さ・個数), at the bottom left. Returns the annotation, or None if there are no holes."""
++    rows = hole_table(parts)
++    if not rows:
++        return None
++    doc = page.Document
++    lines = ["穴の表（記号  穴  深さ  個数）"]
++    for r in rows:
++        lines.append("{} {}  {}  深さ {}  {}個".format(r["part"], r["mark"], r["spec"], r["depth"], r["count"]))
++    ann = doc.addObject("TechDraw::DrawViewAnnotation", "HoleTable")
++    page.addView(ann)
++    ann.Text = lines
++    try:
++        ann.TextSize = 3.0
++    except Exception:
++        pass
++    ann.X = x if x is not None else 60
++    ann.Y = y if y is not None else 12 + 4.5 * len(lines)
++    ann.Label = "穴の表"
++    return ann
++
++
++# --------------------------------------------------------------------------- parts list
++def bom(doc):
++    """The fasteners of a document, counted: [{"name", "kind", "size", "length", "standard",
++    "quantity"}] (one row per kind, size and length)"""
++    rows = {}
++    for o in doc.Objects:
++        if not o.isDerivedFrom("App::Link"):
++            continue
++        try:
++            t = o.getLinkedObject(True)
++        except Exception:
++            continue
++        if not hasattr(t, "FastenerKind"):
++            continue
++        key = t.Name
++        if key not in rows:
++            rows[key] = {"name": t.Label, "kind": t.FastenerKind, "size": t.FastenerSize,
++                         "length": float(t.FastenerLength) or None, "standard": t.FastenerStandard, "quantity": 0}
++        rows[key]["quantity"] += int(getattr(o, "FastenerQuantity", 1) or 1)
++    return sorted(rows.values(), key=lambda r: (r["kind"], float(r["size"][1:]), r["length"] or 0))
++
++
++def bom_csv(doc, path):
++    import csv
++
++    rows = bom(doc)
++    with open(path, "w", encoding="utf-8-sig", newline="") as f:
++        w = csv.writer(f)
++        w.writerow(["品名", "呼び", "長さ", "規格", "数量"])
++        for r in rows:
++            w.writerow([kind_name(r["kind"]), r["size"], "{:g}".format(r["length"]) if r["length"] else "",
++                        r["standard"], r["quantity"]])
++    return len(rows)
++
++
++# --------------------------------------------------------------------------- command line
++HELP = """ねじを置く（Fastener）: ボルト・座金・ナットを置き、相手の部品にキリ穴・タップ穴を開ける
++
++使い方:
++  freecadcmd-ja -c "import Fastener; Fastener.main()" -- --help
++  freecadcmd-ja -c "import Fastener; Fastener.main()" -- --lengths CB M5
++  freecadcmd-ja -c "import Fastener; Fastener.main()" -- --holes model.FCStd [-o 穴の表.csv]
++  freecadcmd-ja -c "import Fastener; Fastener.main()" -- --bom model.FCStd [-o 部品表.csv]
++  freecadcmd-ja -c "import Fastener; Fastener.main()" -- --sizes
++
++  --lengths 種類 呼び   JIS の標準の長さ（mm）
++  --sizes               表にある呼びと種類（キリ穴 1・2・3 級、下穴、ざぐり）
++  --holes 文書          ねじを置いて開けた穴の表（1 行 1 穴、CSV。-o が無ければ標準出力）
++  --bom 文書            置いたねじ・座金・ナットの数（CSV）
++
++種類: CB（六角穴付きボルト JIS B 1176）・皿（六角穴付き皿ボルト JIS B 1194）・六角ボルト（JIS B 1180）
++      ・六角ナット（JIS B 1181）・平座金（JIS B 1256）。呼びは M2〜M12（皿は M3 から）。
++
++スクリプトでの使い方（そのまま貼れます）:
++  import FreeCAD as App, Fastener
++  doc = App.ActiveDocument
++  plate, block = doc.getObject("Plate"), doc.getObject("Block")
++  # 板を通してブロックにねじ込む。長さは自動（締める厚さ＋座金＋ねじ込み 1.5d）
++  r = Fastener.place("CB", "M5", None, (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block])
++  print(r.length, r.warnings)
++  # 長さだけ知りたい（何も変えない）
++  print(Fastener.suggest("CB", "M5", (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block]))
++  # 皿ボルト、ざぐり付き CB、六角ボルトとナット
++  Fastener.place("皿", "M4", None, (10, 10, 10), (0, 0, -1), through=[plate], tapped=[block])
++  Fastener.place("CB", "M6", None, (30, 30, 10), (0, 0, -1), through=[plate], tapped=[block], counterbore=True, washer=None)
++  Fastener.place("六角ボルト", "M6", None, (30, 10, 10), (0, 0, -1), through=[plate, block], nut="hex")
++  # キリ穴を 1 級に、鋼へのねじ込みを 1.0d に
++  Fastener.place("CB", "M5", None, (10, 30, 10), (0, 0, -1), through=[plate], tapped=[block], clearance_class=1, engagement=1.0)
++  # 穴の表と部品表
++  Fastener.hole_table_csv([plate, block], "穴の表.csv")
++  Fastener.bom_csv(doc, "ねじの部品表.csv")
++
++長さの決め方: 標準の長さのうち、ねじ込み（鋼 1.0d・アルミや材質不明 1.5d、薄い部品は全部の厚さ）または
++ナットから 2 山出る長さがあり、先が奥の部品（T 溝の底など）や止まり穴の底に当たらない、いちばん短いもの。
++足りない・当たるときは r.warnings に書きます。
++"""
++
++
++def help():  # noqa: A001 (the name people type)
++    print(HELP)
++
++
++def main(argv=None):
++    """The command line (see HELP). Returns the exit status (also exits when run as a script)"""
++    import sys
++
++    args = list(sys.argv[1:] if argv is None else argv)
++    if "--" in args:
++        args = args[args.index("--") + 1:]
++    out = None
++    if "-o" in args:
++        i = args.index("-o")
++        out = args[i + 1] if i + 1 < len(args) else None
++        del args[i:i + 2]
++    if not args or args[0] in ("-h", "--help", "help"):
++        print(HELP)
++        return 0
++    cmd = args[0]
++    try:
++        if cmd == "--lengths" and len(args) >= 3:
++            print(" ".join("{:g}".format(x) for x in standard_lengths(args[1], args[2])))
++            return 0
++        if cmd == "--sizes":
++            print("呼び  ピッチ  下穴  キリ穴(1級/2級/3級)  ざぐり(径×深さ)  種類")
++            for s in sizes():
++                i = size_info(s)
++                kinds = [kind_name(k) for k in data()["kinds"] if s in data()["kinds"][k]["dims"]]
++                cb = i.get("counterbore")
++                print("{:<5} {:<6g} {:<5g} {:<20} {:<15} {}".format(
++                    s, i["pitch"], i["tap_drill"], "/".join("{:g}".format(c) for c in i["clearance"]),
++                    "{:g}×{:g}".format(*cb) if cb else "-", "・".join(kinds)))
++            return 0
++        if cmd in ("--holes", "--bom") and len(args) >= 2:
++            import csv
++            import io
++
++            doc = App.openDocument(args[1])
++            if cmd == "--holes":
++                lines = hole_table_lines(doc)
++            else:
++                lines = [["品名", "呼び", "長さ", "規格", "数量"]] + [
++                    [kind_name(r["kind"]), r["size"], "{:g}".format(r["length"]) if r["length"] else "", r["standard"],
++                     str(r["quantity"])] for r in bom(doc)]
++            if out:
++                with open(out, "w", encoding="utf-8-sig", newline="") as f:
++                    csv.writer(f).writerows(lines)
++                print("{} 行を {} に書きました".format(len(lines) - 1, out))
++            else:
++                buf = io.StringIO()
++                csv.writer(buf).writerows(lines)
++                sys.stdout.write(buf.getvalue())
++            return 0
++    except (ValueError, OSError) as e:
++        sys.stderr.write("エラー: {}\n".format(e))
++        return 1
++    sys.stderr.write("使い方が違います。--help を見てください。\n")
++    return 1
+diff --git a/src/Mod/Unified/FastenerData.json b/src/Mod/Unified/FastenerData.json
+new file mode 100644
+index 000000000..ad23071f7
+--- /dev/null
++++ b/src/Mod/Unified/FastenerData.json
+@@ -0,0 +1,715 @@
++{
++ "_about": [
++  "寸法表（ねじを置く: Fastener.py）。値は公開されている規格の表・メーカーのカタログと突き合わせたもの。",
++  "確かめられなかった呼びは入れていない（推測で埋めない）。長さは規格の表の範囲の推奨長さ。",
++  "sizes: d=呼び径、pitch=並目ピッチ（JIS B 0205 / ISO 261）、tap_drill=下穴径（JIS B 1004 / ISO 2306）、",
++  "clearance=ボルト穴径 1級/2級/3級（JIS B 1001 = ISO 273 の fine/medium/coarse）、",
++  "counterbore=六角穴付きボルトの深ざぐり（径, 深さ）（JIS B 1176 の参考表・一般に使われる表）",
++  "確かめた出典: ISO 4762:1997・ISO 10642:1997・ISO 4017:2011・ISO 4032:1999 の表 1、ISO 273（IS 1821:1987）、ISO 7089、MISUMI の JIS B 1176 ざぐり表、OSG の下穴表（M8・M12 は 6.75・10.25 も推奨されるが 6.8・10.2 は許容範囲内）。ざぐりは M2・M2.5 の信頼できる表が無く、入れていない"
++ ],
++ "sizes": {
++  "M2": {
++   "d": 2,
++   "pitch": 0.4,
++   "tap_drill": 1.6,
++   "clearance": [
++    2.2,
++    2.4,
++    2.6
++   ]
++  },
++  "M2.5": {
++   "d": 2.5,
++   "pitch": 0.45,
++   "tap_drill": 2.05,
++   "clearance": [
++    2.7,
++    2.9,
++    3.1
++   ]
++  },
++  "M3": {
++   "d": 3,
++   "pitch": 0.5,
++   "tap_drill": 2.5,
++   "clearance": [
++    3.2,
++    3.4,
++    3.6
++   ],
++   "counterbore": [
++    6.5,
++    3.3
++   ]
++  },
++  "M4": {
++   "d": 4,
++   "pitch": 0.7,
++   "tap_drill": 3.3,
++   "clearance": [
++    4.3,
++    4.5,
++    4.8
++   ],
++   "counterbore": [
++    8,
++    4.4
++   ]
++  },
++  "M5": {
++   "d": 5,
++   "pitch": 0.8,
++   "tap_drill": 4.2,
++   "clearance": [
++    5.3,
++    5.5,
++    5.8
++   ],
++   "counterbore": [
++    9.5,
++    5.4
++   ]
++  },
++  "M6": {
++   "d": 6,
++   "pitch": 1.0,
++   "tap_drill": 5.0,
++   "clearance": [
++    6.4,
++    6.6,
++    7.0
++   ],
++   "counterbore": [
++    11,
++    6.5
++   ]
++  },
++  "M8": {
++   "d": 8,
++   "pitch": 1.25,
++   "tap_drill": 6.8,
++   "clearance": [
++    8.4,
++    9.0,
++    10.0
++   ],
++   "counterbore": [
++    14,
++    8.6
++   ]
++  },
++  "M10": {
++   "d": 10,
++   "pitch": 1.5,
++   "tap_drill": 8.5,
++   "clearance": [
++    10.5,
++    11.0,
++    12.0
++   ],
++   "counterbore": [
++    17.5,
++    10.8
++   ]
++  },
++  "M12": {
++   "d": 12,
++   "pitch": 1.75,
++   "tap_drill": 10.2,
++   "clearance": [
++    13.0,
++    13.5,
++    14.5
++   ],
++   "counterbore": [
++    20,
++    13
++   ]
++  }
++ },
++ "kinds": {
++  "socket_head": {
++   "name": "六角穴付きボルト",
++   "standard": "JIS B 1176 / ISO 4762",
++   "source": "JIS B 1176:2014（ISO 4762:2004 と一致）: dk=頭の径(max), k=頭の高さ(max), s=六角穴の二面幅(呼び), t=六角穴の深さ(min)",
++   "dims": {
++    "M2": {
++     "dk": 3.8,
++     "k": 2,
++     "s": 1.5,
++     "t": 1.0
++    },
++    "M2.5": {
++     "dk": 4.5,
++     "k": 2.5,
++     "s": 2,
++     "t": 1.1
++    },
++    "M3": {
++     "dk": 5.5,
++     "k": 3,
++     "s": 2.5,
++     "t": 1.3
++    },
++    "M4": {
++     "dk": 7,
++     "k": 4,
++     "s": 3,
++     "t": 2
++    },
++    "M5": {
++     "dk": 8.5,
++     "k": 5,
++     "s": 4,
++     "t": 2.5
++    },
++    "M6": {
++     "dk": 10,
++     "k": 6,
++     "s": 5,
++     "t": 3
++    },
++    "M8": {
++     "dk": 13,
++     "k": 8,
++     "s": 6,
++     "t": 4
++    },
++    "M10": {
++     "dk": 16,
++     "k": 10,
++     "s": 8,
++     "t": 5
++    },
++    "M12": {
++     "dk": 18,
++     "k": 12,
++     "s": 10,
++     "t": 6
++    }
++   },
++   "lengths": {
++    "M2": [
++     3,
++     4,
++     5,
++     6,
++     8,
++     10,
++     12,
++     16,
++     20
++    ],
++    "M2.5": [
++     4,
++     5,
++     6,
++     8,
++     10,
++     12,
++     16,
++     20,
++     25
++    ],
++    "M3": [
++     5,
++     6,
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30
++    ],
++    "M4": [
++     6,
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40
++    ],
++    "M5": [
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50
++    ],
++    "M6": [
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60
++    ],
++    "M8": [
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80
++    ],
++    "M10": [
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80,
++     90,
++     100
++    ],
++    "M12": [
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80,
++     90,
++     100,
++     110,
++     120
++    ]
++   }
++  },
++  "countersunk": {
++   "name": "六角穴付き皿ボルト",
++   "standard": "JIS B 1194 / ISO 10642",
++   "source": "JIS B 1194:2014（ISO 10642:2004 と一致）: dk=頭の径（理論値 max、90°の皿の頂点の径）, k=頭の高さ(max), s=六角穴の二面幅。長さ l は頭を含む全長。M2・M2.5 は規格に無い。M2・M2.5 は ISO 10642:2019 以降にあるが JIS B 1194 で確かめられないので入れていない",
++   "dims": {
++    "M3": {
++     "dk": 6.72,
++     "k": 1.86,
++     "s": 2
++    },
++    "M4": {
++     "dk": 8.96,
++     "k": 2.48,
++     "s": 2.5
++    },
++    "M5": {
++     "dk": 11.2,
++     "k": 3.1,
++     "s": 3
++    },
++    "M6": {
++     "dk": 13.44,
++     "k": 3.72,
++     "s": 4
++    },
++    "M8": {
++     "dk": 17.92,
++     "k": 4.96,
++     "s": 5
++    },
++    "M10": {
++     "dk": 22.4,
++     "k": 6.2,
++     "s": 6
++    },
++    "M12": {
++     "dk": 26.88,
++     "k": 7.44,
++     "s": 8
++    }
++   },
++   "lengths": {
++    "M3": [
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30
++    ],
++    "M4": [
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40
++    ],
++    "M5": [
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50
++    ],
++    "M6": [
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60
++    ],
++    "M8": [
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80
++    ],
++    "M10": [
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80,
++     90,
++     100
++    ],
++    "M12": [
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80,
++     90,
++     100
++    ]
++   }
++  },
++  "hex_bolt": {
++   "name": "六角ボルト",
++   "standard": "JIS B 1180 / ISO 4017",
++   "source": "JIS B 1180:2014 本体（ISO 4017、全ねじ）: s=二面幅, k=頭の高さ(呼び)。長さは表の始まりの線から 10d（部品等級 A の範囲）まで。それより長いもの（等級 B、200 mm まで）は入れていない",
++   "dims": {
++    "M2": {
++     "s": 4,
++     "k": 1.4
++    },
++    "M2.5": {
++     "s": 5,
++     "k": 1.7
++    },
++    "M3": {
++     "s": 5.5,
++     "k": 2
++    },
++    "M4": {
++     "s": 7,
++     "k": 2.8
++    },
++    "M5": {
++     "s": 8,
++     "k": 3.5
++    },
++    "M6": {
++     "s": 10,
++     "k": 4
++    },
++    "M8": {
++     "s": 13,
++     "k": 5.3
++    },
++    "M10": {
++     "s": 16,
++     "k": 6.4
++    },
++    "M12": {
++     "s": 18,
++     "k": 7.5
++    }
++   },
++   "lengths": {
++    "M2": [
++     4,
++     5,
++     6,
++     8,
++     10,
++     12,
++     16,
++     20
++    ],
++    "M2.5": [
++     5,
++     6,
++     8,
++     10,
++     12,
++     16,
++     20,
++     25
++    ],
++    "M3": [
++     6,
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30
++    ],
++    "M4": [
++     8,
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40
++    ],
++    "M5": [
++     10,
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50
++    ],
++    "M6": [
++     12,
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60
++    ],
++    "M8": [
++     16,
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80
++    ],
++    "M10": [
++     20,
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80,
++     90,
++     100
++    ],
++    "M12": [
++     25,
++     30,
++     35,
++     40,
++     45,
++     50,
++     55,
++     60,
++     65,
++     70,
++     80,
++     90,
++     100,
++     110,
++     120
++    ]
++   }
++  },
++  "hex_nut": {
++   "name": "六角ナット",
++   "standard": "JIS B 1181 / ISO 4032",
++   "source": "JIS B 1181:2014 本体 スタイル1（ISO 4032:2012）: s=二面幅, m=高さ(max)",
++   "dims": {
++    "M2": {
++     "s": 4,
++     "m": 1.6
++    },
++    "M2.5": {
++     "s": 5,
++     "m": 2
++    },
++    "M3": {
++     "s": 5.5,
++     "m": 2.4
++    },
++    "M4": {
++     "s": 7,
++     "m": 3.2
++    },
++    "M5": {
++     "s": 8,
++     "m": 4.7
++    },
++    "M6": {
++     "s": 10,
++     "m": 5.2
++    },
++    "M8": {
++     "s": 13,
++     "m": 6.8
++    },
++    "M10": {
++     "s": 16,
++     "m": 8.4
++    },
++    "M12": {
++     "s": 18,
++     "m": 10.8
++    }
++   }
++  },
++  "plain_washer": {
++   "name": "平座金",
++   "standard": "JIS B 1256 / ISO 7089",
++   "source": "JIS B 1256:2008 並形（ISO 7089:2000）: d1=内径(min), d2=外径(max), h=厚さ(呼び)",
++   "dims": {
++    "M2": {
++     "d1": 2.2,
++     "d2": 5,
++     "h": 0.3
++    },
++    "M2.5": {
++     "d1": 2.7,
++     "d2": 6,
++     "h": 0.5
++    },
++    "M3": {
++     "d1": 3.2,
++     "d2": 7,
++     "h": 0.5
++    },
++    "M4": {
++     "d1": 4.3,
++     "d2": 9,
++     "h": 0.8
++    },
++    "M5": {
++     "d1": 5.3,
++     "d2": 10,
++     "h": 1
++    },
++    "M6": {
++     "d1": 6.4,
++     "d2": 12,
++     "h": 1.6
++    },
++    "M8": {
++     "d1": 8.4,
++     "d2": 16,
++     "h": 1.6
++    },
++    "M10": {
++     "d1": 10.5,
++     "d2": 20,
++     "h": 2
++    },
++    "M12": {
++     "d1": 13,
++     "d2": 24,
++     "h": 2.5
++    }
++   }
++  }
++ }
++}
+diff --git a/src/Mod/Unified/TestFastener.py b/src/Mod/Unified/TestFastener.py
+new file mode 100644
+index 000000000..b592e0871
+--- /dev/null
++++ b/src/Mod/Unified/TestFastener.py
+@@ -0,0 +1,326 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# Tests of placing fasteners and their holes (Fastener.py), headless, synthetic models only:
++#   FreeCADCmd -t TestFastener
++
++import json
++import os
++import tempfile
++import unittest
++
++import FreeCAD as App
++import Part
++
++import Fastener as F
++
++V = App.Vector
++
++
++def _box(doc, name, x, y, z, at=(0, 0, 0)):
++    o = doc.addObject("Part::Feature", name)
++    o.Shape = Part.makeBox(x, y, z, V(*at))
++    return o
++
++
++def _overlaps(doc):
++    """The design check's overlaps (nothing excluded) and its thread fits"""
++    import DesignCheck
++
++    issues = DesignCheck.run(doc, floating=False)
++    return ([i for i in issues if i.rule == "interference"], [i for i in issues if i.rule == "thread_fit"])
++
++
++class TableTest(unittest.TestCase):
++    def test_sizes_and_lengths(self):
++        self.assertEqual(F.sizes()[0], "M2")
++        self.assertEqual(F.sizes()[-1], "M12")
++        self.assertEqual(F.clearance("M5"), 5.5)  # JIS B 1001 class 2
++        self.assertEqual(F.clearance("M5", 1), 5.3)
++        self.assertEqual(F.clearance("M12", 3), 14.5)
++        self.assertEqual(F.size_info("M8")["tap_drill"], 6.8)
++        self.assertEqual(F.standard_lengths("CB", "M5")[:3], [8.0, 10.0, 12.0])
++        self.assertEqual(F.dims("CB", "M6")["dk"], 10)
++        self.assertEqual(F.dims("皿", "M5")["dk"], 11.2)
++        self.assertEqual(F.dims("六角ナット", "M10")["s"], 16)
++        self.assertEqual(F.dims("平座金", "M8")["h"], 1.6)
++        # a size the table does not have (not checked against a standard) is refused, not guessed
++        with self.assertRaises(ValueError):
++            F.dims("皿", "M2")
++        with self.assertRaises(ValueError):
++            F.kind_key("ねじっぽい物")
++        self.assertEqual(F.kind_key("cb"), "socket_head")
++        self.assertEqual(F.thread_name("M5"), "M5x0.8")
++        self.assertEqual(F.thread_name("M6"), "M6x1.0")
++
++    def test_shapes(self):
++        for kind in ("CB", "皿", "六角ボルト", "六角ナット", "平座金"):
++            for size in F.sizes():
++                try:
++                    F.dims(kind, size)
++                except ValueError:
++                    continue
++                L = F.standard_lengths(kind, size)
++                s = F.fastener_shape(kind, size, L[0] if L else None)
++                self.assertTrue(s.isValid() and len(s.Solids) == 1, (kind, size))
++        # the length is under the head (cap screw), overall (countersunk)
++        cb = F.fastener_shape("CB", "M5", 12)
++        self.assertAlmostEqual(cb.BoundBox.ZMin, -12, 6)
++        self.assertAlmostEqual(cb.BoundBox.ZMax, 5, 6)
++        fl = F.fastener_shape("皿", "M5", 12)
++        self.assertAlmostEqual(fl.BoundBox.ZMin, -12, 6)
++        self.assertAlmostEqual(fl.BoundBox.ZMax, 0, 6)
++
++
++class PlaceTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("FastenerTest")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_through_and_tapped(self):
++        doc = self.doc
++        plate = _box(doc, "Plate", 40, 40, 5, (0, 0, 20))
++        block = _box(doc, "Block", 40, 40, 20)
++        doc.recompute()
++        r = F.place("CB", "M5", None, (20, 20, 25), (0, 0, -1), through=[plate], tapped=[block])
++        # washer 1 + plate 5 + 1.5d = 7.5 in the block (material unknown): 16 is the shortest
++        self.assertEqual(r.length, 16)
++        self.assertEqual(r.warnings, [])
++        self.assertEqual(len(r.objects), 2)  # screw and washer
++        # the holes: clearance in the plate, tapped blind in the block
++        hp = F.hole_records(plate)
++        hb = F.hole_records(block)
++        self.assertEqual((hp[0]["kind"], hp[0]["diameter"], hp[0]["through"]), ("clear", 5.5, True))
++        self.assertEqual((hb[0]["kind"], hb[0]["diameter"], hb[0]["thread"]), ("tap", 4.2, "M5x0.8"))
++        self.assertFalse(hb[0]["through"])
++        self.assertGreaterEqual(hb[0]["thread_depth"], 15 - 5)
++        self.assertLess(block.Shape.Volume, 40 * 40 * 20)
++        self.assertTrue(block.Shape.isValid())
++        overlaps, fits = _overlaps(doc)
++        self.assertEqual(overlaps, [])
++        self.assertEqual(len(fits), 1)
++        # the properties the design check reads
++        orig = r.screw.getLinkedObject(True)
++        self.assertEqual(float(orig.FastenerShankDiameter), 5.0)
++        self.assertEqual(orig.FastenerShankAxis, V(0, 0, -1))
++        self.assertEqual(float(orig.FastenerShankLength), 16)
++        axis = r.screw.Placement.Rotation.multVec(orig.FastenerShankAxis)
++        self.assertAlmostEqual(axis.z, -1, 6)
++
++    def test_without_the_hole_it_overlaps(self):
++        doc = self.doc
++        plate = _box(doc, "Plate", 40, 40, 5, (0, 0, 20))
++        block = _box(doc, "Block", 40, 40, 20)
++        doc.recompute()
++        F.place("CB", "M5", None, (20, 20, 25), (0, 0, -1), through=[plate], tapped=[block], holes=False)
++        overlaps, _fits = _overlaps(doc)
++        self.assertTrue(overlaps)
++
++    def test_nut_and_washers(self):
++        doc = self.doc
++        a = _box(doc, "A", 30, 30, 6, (0, 0, 6))
++        b = _box(doc, "B", 30, 30, 6)
++        doc.recompute()
++        r = F.place("六角ボルト", "M6", None, (15, 15, 12), (0, 0, -1), through=[a, b], nut="hex")
++        # washer 1.6 + 12 + washer 1.6 + nut 5.2 + 2 pitches 2 = 22.4: 25
++        self.assertEqual(r.length, 25)
++        self.assertIsNotNone(r.nut)
++        self.assertEqual(len(r.washers), 2)
++        self.assertEqual(r.warnings, [])
++        overlaps, fits = _overlaps(doc)
++        self.assertEqual(overlaps, [])
++        self.assertEqual(len(fits), 1)  # the bolt in its nut
++
++    def test_countersunk_and_counterbore(self):
++        doc = self.doc
++        plate = _box(doc, "Plate", 60, 30, 8, (0, 0, 20))
++        block = _box(doc, "Block", 60, 30, 20)
++        doc.recompute()
++        r1 = F.place("皿", "M5", None, (15, 15, 28), (0, 0, -1), through=[plate], tapped=[block])
++        r2 = F.place("CB", "M5", None, (45, 15, 28), (0, 0, -1), through=[plate], tapped=[block], counterbore=True)
++        self.assertEqual(r1.washers, [])  # no washer under a countersunk head
++        self.assertEqual(r2.washers, [])  # nor in a counterbore
++        recs = F.hole_records(plate)
++        self.assertEqual(recs[0]["csink"], [11.2, 90.0])
++        self.assertEqual(recs[1]["cbore"], [9.5, 5.4])
++        # countersunk: 8 plate (head inside) + 7.5 = 15.5 → 16; counterbore: 8 − 5.4 + 7.5 = 10.1 → 12
++        self.assertEqual((r1.length, r2.length), (16, 12))
++        overlaps, _fits = _overlaps(doc)
++        self.assertEqual(overlaps, [])
++
++    def test_t_slot_bottom(self):
++        """The field report: an M5 through a 4 mm plate into a T-nut in a T-slot; 12 hits the bottom
++        of the slot, 10 is right"""
++        doc = self.doc
++        rail = Part.makeBox(40, 20, 20, V(0, -10, -20))
++        rail = rail.cut(Part.makeBox(42, 6.2, 2.0, V(-1, -3.1, -1.8)))  # the opening (lip 1.8)
++        rail = rail.cut(Part.makeBox(42, 11.0, 4.3, V(-1, -5.5, -6.1)))  # the cavity, bottom at 6.1
++        profile = doc.addObject("Part::Feature", "Profile")
++        profile.Shape = rail.removeSplitter()
++        tnut = _box(doc, "TNut", 10, 10, 4, (15, -5, -5.8))
++        plate = _box(doc, "Bracket", 40, 20, 4, (0, -10, 0))
++        doc.recompute()
++        length, warnings = F.suggest("CB", "M5", (20, 0, 4), (0, 0, -1), through=[plate], tapped=[tnut], washer=None)
++        self.assertEqual(length, 10)
++        self.assertEqual(warnings, [])
++        p = F.plan("CB", "M5", 12, (20, 0, 4), (0, 0, -1), through=[plate], tapped=[tnut], washer=None)
++        self.assertTrue(any("長すぎ" in w and "Profile" in w for w in p.warnings), p.warnings)
++        self.assertEqual(p.tap_mode, "through")  # a thin T-nut is tapped through
++        r = F.place("CB", "M5", None, (20, 0, 4), (0, 0, -1), through=[plate], tapped=[tnut], washer=None)
++        self.assertEqual(r.length, 10)
++        overlaps, _fits = _overlaps(doc)
++        self.assertEqual(overlaps, [])
++
++    def test_too_short_and_blind_bottom(self):
++        doc = self.doc
++        plate = _box(doc, "Plate", 30, 30, 10, (0, 0, 8))
++        block = _box(doc, "Block", 30, 30, 8)
++        doc.recompute()
++        p = F.plan("CB", "M4", 10, (15, 15, 18), (0, 0, -1), through=[plate], tapped=[block])
++        self.assertTrue(any("短すぎ" in w for w in p.warnings), p.warnings)
++        # a blind hole: the longest one would go through the bottom
++        p = F.plan("CB", "M4", 25, (15, 15, 18), (0, 0, -1), through=[plate], tapped=[block], tap_depth=6)
++        self.assertTrue(any("長すぎ" in w for w in p.warnings), p.warnings)
++        # steel: 1.0 d is enough
++        thin = F.plan("CB", "M4", None, (15, 15, 18), (0, 0, -1), through=[plate], tapped=[block], engagement=1.0,
++                      washer=None)
++        self.assertEqual(thin.suggested, 16)  # 10 + 4 = 14 → 16
++
++    def test_body_gets_partdesign_holes(self):
++        doc = self.doc
++        body = doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        box.Length, box.Width, box.Height = 40, 40, 15
++        plate = _box(doc, "Plate", 40, 40, 5, (0, 0, 15))
++        doc.recompute()
++        r = F.place("CB", "M6", None, (20, 20, 20), (0, 0, -1), through=[plate], tapped=[box])
++        holes = [o for o in body.Group if o.isDerivedFrom("PartDesign::Hole")]
++        self.assertEqual(len(holes), 1)
++        self.assertTrue(holes[0].Threaded)
++        self.assertEqual(holes[0].ThreadSize, "M6x1.0")
++        self.assertFalse(holes[0].ModelThread)
++        self.assertAlmostEqual(float(holes[0].Diameter), 5.0, 6)
++        self.assertEqual(body.Tip, holes[0])
++        self.assertLess(body.Shape.Volume, 40 * 40 * 15 - 1)
++        self.assertEqual(F.hole_records(body)[0]["thread"], "M6x1.0")
++        self.assertEqual(r.warnings, [])
++        overlaps, _fits = _overlaps(doc)
++        self.assertEqual(overlaps, [])
++
++    def test_parametric_part_gets_a_cut(self):
++        doc = self.doc
++        plate = doc.addObject("Part::Box", "Plate")
++        plate.Length, plate.Width, plate.Height = 30, 30, 4
++        plate.Placement.Base = V(0, 0, 10)
++        block = _box(doc, "Block", 30, 30, 10)
++        doc.recompute()
++        r = F.place("CB", "M4", None, (10, 10, 14), (0, 0, -1), through=[plate], tapped=[block])
++        F.place("CB", "M4", None, (20, 20, 14), (0, 0, -1), through=[plate], tapped=[block])
++        cuts = [o for o in doc.Objects if o.isDerivedFrom("Part::Cut")]
++        self.assertEqual(len(cuts), 1)  # the second hole goes into the same cut
++        self.assertEqual(cuts[0].Label, "Plate")
++        self.assertEqual(len(F.hole_records(cuts[0])), 2)
++        self.assertEqual(len(F.hole_records(plate)), 2)  # asked by the base, the cut answers
++        self.assertTrue(r.parts)
++        overlaps, _fits = _overlaps(doc)
++        self.assertEqual(overlaps, [])
++
++    def test_bom_counts(self):
++        doc = self.doc
++        plate = _box(doc, "Plate", 60, 30, 5, (0, 0, 20))
++        block = _box(doc, "Block", 60, 30, 20)
++        doc.recompute()
++        for x in (10, 30, 50):
++            F.place("CB", "M5", None, (x, 15, 25), (0, 0, -1), through=[plate], tapped=[block])
++        F.place("CB", "M5", 20, (30, 5, 25), (0, 0, -1), through=[plate], tapped=[block])
++        rows = {(r["kind"], r["size"], r["length"]): r for r in F.bom(doc)}
++        self.assertEqual(rows[("socket_head", "M5", 16.0)]["quantity"], 3)
++        self.assertEqual(rows[("socket_head", "M5", 20.0)]["quantity"], 1)
++        self.assertEqual(rows[("plain_washer", "M5", None)]["quantity"], 4)
++        self.assertEqual(rows[("socket_head", "M5", 16.0)]["standard"], "JIS B 1176 / ISO 4762")
++        path = os.path.join(tempfile.mkdtemp(), "bom.csv")
++        self.assertEqual(F.bom_csv(doc, path), 3)
++        with open(path, encoding="utf-8-sig") as f:
++            text = f.read()
++        self.assertIn("六角穴付きボルト,M5,16,JIS B 1176 / ISO 4762,3", text)
++
++    def test_assembly_parts_list(self):
++        doc = self.doc
++        try:
++            asm = doc.addObject("Assembly::AssemblyObject", "Assembly")
++        except Exception:
++            self.skipTest("no Assembly module")
++        plate = _box(doc, "Plate", 60, 30, 5, (0, 0, 20))
++        block = _box(doc, "Block", 60, 30, 20)
++        asm.addObject(plate)
++        asm.addObject(block)
++        doc.recompute()
++        for x in (15, 45):
++            F.place("CB", "M5", None, (x, 15, 25), (0, 0, -1), through=[plate], tapped=[block], washer=None)
++        bom = doc.addObject("Assembly::BomObject", "Bom")
++        bom.columnsNames = ["Index", "Name", "Quantity", ".FastenerStandard"]
++        bom.onlyParts = False
++        asm.addObject(bom)
++        doc.recompute()
++        rows = {}
++        for r in range(2, 12):
++            name = bom.getContents("B%d" % r)
++            if name:
++                rows[name.lstrip("'")] = (bom.getContents("C%d" % r).lstrip("'="), bom.getContents("D%d" % r).lstrip("'"))
++        screw = [k for k in rows if "M5×16" in k]
++        self.assertEqual(len(screw), 1, rows)
++        self.assertEqual(rows[screw[0]], ("2", "JIS B 1176 / ISO 4762"))
++
++    def test_hole_table(self):
++        doc = self.doc
++        plate = _box(doc, "Plate", 60, 30, 5, (0, 0, 20))
++        block = _box(doc, "Block", 60, 30, 20)
++        doc.recompute()
++        for x in (10, 50):
++            F.place("CB", "M5", None, (x, 15, 25), (0, 0, -1), through=[plate], tapped=[block])
++        F.place("CB", "M5", None, (30, 15, 25), (0, 0, -1), through=[plate], tapped=[block], clearance_class=1)
++        rows = F.hole_table([plate, block])
++        plate_rows = [r for r in rows if r["part"] == "Plate"]
++        self.assertEqual([(r["mark"], r["spec"], r["count"]) for r in plate_rows],
++                         [("A", "⌀5.5キリ 通し", 2), ("B", "⌀5.3キリ 通し", 1)])
++        self.assertEqual(plate_rows[0]["positions"], [(10, 15, 25), (50, 15, 25)])
++        tap = [r for r in rows if r["part"] == "Block"]
++        self.assertEqual(len(tap), 1)
++        self.assertEqual(tap[0]["count"], 3)
++        self.assertTrue(tap[0]["spec"].startswith("M5タップ 深さ"))
++        self.assertEqual(tap[0]["kind"], "タップ")
++        lines = F.hole_table_lines(doc)
++        self.assertEqual(lines[0], F.HOLE_TABLE_HEADER)
++        self.assertEqual(len(lines), 1 + 6)
++        path = os.path.join(tempfile.mkdtemp(), "holes.csv")
++        self.assertEqual(F.hole_table_csv(doc, path), 6)
++        # the record is JSON on the part, kept in the file
++        saved = os.path.join(tempfile.mkdtemp(), "holes.FCStd")
++        doc.saveAs(saved)
++        import shutil
++
++        copy = os.path.join(os.path.dirname(saved), "copy.FCStd")
++        shutil.copy(saved, copy)
++        again = App.openDocument(copy)
++        try:
++            self.assertEqual(len(F.hole_records(again.getObject("Block"))), 3)
++            self.assertEqual(json.loads(again.getObject("Plate").FastenerHoles[0])["kind"], "clear")
++        finally:
++            App.closeDocument(again.Name)
++
++    def test_command_line(self):
++        import contextlib
++        import io
++
++        buf = io.StringIO()
++        with contextlib.redirect_stdout(buf):
++            self.assertEqual(F.main(["--help"]), 0)
++            self.assertEqual(F.main(["--lengths", "CB", "M5"]), 0)
++        self.assertIn("Fastener.place(", buf.getvalue())
++        self.assertIn("8 10 12 16 20", buf.getvalue())
++        with contextlib.redirect_stderr(io.StringIO()):
++            self.assertEqual(F.main(["--lengths", "CB", "M7"]), 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

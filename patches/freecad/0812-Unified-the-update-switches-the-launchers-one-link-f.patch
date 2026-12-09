@@ -1,0 +1,366 @@
+From 0914a1d800e3ae6e2a6856448ef3199cd8cdfb28 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:11:36 +0900
+Subject: [PATCH 812/817] Unified: the update switches the launchers, one link
+ for both
+
+freecad-ja started 0.9.8 while freecadcmd-ja started 0.9.10 (field
+report 2026-12-09, FreeCAD 7). Update.install(AppImage) points
+~/.local/share/freecad-plus/current at the release and writes
+freecad-plus and freecadcmd-plus in ~/.local/bin to start that link, so
+the two always start the same version. Launchers of earlier versions
+there (links or short scripts starting a freecad-plus, freecad-ja or
+ja-unified AppImage) are rewritten the same way; FreeCAD's own AppImages
+and files of other programs are left alone. Without FUSE the AppImage is
+extracted first. --update does it after the download (--no-launchers:
+download only), --install-launchers for an AppImage at hand, and
+--check-update says which version each launcher starts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestUpdate.py |  71 +++++++++++
+ src/Mod/Unified/Update.py     | 228 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 294 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Unified/TestUpdate.py b/src/Mod/Unified/TestUpdate.py
+index d6c996102..535a2d775 100644
+--- a/src/Mod/Unified/TestUpdate.py
++++ b/src/Mod/Unified/TestUpdate.py
+@@ -70,3 +70,74 @@ class UpdateTest(unittest.TestCase):
+         src = self._source(b"abc")
+         with self.assertRaises(RuntimeError):
+             Update.download(self.tmp, {"file": "f", "address": "file://" + src, "sha256": None})
++
++
++@unittest.skipUnless(platform.system() == "Linux", "launchers are made on Linux")
++class LauncherTest(unittest.TestCase):
++    """--install-launchers / --update: freecad-plus and freecadcmd-plus start one link, so they
++    never start different versions; launchers of earlier versions are pointed at it too"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.bin = os.path.join(self.tmp, "bin")
++        self.home = os.path.join(self.tmp, "share", "freecad-plus")
++        os.makedirs(self.bin)
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def fake_appimage(self, release):
++        """A program that says its release and arguments, named as a release's AppImage"""
++        path = os.path.join(self.tmp, "dl", "freecad-plus-%s-Linux-x86_64.AppImage" % release)
++        os.makedirs(os.path.dirname(path), exist_ok=True)
++        with open(path, "w") as f:
++            f.write("#!/bin/sh\necho %s \"$@\"\n" % release)
++        os.chmod(path, 0o755)
++        return path
++
++    def start(self, name, *args):
++        import subprocess
++
++        out = subprocess.run([os.path.join(self.bin, name)] + list(args), capture_output=True, text=True)
++        return out.stdout.strip()
++
++    def test_one_link_for_both_and_older_ones_adopted(self):
++        old = self.fake_appimage("ja-unified-0.9.8")
++        older = os.path.join(self.tmp, "dl", "FreeCAD_x_ja-unified-0.9.10-Linux-x86_64.AppImage")
++        shutil.copy(old, older)
++        os.symlink(old, os.path.join(self.bin, "freecad-ja"))
++        with open(os.path.join(self.bin, "freecadcmd-ja"), "w") as f:
++            f.write("#!/bin/bash\nexec %s freecadcmd \"$@\"\n" % older)
++        os.chmod(os.path.join(self.bin, "freecadcmd-ja"), 0o755)
++        upstream = os.path.join(self.tmp, "dl", "FreeCAD_1.0.0-conda-Linux-x86_64-py311.AppImage")
++        shutil.copy(old, upstream)
++        os.symlink(upstream, os.path.join(self.bin, "freecad"))  # FreeCAD itself: left alone
++        self.assertEqual(sorted({d["release"] for d in Update.launchers(self.bin)}), ["0.9.10", "0.9.8"])
++
++        new = self.fake_appimage("v0.10.1")
++        rep = Update.install(new, bin_dir=self.bin, home=self.home, extract=False)
++        self.assertEqual(rep["release"], "0.10.1")
++        names = sorted(w["name"] for w in rep["launchers"])
++        self.assertEqual(names, ["freecad-ja", "freecad-plus", "freecadcmd-ja", "freecadcmd-plus"])
++        self.assertEqual(self.start("freecad-plus", "a.FCStd"), "v0.10.1 a.FCStd")
++        self.assertEqual(self.start("freecadcmd-plus", "-c", "1"), "v0.10.1 freecadcmd -c 1")
++        self.assertEqual(self.start("freecad-ja"), "v0.10.1")
++        self.assertEqual(self.start("freecadcmd-ja", "x"), "v0.10.1 freecadcmd x")
++        self.assertEqual(os.path.realpath(os.path.join(self.bin, "freecad")), upstream)
++        self.assertEqual({d["release"] for d in Update.launchers(self.bin)}, {"0.10.1"})
++
++        # the next version: one link moves, every launcher follows
++        newer = self.fake_appimage("v0.10.2")
++        rep = Update.install(newer, bin_dir=self.bin, home=self.home, extract=False)
++        self.assertTrue(all(w["was"] == "same" for w in rep["launchers"]))
++        self.assertEqual(self.start("freecadcmd-ja", "x"), "v0.10.2 freecadcmd x")
++        self.assertEqual(self.start("freecad-plus"), "v0.10.2")
++
++    def test_a_file_of_another_program_is_left_alone(self):
++        mine = os.path.join(self.bin, "freecad-plus")
++        with open(mine, "w") as f:
++            f.write("#!/bin/sh\necho mine\n")
++        os.chmod(mine, 0o755)
++        Update.install(self.fake_appimage("v0.10.1"), bin_dir=self.bin, home=self.home, extract=False)
++        self.assertEqual(self.start("freecad-plus"), "mine")
++        self.assertEqual(self.start("freecadcmd-plus", "y"), "v0.10.1 freecadcmd y")
+diff --git a/src/Mod/Unified/Update.py b/src/Mod/Unified/Update.py
+index ed4b15042..eb6e4c0df 100644
+--- a/src/Mod/Unified/Update.py
++++ b/src/Mod/Unified/Update.py
+@@ -3,9 +3,20 @@
+ 
+     FreeCADCmd --check-update          the release running, the newest one, its file for this
+                                        system, the address and the SHA256
+-    FreeCADCmd --update <folder>       download that file into the folder and check its SHA256
+-                                       (the running one is left as it is: point your launcher at
+-                                       the new file, or extract it, when you like)
++    FreeCADCmd --update <folder>       download that file into the folder and check its SHA256;
++                                       on Linux it then becomes the version the launchers start
++                                       (--no-launchers: download only)
++    FreeCADCmd --install-launchers [AppImage | squashfs-root]
++                                       the launchers for this AppImage (or the one given)
++
++Launchers (Linux; field report 2026-12-09: freecad-ja started 0.9.8 and freecadcmd-ja 0.9.10):
++freecad-plus and freecadcmd-plus in ~/.local/bin start ~/.local/share/freecad-plus/current, one
++link to the AppImage (or to squashfs-root/AppRun of an extracted one, without FUSE: WSL, a
++container). An update moves that one link, so the two never start different versions. The
++launchers of earlier versions found in ~/.local/bin (links or short scripts that start a
++freecad-plus / freecad-ja / ja-unified AppImage, e.g. freecad-ja, freecadcmd-ja) are written as
++the same scripts; the AppImages of FreeCAD itself are not touched. --check-update says which
++version each launcher starts.
+ 
+ The release running is in release.txt beside this module (written by the release build; "dev"
+ for a build of one's own). Exit code: 0 up to date or downloaded, 10 a newer release is out
+@@ -150,6 +161,209 @@ def download(folder, info=None, progress=None):
+     return path
+ 
+ 
++# ------------------------------------------------------------------ launchers (Linux)
++
++LAUNCHERS = {"freecad-plus": "", "freecadcmd-plus": "freecadcmd"}
++OURS = re.compile(r"freecad-plus|freecad-ja|ja-unified", re.IGNORECASE)
++MARK = "# freecad-plus launcher"
++
++
++def data_home():
++    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
++    return os.path.join(base, "freecad-plus")
++
++
++def bin_home():
++    return os.path.join(os.path.expanduser("~"), ".local", "bin")
++
++
++def _release_in(path):
++    m = re.search(r"(?:ja-unified-|v|freecad-plus-|plus-)(\d+\.\d+\.\d+)", os.path.basename(os.path.normpath(path)))
++    return m.group(1) if m else None
++
++
++def _program(target):
++    """The file to start for target: the AppImage, or AppRun of an extracted folder"""
++    target = os.path.abspath(os.path.expanduser(target))
++    if os.path.isdir(target):
++        for p in (os.path.join(target, "AppRun"), os.path.join(target, "squashfs-root", "AppRun")):
++            if os.path.isfile(p):
++                return p
++        raise RuntimeError("%s has no AppRun (give the AppImage or its squashfs-root folder)" % target)
++    if not os.path.isfile(target):
++        raise RuntimeError("no such file: %s" % target)
++    return target
++
++
++def _launcher_text(program_link, cmd):
++    first = (' %s' % cmd) if cmd else ""
++    return ("#!/bin/sh\n%s (Update.py): starts the version %s points at\nexec \"%s\"%s \"$@\"\n"
++            % (MARK, program_link, program_link, first))  # fmt: skip
++
++
++def _read_small(path):
++    try:
++        if os.path.getsize(path) > 4096:
++            return None
++        with open(path, encoding="utf-8", errors="replace") as f:
++            return f.read()
++    except OSError:
++        return None
++
++
++def describe_launcher(path):
++    """{"name", "path", "starts" (the program it runs), "cmd" (console), "ours"} of a launcher,
++    or None when it is not one of freecad-plus"""
++    name = os.path.basename(path)
++    if os.path.islink(path):
++        starts = os.path.realpath(path)
++        cmd = "cmd" in name
++    else:
++        text = _read_small(path)
++        if not text or not text.startswith("#!"):
++            return None
++        m = re.search(r'exec\s+"?([^"\s]+)"?\s*(freecadcmd)?', text)
++        if not m:
++            return None
++        starts = os.path.realpath(os.path.expanduser(m.group(1)))
++        cmd = bool(m.group(2)) or ("cmd" in name and "freecadcmd" in text)
++        if MARK in text:
++            return {"name": name, "path": path, "starts": starts, "cmd": cmd, "ours": True}
++    if not OURS.search(starts) and not OURS.search(os.path.realpath(os.path.dirname(starts))):
++        return None
++    if not re.search(r"\.AppImage$|/AppRun$", starts, re.IGNORECASE):
++        return None
++    return {"name": name, "path": path, "starts": starts, "cmd": cmd, "ours": False}
++
++
++def launchers(bin_dir=None):
++    """The freecad-plus launchers in bin_dir and the release each starts: [{"name", "path",
++    "starts", "release", "cmd"}]"""
++    bin_dir = bin_dir or bin_home()
++    out = []
++    try:
++        names = sorted(os.listdir(bin_dir))
++    except OSError:
++        return out
++    for n in names:
++        if "freecad" not in n.lower():
++            continue
++        d = describe_launcher(os.path.join(bin_dir, n))
++        if d is None:
++            continue
++        real = os.path.realpath(d["starts"])
++        d["release"] = _release_in(real) or _release_in(os.path.dirname(os.path.dirname(real))) or "?"
++        out.append(d)
++    return out
++
++
++def _extract(appimage, folder):
++    """The AppImage extracted into folder/squashfs-root (without FUSE); returns AppRun"""
++    import subprocess
++
++    os.makedirs(folder, exist_ok=True)
++    root = os.path.join(folder, "squashfs-root")
++    if not os.path.isfile(os.path.join(root, "AppRun")):
++        subprocess.run([appimage, "--appimage-extract"], cwd=folder, check=True, stdout=subprocess.DEVNULL,
++                       stdin=subprocess.DEVNULL)  # fmt: skip
++    return os.path.join(root, "AppRun")
++
++
++def install(target, bin_dir=None, home=None, extract=None, adopt=True):
++    """Make target (an AppImage, or an extracted squashfs-root) the version the launchers start:
++    home/current links to it (an AppImage is extracted first when extract, or when there is no
++    FUSE and extract is None), freecad-plus and freecadcmd-plus in bin_dir start home/current,
++    and the launchers of earlier versions there (adopt) are written the same way. Returns
++    {"current", "release", "launchers": [{"name", "path", "was"}], "on_path"}"""
++    bin_dir = bin_dir or bin_home()
++    home = home or data_home()
++    program = _program(target)
++    release = _release_in(target) or _release_in(program)
++    if extract is None:
++        extract = not os.path.exists("/dev/fuse")
++    if extract and program.lower().endswith(".appimage"):
++        program = _extract(program, os.path.join(home, "versions", release or os.path.basename(program)))
++    os.makedirs(home, exist_ok=True)
++    os.makedirs(bin_dir, exist_ok=True)
++    link = os.path.join(home, "current")
++    tmp = link + ".new"
++    if os.path.lexists(tmp):
++        os.remove(tmp)
++    os.symlink(program, tmp)
++    os.replace(tmp, link)  # one step: a launcher never sees no link
++    written = []
++    wanted = dict(LAUNCHERS)
++    if adopt:
++        for d in launchers(bin_dir):
++            if d["name"] not in wanted:
++                wanted[d["name"]] = "freecadcmd" if d["cmd"] else ""
++    for name, cmd in sorted(wanted.items()):
++        path = os.path.join(bin_dir, name)
++        old = describe_launcher(path) if os.path.lexists(path) else None
++        if os.path.lexists(path) and old is None:
++            continue  # a file of another program with this name: left alone
++        text = _launcher_text(link, cmd)
++        if old and old.get("ours") and _read_small(path) == text:
++            written.append({"name": name, "path": path, "was": "same"})
++            continue
++        part = path + ".new"
++        with open(part, "w", encoding="utf-8") as f:
++            f.write(text)
++        os.chmod(part, 0o755)
++        if os.path.islink(path):
++            os.remove(path)
++        os.replace(part, path)
++        written.append({"name": name, "path": path, "was": old["starts"] if old else None})
++    on_path = os.path.realpath(bin_dir) in [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
++    return {"current": program, "release": release, "link": link, "launchers": written, "on_path": on_path}
++
++
++def _say_install(rep):
++    print("launchers: %s starts %s%s" % (rep["link"], rep["current"], " (%s)" % rep["release"] if rep["release"] else ""))
++    for w in rep["launchers"]:
++        if w["was"] == "same":
++            print("  %s (already)" % w["path"])
++        elif w["was"]:
++            print("  %s (was %s)" % (w["path"], w["was"]))
++        else:
++            print("  %s (new)" % w["path"])
++    if not rep["on_path"]:
++        print("  %s is not on PATH: add it (export PATH=\"$HOME/.local/bin:$PATH\")" % os.path.dirname(rep["launchers"][0]["path"]) if rep["launchers"] else "")
++
++
++def _say_launchers():
++    found = launchers()
++    if not found:
++        return
++    releases = sorted({d["release"] for d in found})
++    for d in found:
++        print("launcher: %s -> %s (%s)" % (d["path"], d["starts"], d["release"]))
++    if len(releases) > 1:
++        print("the launchers start different versions (%s): --install-launchers or --update makes them one" % ", ".join(releases))
++
++
++def cli_install():
++    """--install-launchers [AppImage | folder]: the one running when none is given"""
++    import FreeCAD as App
++
++    if platform.system() != "Linux":
++        sys.stderr.write("--install-launchers: Linux only (Windows: the installer makes the shortcuts)\n")
++        sys.exit(1)
++    target = App.ConfigGet("InstallLaunchers") or os.environ.get("APPIMAGE") or ""
++    if not target:
++        home = App.getHomePath()
++        if os.path.isfile(os.path.join(home, "AppRun")) or os.path.isfile(os.path.join(os.path.dirname(os.path.normpath(home)), "AppRun")):
++            target = home if os.path.isfile(os.path.join(home, "AppRun")) else os.path.dirname(os.path.normpath(home))
++    if not target:
++        sys.stderr.write("--install-launchers: give the AppImage (or its squashfs-root folder): not run from one\n")
++        sys.exit(1)
++    try:
++        _say_install(install(target))
++    except (OSError, RuntimeError) as e:
++        sys.stderr.write("--install-launchers: %s\n" % e)
++        sys.exit(1)
++
++
+ def cli_main():
+     import FreeCAD as App
+ 
+@@ -167,6 +381,8 @@ def cli_main():
+         print("up to date")
+     if info["file"]:
+         print("file:    %s\naddress: %s\nsha256:  %s" % (info["file"], info["address"], info["sha256"]))
++    if platform.system() == "Linux":
++        _say_launchers()
+     if folder:
+         last = [-1]
+ 
+@@ -182,8 +398,10 @@ def cli_main():
+             return
+         path = download(folder, info, progress)
+         print("downloaded and checked: %s" % path)
+-        if path.endswith(".AppImage"):
+-            print("to use it: point your launcher at it, or run it with --appimage-extract in a new folder")
++        if path.endswith(".AppImage") and platform.system() == "Linux" and App.ConfigGet("NoLaunchers") != "1":
++            _say_install(install(path))
++        elif path.endswith(".AppImage"):
++            print("to use it: %s freecadcmd --install-launchers (the launchers freecad-plus, freecadcmd-plus)" % path)
+         return
+     if info["newer"]:
+         sys.exit(10)
+-- 
+2.43.0
+

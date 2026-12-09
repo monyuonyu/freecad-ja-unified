@@ -1,0 +1,449 @@
+From 876f47f6c3dc56d34fc5dfe3bf07dc0d12c3eb5b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:05:49 +0900
+Subject: [PATCH 809/817] =?UTF-8?q?Unified:=20=E3=81=AD=E3=81=98=E3=82=92?=
+ =?UTF-8?q?=E7=BD=AE=E3=81=8F,=20the=20task=20panel=20of=20the=20fastener?=
+ =?UTF-8?q?=20tool?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Pick a hole's edge (or a point on a face) and the parts, then the command: the
+position and direction come from the pick, the parts are sorted along the axis
+(the last one screwed into, or a nut), and the panel shows the standard length
+that fits with what to know before OK places it all as one undoable step.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt |   3 +
+ src/Mod/Unified/FastenerGui.py | 390 +++++++++++++++++++++++++++++++++
+ src/Mod/Unified/InitGui.py     |   2 +
+ 3 files changed, 395 insertions(+)
+ create mode 100644 src/Mod/Unified/FastenerGui.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 0bef2702d..8c7fba546 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -93,6 +93,9 @@ endif(BUILD_GUI)
+ # Placing a screw with its washer and nut, and the clearance and tapped holes in the parts
+ # (ねじを置く): JIS tables in FastenerData.json, tested headless ("FreeCADCmd -t TestFastener")
+ list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
++if(BUILD_GUI)
++    list(APPEND Unified_Scripts FastenerGui.py)
++endif(BUILD_GUI)
+ 
+ # Push/pull a face (面を動かす) and the dimensions on the model (形の上の寸法): what changes,
+ # tested headless ("FreeCADCmd -t TestPushPull", "FreeCADCmd -t TestDimensionLabels")
+diff --git a/src/Mod/Unified/FastenerGui.py b/src/Mod/Unified/FastenerGui.py
+new file mode 100644
+index 000000000..dedabcff0
+--- /dev/null
++++ b/src/Mod/Unified/FastenerGui.py
+@@ -0,0 +1,390 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""ねじを置く（Unified_PlaceFastener）: the task panel of Fastener.py.
++
++Pick a hole's round edge (or a point on a flat face) and the parts the screw holds, then the
++command: the panel takes the position and direction from the first pick (into the material),
++sorts the picked parts along the axis (the last one is screwed into, the others are gone
++through; a nut instead when ナット is on) and shows the standard length that fits, with what to
++know (too short, hits the bottom of a slot …). OK places the screw, washer and nut and makes the
++holes, as one step that can be undone.
++"""
++
++import os
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtWidgets
++
++import Fastener as F
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++AUTO = "auto"
++
++
++# --------------------------------------------------------------------------- picks
++def _picks():
++    try:
++        import SnapToolsGui
++
++        return SnapToolsGui.selection_picks()
++    except Exception:
++        return []
++
++
++def _owner(pick):
++    try:
++        return F._part_of(pick.owner())
++    except Exception:
++        return None
++
++
++def axis_from_pick(pick):
++    """(position, direction into the material) from a picked circle edge, round face or a point on
++    a flat face; None if the pick says nothing about where a screw goes"""
++    import Part
++
++    element = pick.shape()
++    owner = _owner(pick)
++    if element is None or owner is None:
++        return None
++    try:
++        solid = F._global_shape(owner)
++    except Exception:
++        return None
++    center = axis = None
++    if element.ShapeType == "Edge" and isinstance(element.Curve, (Part.Circle, Part.ArcOfCircle)):
++        center, axis, r = App.Vector(element.Curve.Location), App.Vector(element.Curve.Axis), element.Curve.Radius
++    elif element.ShapeType == "Face" and isinstance(element.Surface, Part.Cylinder):
++        # a round face: the end of it nearer to the picked point
++        s = element.Surface
++        axis, r = App.Vector(s.Axis), s.Radius
++        ts = [(App.Vector(v.Point) - s.Center).dot(axis) for v in element.Vertexes] or [0]
++        p = App.Vector(pick.point) if pick.point is not None else s.Center + axis * max(ts)
++        t = max(ts) if abs((p - s.Center).dot(axis) - max(ts)) <= abs((p - s.Center).dot(axis) - min(ts)) else min(ts)
++        center = s.Center + axis * t
++    elif element.ShapeType == "Face" and pick.point is not None:
++        p = App.Vector(pick.point)
++        try:
++            u, v = element.Surface.parameter(p)
++            normal = element.normalAt(u, v)
++        except Exception:
++            return None
++        return p, -normal
++    else:
++        return None
++    axis.normalize()
++    # Into the material: the side where the solid is, just beside the hole
++    side = App.Vector(1, 0, 0) if abs(axis.x) < 0.9 else App.Vector(0, 1, 0)
++    side = side - axis * side.dot(axis)
++    side.normalize()
++    probe = center + side * (r + 0.5)
++    for sign in (1, -1):
++        try:
++            if solid.isInside(probe + axis * (0.3 * sign), 1e-6, True) and not solid.isInside(probe - axis * (0.3 * sign), 1e-6, True):
++                return center, axis * sign
++        except Exception:
++            break
++    return center, -axis
++
++
++def sort_parts(parts, position, direction, nut=False):
++    """(through, tapped): the parts in order along the axis; the last one is screwed into unless a
++    nut is used"""
++    found = []
++    for o in parts:
++        try:
++            iv = F._probe(F._global_shape(o), App.Vector(position), App.Vector(direction).normalize(), 6.0, 2000.0)
++        except Exception:
++            iv = None
++        if iv is not None:
++            found.append((iv[0], o))
++    found.sort(key=lambda x: x[0])
++    ordered = [o for _, o in found]
++    if nut or len(ordered) < 2:
++        return ordered, []
++    return ordered[:-1], ordered[-1:]
++
++
++# --------------------------------------------------------------------------- the panel
++class Panel:
++    KINDS = [("socket_head", "六角穴付きボルト（CB）"), ("countersunk", "六角穴付き皿ボルト"), ("hex_bolt", "六角ボルト")]
++
++    def __init__(self, position=None, direction=None, parts=()):
++        self.position = position
++        self.direction = direction
++        self.form = QtWidgets.QWidget()
++        self.form.setWindowTitle("ねじを置く")
++        lay = QtWidgets.QFormLayout(self.form)
++        self.kind = QtWidgets.QComboBox()
++        for key, text in self.KINDS:
++            self.kind.addItem(text, key)
++        lay.addRow("種類", self.kind)
++        self.size = QtWidgets.QComboBox()
++        lay.addRow("呼び", self.size)
++        self.length = QtWidgets.QComboBox()
++        lay.addRow("長さ", self.length)
++        row = QtWidgets.QHBoxLayout()
++        self.washer = QtWidgets.QCheckBox("平座金")
++        self.washer.setChecked(True)
++        self.nut = QtWidgets.QCheckBox("ナット")
++        self.cbore = QtWidgets.QCheckBox("ざぐり")
++        for w in (self.washer, self.nut, self.cbore):
++            row.addWidget(w)
++        lay.addRow("", row)
++        self.cls = QtWidgets.QComboBox()
++        for c in (1, 2, 3):
++            self.cls.addItem("{} 級".format(c), c)
++        self.cls.setCurrentIndex(1)
++        lay.addRow("キリ穴（JIS B 1001）", self.cls)
++        self.where = QtWidgets.QLabel()
++        self.where.setWordWrap(True)
++        take = QtWidgets.QPushButton("選んでいる穴・面から取る")
++        take.clicked.connect(self.take_position)
++        lay.addRow("位置", self.where)
++        lay.addRow("", take)
++        self.through = QtWidgets.QListWidget()
++        self.tapped = QtWidgets.QListWidget()
++        for w in (self.through, self.tapped):
++            w.setMaximumHeight(70)
++        lay.addRow("通す部品", self.through)
++        lay.addRow("ねじ込む部品", self.tapped)
++        row2 = QtWidgets.QHBoxLayout()
++        add = QtWidgets.QPushButton("選んでいる部品を入れる")
++        add.clicked.connect(self.take_parts)
++        swap = QtWidgets.QPushButton("通す ⇄ ねじ込む")
++        swap.clicked.connect(self.swap)
++        row2.addWidget(add)
++        row2.addWidget(swap)
++        lay.addRow("", row2)
++        self.info = QtWidgets.QLabel()
++        self.info.setWordWrap(True)
++        lay.addRow(self.info)
++        self._parts = {}
++        self.kind.currentIndexChanged.connect(self.kind_changed)
++        self.size.currentIndexChanged.connect(self.update)
++        self.length.currentIndexChanged.connect(self.update_info)
++        for w in (self.washer, self.nut, self.cbore):
++            w.toggled.connect(self.update)
++        self.nut.toggled.connect(self.resort)
++        self.cls.currentIndexChanged.connect(self.update)
++        self._busy = False
++        self.kind_changed()
++        self.set_parts(parts)
++        self.show_position()
++        self.update()
++
++    # what is picked
++    def show_position(self):
++        if self.position is None:
++            self.where.setText("穴のふち（円）か、面の上の点を選んで「取る」を押してください。")
++        else:
++            p, d = self.position, self.direction
++            self.where.setText("({:.2f}, {:.2f}, {:.2f})、向き ({:.2f}, {:.2f}, {:.2f})".format(p.x, p.y, p.z, d.x, d.y, d.z))
++
++    def take_position(self):
++        for pick in _picks():
++            got = axis_from_pick(pick)
++            if got:
++                self.position, self.direction = got
++                break
++        self.show_position()
++        self.resort()
++
++    def take_parts(self):
++        parts = list(self._parts.values())
++        for pick in _picks():
++            o = _owner(pick)
++            if o is not None and not F._is_fastener(o) and o not in parts:
++                parts.append(o)
++        self.set_parts(parts)
++
++    def set_parts(self, parts):
++        self._parts = {o.Name: o for o in parts}
++        self.resort()
++
++    def resort(self):
++        parts = list(self._parts.values())
++        if self.position is not None and parts:
++            through, tapped = sort_parts(parts, self.position, self.direction, self.nut.isChecked())
++            rest = [o for o in parts if o not in through and o not in tapped]
++            through += rest
++        else:
++            through, tapped = parts, []
++        self._fill(self.through, through)
++        self._fill(self.tapped, tapped)
++        self.update()
++
++    def _fill(self, widget, objs):
++        widget.clear()
++        for o in objs:
++            item = QtWidgets.QListWidgetItem(o.Label)
++            item.setData(256, o.Name)
++            widget.addItem(item)
++
++    def _objs(self, widget):
++        return [self._parts[widget.item(i).data(256)] for i in range(widget.count()) if widget.item(i).data(256) in self._parts]
++
++    def swap(self):
++        for src, dst in ((self.through, self.tapped), (self.tapped, self.through)):
++            for item in src.selectedItems():
++                src.takeItem(src.row(item))
++                dst.addItem(item)
++                self.update()
++                return
++        # nothing chosen in the lists: the last part goes over
++        if self.tapped.count():
++            self.through.addItem(self.tapped.takeItem(0))
++        elif self.through.count():
++            self.tapped.addItem(self.through.takeItem(self.through.count() - 1))
++        self.update()
++
++    # what to put
++    def kind_changed(self):
++        key = self.kind.currentData()
++        current = self.size.currentText() or "M5"
++        self._busy = True
++        self.size.clear()
++        for s in F.sizes():
++            try:
++                F.dims(key, s)
++            except ValueError:
++                continue
++            self.size.addItem(s)
++        i = self.size.findText(current)
++        self.size.setCurrentIndex(i if i >= 0 else min(3, self.size.count() - 1))
++        self.cbore.setEnabled(key == "socket_head")
++        self.washer.setEnabled(key != "countersunk")
++        self._busy = False
++        self.update()
++
++    def options(self):
++        key = self.kind.currentData()
++        return dict(
++            washer="plain" if (self.washer.isChecked() and self.washer.isEnabled()) else None,
++            nut="hex" if self.nut.isChecked() else None,
++            counterbore=self.cbore.isChecked() and self.cbore.isEnabled() and key == "socket_head",
++            clearance_class=self.cls.currentData(),
++        )
++
++    def chosen_length(self):
++        data = self.length.currentData()
++        return None if data in (None, AUTO) else float(data)
++
++    def plan(self, length=None):
++        return F.plan(self.kind.currentData(), self.size.currentText(), length, self.position, self.direction,
++                      through=self._objs(self.through), tapped=self._objs(self.tapped), **self.options())
++
++    def update(self, *args):
++        if self._busy:
++            return
++        self._busy = True
++        try:
++            keep = self.length.currentData()
++            self.length.clear()
++            suggested = None
++            try:
++                if self.position is not None and (self.through.count() or self.tapped.count()):
++                    suggested = self.plan().suggested
++            except Exception:
++                suggested = None
++            self.length.addItem("自動（{} mm）".format("{:g}".format(suggested) if suggested else "—"), AUTO)
++            try:
++                lengths = F.standard_lengths(self.kind.currentData(), self.size.currentText())
++            except ValueError:
++                lengths = []
++            for L in lengths:
++                self.length.addItem("{:g} mm".format(L), L)
++            i = self.length.findData(keep) if keep is not None else 0
++            self.length.setCurrentIndex(max(0, i))
++        finally:
++            self._busy = False
++        self.update_info()
++
++    def update_info(self, *args):
++        if self._busy:
++            return
++        if self.position is None:
++            self.info.setText("")
++            return
++        if not (self.through.count() or self.tapped.count()):
++            self.info.setText("通す部品・ねじ込む部品を選んで「入れる」を押してください。")
++            return
++        try:
++            p = self.plan(self.chosen_length())
++        except Exception as e:
++            self.info.setText("<span style='color:#b00020'>{}</span>".format(e))
++            return
++        lines = ["<b>{}</b>".format(F.fastener_label(p.kind, p.size, p.length))]
++        if p.engagement is not None:
++            lines.append("かかり {:.1f} mm".format(p.engagement))
++        for w in p.warnings:
++            lines.append("<span style='color:#b00020'>⚠ {}</span>".format(w))
++        for n in p.notes:
++            lines.append(n)
++        self.info.setText("<br>".join(lines))
++
++    # the panel's buttons
++    def accept(self):
++        if self.position is None:
++            QtWidgets.QMessageBox.information(self.form, "ねじを置く", "位置が決まっていません。穴のふちか面の点を選んでください。")
++            return False
++        doc = App.ActiveDocument
++        doc.openTransaction("ねじを置く")
++        try:
++            r = F.place(self.kind.currentData(), self.size.currentText(), self.chosen_length(), self.position,
++                        self.direction, through=self._objs(self.through), tapped=self._objs(self.tapped),
++                        doc=doc, **self.options())
++        except Exception as e:
++            doc.abortTransaction()
++            QtWidgets.QMessageBox.warning(self.form, "ねじを置く", str(e))
++            return False
++        doc.commitTransaction()
++        Gui.Control.closeDialog()
++        Gui.Selection.clearSelection()
++        if r.screw is not None:
++            Gui.Selection.addSelection(r.screw)
++        return True
++
++    def reject(self):
++        Gui.Control.closeDialog()
++        return True
++
++    def getStandardButtons(self):
++        return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
++
++
++def show():
++    """The panel, with the position and the parts of what is picked"""
++    position = direction = None
++    parts = []
++    for pick in _picks():
++        if position is None:
++            got = axis_from_pick(pick)
++            if got:
++                position, direction = got
++        o = _owner(pick)
++        if o is not None and not F._is_fastener(o) and o not in parts:
++            parts.append(o)
++    panel = Panel(position, direction, parts)
++    Gui.Control.showDialog(panel)
++    return panel
++
++
++class PlaceFastenerCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": os.path.join(HERE, "PartsShelf.svg"),
++            "MenuText": "ねじを置く",
++            "ToolTip": "ボルト・座金・ナットを置き、通す部品にキリ穴、ねじ込む部品にタップ穴を開けます。"
++                       "長さは締める厚さとねじ込み深さから JIS の標準長さを選び、奥の壁に当たれば知らせます。"
++                       "穴のふちと、締める部品を選んでから使います",
++        }
++
++    def IsActive(self):
++        return App.ActiveDocument is not None and not Gui.Control.activeDialog()
++
++    def Activated(self):
++        show()
++
++
++Gui.addCommand("Unified_PlaceFastener", PlaceFastenerCommand())
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 9f60dd944..4fae8e480 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -56,6 +56,8 @@ class UnifiedWorkbench(Workbench):
+         # Commands of this environment written in Python (after PartDesign, which they use)
+         import UnifiedCommands
+         import DesignCheckGui
++        # ねじを置く: ボルト・座金・ナットと、相手の部品のキリ穴・タップ穴（Fastener.py）
++        load_optional("FastenerGui")
+         # AI チャット（右のドック）。AI が実行するコードは毎回、利用者の承認を取ってから
+         import AIChatGui  # noqa: F401  (Unified_AIChat, Unified_AIChatAsk)
+ 
+-- 
+2.43.0
+

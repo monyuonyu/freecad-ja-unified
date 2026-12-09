@@ -1,0 +1,396 @@
+From b684dc7ef77182aec122d61ca0f853d1eb8e4ae5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 20:16:11 +0900
+Subject: [PATCH 815/817] --compare and --render --highlight-interference; the
+ help shows check, fix, check again
+
+- --compare previous.json (with --design-check, implies it): the overlaps
+  fixed, new and still there since that run.
+- --highlight-interference (with --render or --render-list): the overlap
+  volumes the design check reports painted red and seen through the parts,
+  the other parts faded towards white. Two pictures with one camera, the
+  overlaps composited onto the faded scene. --no-ignore paints the excluded
+  ones too.
+- --help, both languages: the output is JSON (no --json), the table and the
+  hidden totals, regions in pairs.txt and allow_overlap_in, the thread
+  engagement, and the flow check -> fix -> check again with --compare.
+- design-check.md: the same flow to copy, the JSON keys, allowing in a
+  region, the thread engagement.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp         | 55 +++++++++++++++++++-
+ src/Mod/Part/PartViews.py       | 90 +++++++++++++++++++++++++++++++--
+ src/Mod/Unified/design-check.md | 75 ++++++++++++++++++++++++++-
+ 3 files changed, 214 insertions(+), 6 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index c90fc9097..99c8531ee 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2561,14 +2561,33 @@ static std::string designCheckHelp(const std::string& prog)
+                "  --ignore-pairs pairs.txt  わざと重ねている組（この実行だけ）。1 行に 1 組「A, B」（タブ区切りも可）。\n"
+                "                ラベルか名前、部品の入ったグループ・Part の名前でもよい。* と ? が使える。# から後は注釈\n"
+                "  --no-ignore   除外を一切効かせずに調べる（出荷前の最終確認に）\n"
++               "  --compare previous.json  前回の JSON と比べ、直った・新しい・残っている重なりを出す（JSON の \"compare\"）\n"
++               "  出力: JSON（標準出力。--json は不要）。標準エラーに件数の 1 行、部品の組ごとの表（件数・体積の合計・\n"
++               "    場所の箱）、除外が隠している件数と体積（例: 0 overlaps (12 exclusions hide 83 overlaps, 4,500 mm³)）。\n"
++               "    JSON の重なりには外形 \"bbox\"、組ごとの表は \"groups\"、隠したものは \"hidden\" と \"hidden_groups\"\n"
++               "  範囲を決めて許す: 組全体の除外は、その組の本当の干渉（モーターに食い込んだねじの頭）まで隠します。\n"
++               "    重なってよい場所だけを円柱か箱で許すと、その外の重なりは干渉として出ます。\n"
++               "    pairs.txt の行: Screw*, Motor | cylinder px py pz dx dy dz 直径 長さ   または   | box x0 y0 z0 x1 y1 z1\n"
++               "    スクリプト: DesignCheck.allow_overlap_in(doc, a, b, cylinder=(点, 向き, 直径, 長さ))\n"
++               "    画面: 重なりの行で「この範囲だけ許す」（重なりの箱か見つけた円柱が入った状態で開く）\n"
++               "  ねじのかかり: ねじ・ボルト（締結部品の情報、軸＋頭の形、ラベルや部品の種類で判断）の軸が、相手の\n"
++               "    穴（呼び径より少し小さい下穴）の中で重なる分は自動で許し、「ねじのかかり」として長さを出します。\n"
++               "    頭や座面が相手に食い込んだ分は干渉です。判断がつかないときは干渉として出します\n"
++               "  --render a.png --highlight-interference  重なった体積だけを赤く、ほかの部品を薄く描く\n"
+                "  除外（わざととして外したもの）の記録の場所:\n"
+                "    - 物のプロパティ DesignCheckIgnore: その物で無視する規則（画面の「この指摘を除外」）\n"
+                "    - 部品のプロパティ DesignCheckOverlapOK: 重なってよい相手（重なりの「この指摘を除外」、\n"
+                "      DesignCheck.allow_overlap）\n"
+                "    - 文書の DesignCheckAllowedPairs: 重なってよい組の一覧（DesignCheck.set_allowed_pairs）\n"
++               "    - 文書の DesignCheckAllowedRegions: 範囲を決めて許した重なり（DesignCheck.allow_overlap_in）\n"
+                "    除外した指摘は JSON の \"ignored\"（規則・物・記録の場所 stored）に載り、件数を 1 行で出します。\n"
+                "    「ひとつの物」の入れ物（DesignCheckOneItem）は作り方の選択で除外ではなく、中の部品どうしは\n"
+                "    --no-ignore でも調べません（JSON の \"one_items\"）。\n"
++               "  重なりチェック → 修正 → 再チェックの例:\n"
++               "    " << prog << " model.FCStd --design-check interference --design-check-out check1.json\n"
++               "    " << prog << " model.FCStd --render overlaps.png --highlight-interference   （どこかを絵で見る）\n"
++               "    （モデルを直して保存）\n"
++               "    " << prog << " model.FCStd --design-check interference --compare check1.json --design-check-out check2.json\n"
+                "  出荷前の最終確認の例:\n"
+                "    " << prog << " model.FCStd --design-check --no-ignore --strict --design-check-out final.json\n\n";
+     }
+@@ -2588,16 +2607,38 @@ static std::string designCheckHelp(const std::string& prog)
+                "                (or a tab between); labels or names, also of the groups and parts they are in;\n"
+                "                * and ? match any characters; # begins a comment\n"
+                "  --no-ignore   check as if nothing were excluded (the final check before a release)\n"
++               "  --compare previous.json  what changed since that run: overlaps fixed, new, still there (\"compare\")\n"
++               "  Output: JSON (on stdout; there is no --json option). On stderr a line with the counts, a table\n"
++               "    by pair of parts (count, total volume, the box where) and what exclusions hide, e.g.\n"
++               "    0 overlaps (12 exclusions hide 83 overlaps, 4,500 mm³). In the JSON each overlap has \"bbox\";\n"
++               "    the table is \"groups\", what is hidden \"hidden\" and \"hidden_groups\"\n"
++               "  Allowed in a region: excluding a whole pair hides its real clashes too (a screw head in a\n"
++               "    motor). Allow only where the overlap belongs, a cylinder or a box; outside it is reported.\n"
++               "    A line of pairs.txt: Screw*, Motor | cylinder px py pz dx dy dz diameter length, or | box x0 y0 z0 x1 y1 z1\n"
++               "    In a script: DesignCheck.allow_overlap_in(doc, a, b, cylinder=(point, direction, diameter, length))\n"
++               "    In the list: 'This region only' on an overlap (the overlap's box or a cylinder found, filled in)\n"
++               "  Thread engagement: a screw or bolt (by its fastener data, a round shank with a head, or its\n"
++               "    label or type) whose shank overlaps the other part inside a hole a little smaller than the\n"
++               "    shank (the tap drill) is allowed there and listed as thread engagement with its length; a\n"
++               "    head or bearing face in the part is a clash. When unsure, it is reported\n"
++               "  --render a.png --highlight-interference  only the overlap volumes red, the other parts faded\n"
+                "  Where exclusions are kept:\n"
+                "    - the property DesignCheckIgnore of an object: rules ignored for it ('Ignore this one')\n"
+                "    - the property DesignCheckOverlapOK of a part: parts it may overlap ('Ignore this one' on\n"
+                "      an overlap, DesignCheck.allow_overlap)\n"
+                "    - DesignCheckAllowedPairs of the document: pairs allowed to overlap\n"
+                "      (DesignCheck.set_allowed_pairs)\n"
++               "    - DesignCheckAllowedRegions of the document: overlaps allowed in a region\n"
++               "      (DesignCheck.allow_overlap_in)\n"
+                "    Excluded issues are listed in \"ignored\" of the JSON (rule, objects, where it is stored) and\n"
+                "    their count is said in one line. Containers marked as one item (DesignCheckOneItem) are a\n"
+                "    modelling choice, not an exclusion: their parts are not checked against each other, not\n"
+                "    even with --no-ignore (\"one_items\" in the JSON).\n"
++               "  Check the overlaps, fix them, check again:\n"
++               "    " << prog << " model.FCStd --design-check interference --design-check-out check1.json\n"
++               "    " << prog << " model.FCStd --render overlaps.png --highlight-interference   (see where)\n"
++               "    (fix the model and save it)\n"
++               "    " << prog << " model.FCStd --design-check interference --compare check1.json --design-check-out check2.json\n"
+                "  The final check before a release:\n"
+                "    " << prog << " model.FCStd --design-check --no-ignore --strict --design-check-out final.json\n\n";
+     }
+@@ -2736,6 +2777,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("progress", "Progress of --render/--export-*/--design-check on stderr, with the seconds of each step (on by default since 0.10.1; --quiet turns it off)")
+     ("quiet", "進行と所要時間（標準エラー）を出さない。--render・--export-web・--export-drawings・--design-check・--mass などは既定で出す")
+     ("json", "--step-info・--mass・--place・--fit-check の結果を JSON で標準出力に。--design-check はもともと JSON（付けても同じ）")
++    ("highlight-interference", "With --render: paint only the volumes where parts overlap red (as the design check reports them: what is excluded or allowed is not), the other parts faded")
+     ("export-svg", boost::program_options::value<std::string>(), "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)")
+     ("export-polygons", boost::program_options::value<std::string>(), "Write the visible face polygons and edges of the view as JSON (hidden parts removed, sorted far to near)")
+     ("export-pptx", boost::program_options::value<std::string>(), "Write a PowerPoint file with one slide: the visible faces of the view as freeform shapes and the visible edges as lines")
+@@ -2757,7 +2799,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("design-check-out", boost::program_options::value<std::string>(), "With --design-check: write the JSON to this file instead of standard output (then a line with the counts on standard output)")
+     ("strict", "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked); what is excluded does not fail the run unless --no-ignore is given")
+     ("no-ignore", "With --design-check: check as if nothing were excluded (the rules ignored on objects, the pairs allowed to overlap kept in the file, --ignore-pairs): the final check before a release")
+-    ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment)")
++    ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment); A, B | cylinder px py pz dx dy dz diameter length (or | box x0 y0 z0 x1 y1 z1) allows only the overlap inside that region")
++    ("compare", boost::program_options::value<std::string>(), "With --design-check: the JSON of an earlier run; says which overlaps were fixed, which are new and which are still there (\"compare\" in the JSON)")
+     ("sweep", boost::program_options::value<std::string>(), "Turn parts and check their overlaps at each step (implies --design-check sweep): a JSON file {\"moving\": [\"Bar*\"], \"axis\": [px, py, pz, dx, dy, dz], \"from\": 0, \"to\": 80, \"step\": 5}; \"carry\": {\"from\": [\"Bolts\"], \"margin\": 3} also turns the solids of those parts whose centre is in the moving parts' box; {\"joint\": \"Revolute\", \"from\": 0, \"to\": 360, \"step\": 10} turns an assembly's revolute joint instead, the parts moving as the joints and formulas say")
+     ("no-check-on-save", "Do not check the overlaps of the parts when a document is saved (on by default: one line a pair on stderr)")
+     ("interference", "Report overlapping solids of the visible objects (the solids only; --design-check interference is the check of the parts: their names, where they overlap, the pairs kept in the file, the parts not checked)")
+@@ -2910,6 +2953,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  " << prog << " model.FCStd --design-check > report.json        check it (exit code 1 on an error)\n"
+                "  " << prog << " model.FCStd --design-check interference --ignore-pairs pairs.txt\n"
+                "  " << prog << " model.FCStd --design-check --no-ignore --strict   the final check: nothing excluded\n"
++               "  " << prog << " model.FCStd --design-check --compare last.json  overlaps fixed, new, still there\n"
++               "  " << prog << " model.FCStd --render o.png --highlight-interference   the overlaps in red\n"
+                "  " << prog << " model.FCStd --export-web model.html             a 3D page for a browser\n"
+                "  " << prog << " model.FCStd --export-drawings sheet.pdf         the drawing pages as PDF\n"
+                "  " << prog << " model.FCStd --export-plates cut/               cutting drawings of the plates\n"
+@@ -2937,6 +2982,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  DesignCheck.interference_report(doc)      overlaps as a dict: pairs, where, parts checked and not\n"
+                "  DesignCheck.set_allowed_pairs(doc, \"A, B\")  pairs overlapping on purpose, kept in the file\n"
+                "  DesignCheck.allow_overlap(a, b)           the same for two objects\n"
++               "  DesignCheck.allow_overlap_in(doc, a, b, cylinder=(p, dir, d, L))  only inside a region (box=...)\n"
+                "  DesignCheck.run(doc) / fix_all(doc)       the whole design check / fix what it can\n"
+                "  DesignCheck.sweep(doc, moving, axis, ...)  overlaps while parts turn (sweep_joint for a joint)\n"
+                "  CheckOnSave.set_enabled(False)            no check when this script saves (on by default)\n"
+@@ -3098,6 +3144,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"fit-check", "FitCheck"},
+         {"mass", "MassReport"},
+         {"mass-density", "MassDensity"},
++        {"compare", "DesignCheckCompare"},
+     };
+     for (const auto& [option, key] : viewOptions) {
+         if (vm.contains(option)) {
+@@ -3121,7 +3168,11 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if (vm.contains("no-ignore")) {
+         mConfig["DesignCheckNoIgnore"] = "1";
+     }
+-    if ((vm.contains("strict") || vm.contains("design-check-out") || vm.contains("no-ignore"))
++    if (vm.contains("highlight-interference")) {
++        mConfig["RenderHighlightInterference"] = "1";
++    }
++    if ((vm.contains("strict") || vm.contains("design-check-out") || vm.contains("no-ignore")
++         || vm.contains("compare"))
+         && !mConfig.contains("DesignCheck")) {
+         mConfig["DesignCheck"] = "all";  // options of the check: they ask for it
+     }
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 0d0d53a37..0d714c8c4 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -626,17 +626,79 @@ def _make_parent(path):
+             raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path) from None
+ 
+ 
++HIGHLIGHT_COLOR = (0.92, 0.06, 0.06)
++FADE = 0.75  # how far the other parts go towards white in a highlight picture
++
++
++def _item_box(item):
++    """The BoundBox of a scene item (a shape, a Mesh.Mesh, (points, facets)), or None"""
++    if hasattr(item, "BoundBox"):
++        return item.BoundBox
++    if _is_mesh_tuple(item) and len(item[0]):
++        bb = App.BoundBox()
++        for p in item[0]:
++            bb.add(App.Vector(*p))
++        return bb
++    return None
++
++
++def _composite(base, over, background, keep=0.2):
++    """Paint the drawn pixels of the picture `over` (all that is not the background) onto the
++    picture `base`, nearly opaque: the overlaps inside the parts are seen through them"""
++    import numpy as np
++    from PySide import QtGui
++
++    def pixels(path):
++        img = QtGui.QImage(path).convertToFormat(QtGui.QImage.Format_RGB32)
++        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
++        data = np.frombuffer(bytes(img.constBits()), np.uint8).reshape(h, bpl)[:, :w * 4].reshape(h, w, 4)
++        return data.astype(np.float32)
++
++    a, b = pixels(base), pixels(over)
++    if a.shape != b.shape:
++        raise RuntimeError("--highlight-interference: the two pictures differ in size")
++    bg = np.array([background[2], background[1], background[0]], np.float32) * 255.0  # BGRA in memory
++    drawn = (np.abs(b[:, :, :3] - bg) > 12).any(axis=2)
++    out = a.copy()
++    out[drawn, :3] = keep * a[drawn, :3] + (1 - keep) * b[drawn, :3]
++    out[:, :, 3] = 255
++    raw = np.ascontiguousarray(out.clip(0, 255).astype(np.uint8)).tobytes()
++    h, w = out.shape[:2]
++    img = QtGui.QImage(raw, w, h, 4 * w, QtGui.QImage.Format_RGB32)
++    if not img.save(base, "PNG"):
++        raise OSError(13, "could not write the picture", base)
++    return int(drawn.sum())
++
++
+ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+            colors=None, line_width=1.0, deflection=0.0, background=(1, 1, 1), replaced=None,
+-           **view_kw):  # fmt: skip
++           highlight=None, **view_kw):  # fmt: skip
+     """Write PNG picture(s).  Several views ('iso,front' or a list) write path_<view>.png.
+     view_kw: up, region, focus, section, ... (see Part.renderImage).
+     replaced: a list that gets the files that were there before and are written over.
++    highlight: shapes (the overlaps of the design check: --highlight-interference) painted red
++    and seen through the parts, the parts faded towards white.
+     Returns the list of written files."""
+     view_kw = _view_kw(view_kw)
+     entries = scene_entries(source, group=False, colors=colors)
+     if not entries:
+         raise RuntimeError("Nothing to draw")
++    red = []
++    if highlight is not None:
++        for e in entries:
++            base = e.color or (e.view_colors[0] if e.view_colors else (0.7, 0.7, 0.72))
++            e.color = tuple(c + (1 - c) * FADE for c in base[:3])
++            e.face_colors = None
++        red = [{"shape": s, "color": HIGHLIGHT_COLOR} for s in highlight if s is not None and not s.isNull()]
++        if red and not view_kw.get("region") and not view_kw.get("focus"):
++            # both pictures with one camera: the box of the whole scene
++            bb = App.BoundBox()
++            for e in entries:
++                box = _item_box(e.item)
++                if box is not None and box.isValid():
++                    bb.add(box)
++            if bb.isValid():
++                view_kw["region"] = (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)
+     items = [e.scene_item() for e in entries]
+     w, h = _parse_size(size)
+     views = _split_views(view)
+@@ -650,6 +712,19 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+         Part.renderImage(items, out, view=v, width=w, height=h, style=style,
+                          lineWidth=line_width, deflection=deflection, background=background,
+                          **view_kw)  # fmt: skip
++        if red:
++            import tempfile
++
++            fd, tmp = tempfile.mkstemp(suffix=".png")
++            os.close(fd)
++            try:
++                kw = dict(view_kw)
++                kw.pop("progress", None)
++                Part.renderImage(red, tmp, view=v, width=w, height=h, style=style, lineWidth=line_width,
++                                 deflection=deflection, background=background, **kw)  # fmt: skip
++                _composite(out, tmp, background)
++            finally:
++                os.remove(tmp)
+         written.append(out)
+     return written
+ 
+@@ -1489,17 +1564,26 @@ def cli_main():
+     png = _config("RenderFile")
+     render_list = _config("RenderList")
+     replaced = []
++    detail = ""
++    if _config("RenderHighlightInterference") and (png or render_list):
++        # the overlaps as the design check reports them (what is excluded or allowed left out)
++        import DesignCheck
++
++        found = DesignCheck.clash_shapes(doc, no_ignore=_config("DesignCheckNoIgnore") == "1")
++        view_kw["highlight"] = [s for _, shapes in found for s in shapes]
++        detail = "%d overlaps in red" % len(found) if found else "no overlaps to paint red"
+     if render_list:
+         with _OptionErrors("--render-list", render_list), _step("絵 %s" % render_list):
+             for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
+                                    colors=colors, replaced=replaced, **view_kw):  # fmt: skip
+-                print(_wrote(out, replaced))
++                print(_wrote(out, replaced, detail))
+     if png:
+         views = [_view_arg(v) for v in _split_views(view)]
+         with _OptionErrors("--render", png), _step("絵 %s" % png):
+             for out in render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
+                               deflection=deflection, colors=colors, replaced=replaced, **view_kw):  # fmt: skip
+-                print(_wrote(out, replaced))
++                print(_wrote(out, replaced, detail))
++    view_kw.pop("highlight", None)
+     svg = _config("ExportSvg")
+     poly = _config("ExportPolygons")
+     pptx = _config("ExportPptx")
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 14924b8cd..16a0b65fc 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -13,6 +13,77 @@
+ 重さはエラー・警告・情報の 3 つ。右下のボタンに結果が常に出ます。押すと一覧が開き、行を選ぶと
+ その部品を選んで画面を寄せ、場所に赤い印が出ます。
+ 
++## 重なりチェック → 修正 → 再チェック
++
++そのまま貼って使える流れです（`model.FCStd` を自分のファイルに読み替えてください）。出力は JSON です（`--json` は要りません）。
++
++```
++# 1. 重なりを調べ、結果を残す（標準出力には件数の 1 行と、部品の組ごとの表）
++FreeCADCmd model.FCStd --design-check interference --design-check-out check1.json
++
++# 2. どこが重なっているかを絵で見る（重なった体積だけ赤、ほかの部品は薄く）
++FreeCADCmd model.FCStd --render overlaps.png --view iso --highlight-interference
++
++# 3. モデルを直して保存したら、前回と比べる（直った・新しい・残っている）
++FreeCADCmd model.FCStd --design-check interference --compare check1.json --design-check-out check2.json
++```
++
++件数の行の例: `0 overlaps (12 exclusions hide 83 overlaps, 4,500 mm³)`。
++**除外が隠している件数と体積**が必ず付きます。0 件でも、除外で隠れているなら安心しないでください。
++
++部品の組ごとの表（件数・体積の合計・場所の箱）は、`--design-check-out` を付けたときは標準出力、
++付けないとき（JSON が標準出力）は標準エラーに出ます。JSON では:
++
++| キー | 中身 |
++|---|---|
++| `interferences[].bbox`（all では `issues[].bbox`） | 重なりそのものの外形 `[xmin, ymin, zmin, xmax, ymax, zmax]` |
++| `groups` | 部品の組ごと（`B10_3` は `B10` にまとめる）: `parts`・`count`・`volume`・`bbox`・`center` |
++| `hidden` / `hidden_groups` | 除外が隠している件数・体積と、その組ごとの表 |
++| `allowed` | 許したもの: ねじのかかり（`kind: thread`、長さ `length`）と、範囲の中の重なり（`kind: region`） |
++| `compare` | `--compare` のとき: `fixed`・`new`・`still`（前回と今回の体積） |
++
++## 範囲を決めて許す（組全体を除外しない）
++
++組全体の除外（`set_allowed_pairs`、`DesignCheckOverlapOK`、`--ignore-pairs` の「A, B」）は、
++その組の重なりを**全部**隠します。ねじのために「ねじ × モーター」を除外したら、
++ねじの頭がモーターに 22 mm 食い込んでいるのも見えなくなった、という報告がありました（試作で使ったときの報告）。
++
++重なってよい場所だけを、円柱か箱で許してください。**範囲の外の重なりは干渉として出ます。**
++
++```python
++import DesignCheck
++doc = App.ActiveDocument
++# ねじの軸（呼び径 5、点 (30, 0, -12.5) から +Z へ 12 mm）の中だけ許す
++DesignCheck.allow_overlap_in(doc, "Screw*", "Motor", cylinder=((30, 0, -12.5), (0, 0, 1), 5, 12))
++# 箱で許す
++DesignCheck.allow_overlap_in(doc, "Belt", "Pulley", box=(0, 0, 0, 40, 20, 10), note="歯の簡略形状")
++DesignCheck.allowed_regions(doc)          # 一覧
++DesignCheck.remove_allowed_region(doc, DesignCheck.allowed_regions(doc)[0])   # 取り消し
++```
++
++`--ignore-pairs` のファイルでは、行の後ろに `|` と範囲を書きます（その実行だけ）。
++
++```
++Screw*, Motor | cylinder 30 0 -12.5  0 0 1  5 12     # 点 x y z、向き x y z、直径、長さ
++Belt, Pulley  | box 0 0 0 40 20 10                   # 最小の角 x y z、最大の角 x y z
++```
++
++画面では、重なりの行を選んで「**この範囲だけ許す**」。重なりを囲む円柱の面（ねじの軸・穴）が見つかれば円柱、
++無ければ重なりの箱が入った状態で開きます。除外中の重なりから開くと「組全体の除外を戻す」も選べます。
++記録は文書の `DesignCheckAllowedRegions` で、許した分は一覧に「範囲を決めて許した重なり」として出ます
++（その行の「除外を戻す」で取り消し）。古い版の FreeCAD でもファイルはそのまま開けます（範囲は使われません）。
++
++## ねじのかかりは自動で許す
++
++ねじ・ボルトの軸が、相手の部品の**穴**（呼び径より少し小さい下穴）の中で重なる分は、除外しなくても許します。
++一覧には「**ねじのかかり**」として長さが出ます（短すぎれば「ねじのかかりが短い」の警告）。
++
++- ねじかどうかは、締結部品の情報（「ねじを置く」の `FastenerKind`・`FastenerShank*`、部品棚、Fasteners）を最初に見て、
++  無ければ軸＋頭の形、ラベルや部品の種類（screw・bolt・ねじ・ボルト・`M5x12` など）で判断します。
++  「ねじを置く」で置いたねじは、軸の位置・向き・長さ・呼び径をその情報から取ります。ナット・座金は「ねじ」とみなしません。
++- 許すのは「軸の円柱（呼び径）× 穴と軸が重なる長さ」の中だけです。**頭や座面が相手に食い込んだ分は干渉**です。
++- 穴が無い（開け忘れた）、穴が細すぎる、ねじと判断できない — どれも干渉として出します。
++
+ ## 除外とは
+ 
+ 「わざと」重ねている部品（ロープとアイボルト、溶接した部材など）を、問題として数えないようにすることです。
+@@ -23,6 +94,7 @@
+ | 物のプロパティ `DesignCheckIgnore` | その物の、ある規則の指摘 | 一覧の「この指摘を除外」（重なり以外） |
+ | 部品のプロパティ `DesignCheckOverlapOK` | 2 つの部品の重なり | 重なりの「この指摘を除外」、`DesignCheck.allow_overlap(a, b)` |
+ | 文書の `DesignCheckAllowedPairs` | 一覧の行に当てはまる組の重なり（`*` `?` が使える） | `DesignCheck.set_allowed_pairs(doc, "A, B")` |
++| 文書の `DesignCheckAllowedRegions` | 範囲（円柱・箱）の中の重なりだけ | 「この範囲だけ許す」、`DesignCheck.allow_overlap_in(doc, a, b, cylinder=...)` |
+ 
+ コマンドラインの `--ignore-pairs pairs.txt` は、その実行だけの除外です（ファイルには残りません）。
+ 
+@@ -34,7 +106,8 @@
+ - 除外が 1 つでもあると、右下のボタンは緑の「検査: OK」にならず、灰色の「**検査: OK（除外 3）**」になります。
+   エラー・警告があるときは「… · 除外 3」が付きます。ボタンに指を置くと、何件除外しているかと見直し方が出ます。
+ - 一覧では、除外した指摘が最後に**灰色で「除外中」**として出ます。見出しに「問題: N 件」と「除外中: N 件」。
+-- 保存したときにも、除外があれば件数を 1 行で知らせます。
++- ボタンと一覧の見出しには、**除外が隠している重なりの件数と体積**も出ます（例: 「除外が隠す重なり 83 件・4,500 mm³」）。
++- 保存したときにも、除外があれば件数と、隠している件数・体積を知らせます。
+ 
+ ## 見直し方・戻し方
+ 
+-- 
+2.43.0
+
