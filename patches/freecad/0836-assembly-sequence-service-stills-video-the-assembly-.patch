@@ -1,0 +1,206 @@
+From e3d481bb3eeceb11327eee78fb3e59f6344d824f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:45:08 +0900
+Subject: [PATCH 836/866] --assembly-sequence, --service, --stills, --video:
+ the assembly order check on the command line
+
+FreeCADCmd model.FCStd --assembly-sequence seq.json -o report.json --stills
+steps/ --video assembly.mp4 --service "Battery:+X:140" runs AssemblySequence:
+-o is the JSON of the check (not an export, as with --step-info), a summary on
+stdout (--json: the JSON), exit code 1 when a path, a tool or a pull-out is
+blocked. "tree" for the document tree's order; --service alone checks the
+pull-outs only; --frames-dir keeps the frames, --frames-per-step, --size and
+--view set the pictures. --help in Japanese and English with an example.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp | 117 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 115 insertions(+), 2 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 10c884121..b25aa52e1 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2694,6 +2694,69 @@ static std::string designCheckHelp(const std::string& prog)
+     return str.str();
+ }
+ 
++// The assembly sequence check (--assembly-sequence; Mod/Unified/AssemblySequence.py and
++// assembly-sequence.md): the parts placed one step at a time, each step checked, the pictures and
++// the video of the work instructions (user trial 2026-12)
++static std::string assemblySequenceHelp(const std::string& prog)
++{
++    std::stringstream str;
++    if (helpInJapanese()) {
++        str << "組立順の確認（--assembly-sequence）:\n"
++               "  部品を決めた順に 1 つずつ置き、そのたびに、それまでに置いた部品だけを相手に調べます。\n"
++               "  1. 差し込む道筋: 部品を向きに沿って動かしたとき、置いた部品に当たらないか（当たる部品、動き始めから\n"
++               "     の距離と置く所の手前の距離）  2. ねじの工具: 頭の上に同軸の円柱（六角レンチ・ドライバ・ソケットの\n"
++               "     概略。呼び径 M2〜M12 の表、ファイルで変えられる）が当たらないか  3. 支え: 置いた部品に触れているか\n"
++               "     （最初の部品は別。触れていなければ「支えが無い（浮き）」）\n"
++               "  --assembly-sequence seq.json  手順のファイル（JSON か YAML）。tree なら文書のツリーの順に上から（-Z）、\n"
++               "                「ねじを置く」のねじは軸に沿って\n"
++               "    seq.json: {\"steps\": [\"BasePlate\", {\"part\": \"Bracket\", \"direction\": \"-Z\"},\n"
++               "               {\"parts\": [\"六角穴付きボルト*\", \"平座金*\"], \"direction\": \"axis\"},\n"
++               "               {\"part\": \"Battery\", \"direction\": \"-X\", \"distance\": 60}]}\n"
++               "    direction は部品が入っていく向き（-Z: 上から下へ）。axis はねじの軸。distance は動く距離（既定は\n"
++               "    向きに沿った部品の大きさ + 5 mm）\n"
++               "  -o report.json   結果の JSON（手順・指摘・当たる部品・距離）。標準出力には文の要約（--json で JSON）\n"
++               "  --stills dir     手順ごとの絵（step_01.png…。置いた部品はそのまま、新しい部品は橙、向きは青い矢印、\n"
++               "                当たる部品は赤）\n"
++               "  --video out.mp4  部品が向きに沿って飛んできて収まる動画（ffmpeg で MP4。GIF の方が小さければ GIF も。\n"
++               "                ffmpeg が無ければ Pillow で GIF）。--frames-dir d でコマの PNG を残す\n"
++               "  --frames-per-step 12  1 手順のコマ数。--size 640x480・--view iso で絵の大きさと向き\n"
++               "  --service \"Battery:+X:140\"  取り出せるか: 部品を向き（+X: 引き抜く向き）に距離だけ動かして、ほかの\n"
++               "                部品に当たらないか。何回でも付けられる。当たる部品を出す\n"
++               "  終了コード: 道筋・工具・取り出しのどれかが当たれば 1（浮きは警告）\n"
++               "    " << prog << " model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ --video assembly.mp4\n"
++               "    " << prog << " model.FCStd --assembly-sequence tree --service \"Battery:+X:140\"\n\n";
++    }
++    else {
++        str << "Assembly sequence check (--assembly-sequence):\n"
++               "  The parts are placed one at a time in the given order; each step is checked against the parts\n"
++               "  placed before it only: 1. the insertion path: moved along its direction, the part hits no placed\n"
++               "  part (the blocking part, the travel from the start and the distance left to the seat); 2. the\n"
++               "  tool of a screw: a cylinder coaxial above the head (a hex key, screwdriver or socket, approximate,\n"
++               "  by size M2-M12; the file can change it) hits nothing; 3. the support: the part touches a placed\n"
++               "  part (the first one excepted), else \"floating\".\n"
++               "  --assembly-sequence seq.json  the steps (JSON or YAML); tree: the document tree's order, each\n"
++               "                from above (-Z), screws placed by the fastener tool along their axis\n"
++               "    seq.json: {\"steps\": [\"BasePlate\", {\"part\": \"Bracket\", \"direction\": \"-Z\"},\n"
++               "               {\"parts\": [\"Screw*\", \"Washer*\"], \"direction\": \"axis\"},\n"
++               "               {\"part\": \"Battery\", \"direction\": \"-X\", \"distance\": 60}]}\n"
++               "    direction: the way the part moves as it goes in (-Z: from above); axis: a screw's axis;\n"
++               "    distance: how far it moves (default its size along the direction + 5 mm)\n"
++               "  -o report.json   the JSON (steps, issues, blocking parts, distances); a summary on stdout\n"
++               "                (--json: the JSON)\n"
++               "  --stills dir     a picture a step (step_01.png...: the placed parts, the new one orange, a blue\n"
++               "                arrow for its direction, what blocks it red)\n"
++               "  --video out.mp4  the parts flying in along their directions (MP4 with ffmpeg, and a GIF if\n"
++               "                smaller; without ffmpeg a GIF by Pillow); --frames-dir d keeps the PNG frames\n"
++               "  --frames-per-step 12  frames a step; --size 640x480 and --view iso for the pictures\n"
++               "  --service \"Battery:+X:140\"  can the part be pulled out along the direction by the distance\n"
++               "                without hitting the others? Give it more than once for several; says what blocks\n"
++               "  Exit status 1 when a path, a tool or a pull-out is blocked (floating is a warning)\n"
++               "    " << prog << " model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ --video assembly.mp4\n"
++               "    " << prog << " model.FCStd --assembly-sequence tree --service \"Battery:+X:140\"\n\n";
++    }
++    return str.str();
++}
++
+ // The section of --help with flows to copy (field report 2026-12-09, common items): a STEP of a
+ // maker placed and checked, the drawings, the check, fix and check again. Kept apart from the
+ // design check's own section
+@@ -2853,6 +2916,12 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("board-placement", boost::program_options::value<std::string>(), "With --board: x,y,z,rx,ry,rz, where the board goes (mm) and its rotation (degrees about x, then y, then z of the document)")
+     ("ground", boost::program_options::value<std::vector<std::string>>()->composing(), "With --design-check contact (or all): the parts that hold the rest (a glob on the label or name of a part or of its group, e.g. \"F1_*\"; give it more than once for several). The parts and clusters not joined to them by touching are reported. Without it: the largest cluster and the parts on the floor (the lowest point of the model); the result says so")
+     ("contact-tolerance", boost::program_options::value<std::string>(), "With --design-check contact (or all): parts closer than this (mm, default 0.1) touch")
++    ("assembly-sequence", boost::program_options::value<std::string>(), "Check an assembly order: the parts placed one at a time (a JSON or YAML file of steps, or tree for the document tree's order from above), each step's insertion path, the tool room of its screws and its support checked against the parts placed before; a summary on stdout, -o report.json for the JSON; exit code 1 when blocked")
++    ("service", boost::program_options::value<std::vector<std::string>>()->composing(), "With --assembly-sequence: can a part be pulled out, \"Battery:+X:140\" (label or name, * and ? match; the direction it moves; mm); give it more than once for several")
++    ("stills", boost::program_options::value<std::string>(), "With --assembly-sequence: a picture a step in this folder (step_01.png...)")
++    ("video", boost::program_options::value<std::string>(), "With --assembly-sequence: the video of the steps (out.mp4 with ffmpeg, a GIF beside it if smaller; out.gif or no ffmpeg: a GIF)")
++    ("frames-dir", boost::program_options::value<std::string>(), "With --assembly-sequence: keep the PNG frames of the video in this folder")
++    ("frames-per-step", boost::program_options::value<std::string>(), "With --assembly-sequence: frames a step in the video (default 12)")
+     ("compare", boost::program_options::value<std::string>(), "With --design-check: the JSON of an earlier run; says which overlaps were fixed, which are new and which are still there (\"compare\" in the JSON)")
+     ("sweep", boost::program_options::value<std::string>(), "Turn parts and check their overlaps at each step (implies --design-check sweep): a JSON file {\"moving\": [\"Bar*\"], \"axis\": [px, py, pz, dx, dy, dz], \"from\": 0, \"to\": 80, \"step\": 5}; \"carry\": {\"from\": [\"Bolts\"], \"margin\": 3} also turns the solids of those parts whose centre is in the moving parts' box; {\"joint\": \"Revolute\", \"from\": 0, \"to\": 360, \"step\": 10} turns an assembly's revolute joint instead, the parts moving as the joints and formulas say")
+     ("no-check-on-save", "Do not check the overlaps of the parts when a document is saved (on by default: one line a pair on stderr)")
+@@ -3008,6 +3077,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  " << prog << " model.FCStd --design-check --no-ignore --strict   the final check: nothing excluded\n"
+                "  " << prog << " model.FCStd --design-check --compare last.json  overlaps fixed, new, still there\n"
+                "  " << prog << " model.FCStd --render o.png --highlight-interference   the overlaps in red\n"
++               "  " << prog << " model.FCStd --assembly-sequence seq.json --video a.mp4   assembly order checked, a video\n"
+                "  " << prog << " model.FCStd --export-web model.html             a 3D page for a browser\n"
+                "  " << prog << " model.FCStd --export-drawings sheet.pdf         the drawing pages as PDF\n"
+                "  " << prog << " model.FCStd --export-plates cut/               cutting drawings of the plates\n"
+@@ -3030,6 +3100,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "Errors are one line on standard error; the output (JSON, \"Wrote ...\") on standard output.\n\n";
+         str << visible << '\n';
+         str << designCheckHelp(prog);
++        str << assemblySequenceHelp(prog);
+         str << commonFlowsHelp(prog);
+         str << "In scripts (freecad-plus; help(module) says more):\n"
+                "  DesignCheck.interference_report(doc)      overlaps as a dict: pairs, where, parts checked and not\n"
+@@ -3053,7 +3124,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+                "  Update.check()                            whether a newer release is out\n"
+                "  StepTools.info(\"a.step\") / read / insert   a maker's STEP: what it is like; read once per process\n"
+                "  MatePlace.place(obj, face_on=, axis_to=)    placed by faces and axes; MatePlace.fit_check(obj, others)\n"
+-               "  MassReport.report(doc) / set_material(obj, \"A5052\")   mass and centre of gravity\n\n";
++               "  MassReport.report(doc) / set_material(obj, \"A5052\")   mass and centre of gravity\n"
++               "  AssemblySequence.check(doc, AssemblySequence.load_sequence(\"seq.json\"))   the assembly order\n\n";
+         throw Base::ProgramInformation(str.str());
+     }
+ 
+@@ -3199,6 +3271,11 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"mass", "MassReport"},
+         {"mass-density", "MassDensity"},
+         {"compare", "DesignCheckCompare"},
++        {"assembly-sequence", "AssemblySequence"},
++        {"stills", "AssemblyStills"},
++        {"video", "AssemblyVideo"},
++        {"frames-dir", "AssemblyFramesDir"},
++        {"frames-per-step", "AssemblyFramesPerStep"},
+         {"board", "BoardMech"},
+         {"board-placement", "BoardPlacement"},
+         {"contact-tolerance", "DesignCheckContactTolerance"},
+@@ -3265,6 +3342,26 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         mConfig["StepInfoOut"] = vm["output"].as<std::string>();
+         mConfig.erase("SaveFile");
+     }
++    if (vm.contains("assembly-sequence") && vm.contains("output")) {
++        // --assembly-sequence seq.json -o report.json: the JSON of the check, not an export
++        mConfig["AssemblySequenceOut"] = vm["output"].as<std::string>();
++        mConfig.erase("SaveFile");
++    }
++    if (vm.contains("service")) {
++        // --service A --service B: one a line
++        std::string specs;
++        for (const auto& s : vm["service"].as<std::vector<std::string>>()) {
++            specs += (specs.empty() ? "" : "\n") + s;
++        }
++        mConfig["AssemblyService"] = specs;
++    }
++    if ((vm.contains("service") || vm.contains("stills") || vm.contains("video") || vm.contains("frames-dir")
++         || vm.contains("frames-per-step"))
++        && !vm.contains("assembly-sequence")) {
++        // options of the sequence check: --service alone pulls out only, the pictures take the tree's order
++        mConfig["AssemblySequence"] = vm.contains("service") && !vm.contains("stills") && !vm.contains("video")
++                && !vm.contains("frames-dir") ? "none" : "tree";
++    }
+     if (vm.contains("install-launchers")) {
+         mConfig["InstallLaunchers"] = vm["install-launchers"].as<std::string>();
+         mConfig["InstallLaunchersAsked"] = "1";
+@@ -4068,7 +4165,7 @@ void Application::processCmdLineFiles()
+         static const char* oneModelKeys[] = {"DesignCheck", "RenderFile", "RenderList", "InterferenceReport",
+                                              "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
+                                              "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile",
+-                                             "PlaceSpec", "FitCheck", "MassReport"};
++                                             "PlaceSpec", "FitCheck", "MassReport", "AssemblySequence"};
+         const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
+                                        [](const char* key) { return mConfig.contains(key); });
+         std::vector<std::string> models;
+@@ -4336,6 +4433,22 @@ void Application::processCmdLineFiles()
+         }
+     }
+ 
++    if (cfg.contains("AssemblySequence")) {
++        try {
++            runCliMain("AssemblySequence");
++        }
++        catch (const Base::SystemExitException&) {
++            failed.emplace_back("--assembly-sequence");
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("AssemblySequence", e);
++            failed.emplace_back("--assembly-sequence");
++        }
++        catch (const Base::Exception&) {
++            failed.emplace_back("--assembly-sequence");
++        }
++    }
++
+     if (cfg.contains("ExportPlates")) {
+         try {
+             runCliMain("PlateCut");
+-- 
+2.43.0
+

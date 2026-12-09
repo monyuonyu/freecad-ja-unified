@@ -1,0 +1,332 @@
+From d6276b21d149b0307f48bd649f8b08de3510f54a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:49:24 +0900
+Subject: [PATCH 837/866] Fastener: spring lock washers (JIS B 1251 general,
+ type 2) under a head or a nut
+
+washer="spring" or "spring+plain" (the spring washer under the head, on a plain washer);
+the table M2-M12 read from JIS B 1251:2018 table 4 and checked against PartsShelf's.
+The washers' thickness tightened is t; their stack moves the head and the nut.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/Fastener.py       | 91 +++++++++++++++++++++----------
+ src/Mod/Unified/FastenerData.json | 70 ++++++++++++++++++++++++
+ src/Mod/Unified/TestFastener.py   | 19 +++++++
+ 3 files changed, 152 insertions(+), 28 deletions(-)
+
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+index 55bfa3140..df6e46dc2 100644
+--- a/src/Mod/Unified/Fastener.py
++++ b/src/Mod/Unified/Fastener.py
+@@ -99,7 +99,13 @@ KIND_ALIASES = {
+     "hex_nut": ("hex_nut", "nut", "n", "ナット", "六角ナット", "jis b 1181", "iso 4032", "iso4032"),
+     "plain_washer": ("plain_washer", "plain", "washer", "w", "平座金", "平ワッシャ", "ワッシャ", "座金", "jis b 1256",
+                      "iso 7089", "iso7089"),
++    "spring_washer": ("spring_washer", "spring", "sw", "lock", "ばね座金", "スプリングワッシャ", "スプリングワッシャー",
++                      "jis b 1251"),
+ }
++WASHERS = ("plain_washer", "spring_washer")
++# washer= of place(): the washers from the head (or the nut) toward the part
++WASHER_SETS = {"plain": ("plain_washer",), "spring": ("spring_washer",),
++               "spring+plain": ("spring_washer", "plain_washer"), "plain+spring": ("spring_washer", "plain_washer")}
+ SCREWS = ("socket_head", "countersunk", "hex_bolt")
+ 
+ 
+@@ -109,7 +115,26 @@ def kind_key(kind):
+     for key, names in KIND_ALIASES.items():
+         if text in names:
+             return key
+-    raise ValueError("ねじの種類が分かりません: {}（使えるもの: CB・皿・六角ボルト・六角ナット・平座金）".format(kind))
++    raise ValueError("ねじの種類が分かりません: {}（使えるもの: CB・皿・六角ボルト・六角ナット・平座金・ばね座金）".format(kind))
++
++
++def washer_set(washer):
++    """The washers of washer= (None, "plain", "spring", "spring+plain"), from the head toward the part"""
++    if not washer:
++        return ()
++    text = str(washer).strip().lower().replace(" ", "")
++    if text in WASHER_SETS:
++        return WASHER_SETS[text]
++    key = kind_key(washer)
++    if key not in WASHERS:
++        raise ValueError("座金は \"plain\"（平座金）・\"spring\"（ばね座金）・\"spring+plain\" です: {}".format(washer))
++    return (key,)
++
++
++def washer_outer(kind, size):
++    """The outer diameter of a washer (mm): a plain washer's d2, a spring washer's D (max)"""
++    m = dims(kind, size)
++    return float(m.get("d2", m.get("D", 0.0)))
+ 
+ 
+ def kind_info(kind):
+@@ -249,6 +274,11 @@ def fastener_shape(kind, size, length=None):
+     elif key == "plain_washer":
+         shape = Part.makeCylinder(m["d2"] / 2, m["h"]).cut(Part.makeCylinder(m["d1"] / 2, m["h"] + 2, V(0, 0, -1)))
+         shape = _one_solid(shape)
++    elif key == "spring_washer":
++        # drawn flat, as tightened (thickness t), with its split; the outer diameter d1 + 2b (D is a maximum)
++        ring = Part.makeCylinder(m["d1"] / 2 + m["b"], m["h"]).cut(Part.makeCylinder(m["d1"] / 2, m["h"] + 2, V(0, 0, -1)))
++        split = Part.makeBox(m["b"] + 2, max(0.3, 0.6 * m["h"]), m["h"] + 2, V(m["d1"] / 2 - 1, -max(0.3, 0.6 * m["h"]) / 2, -1))
++        shape = _one_solid(ring.cut(split))
+     else:
+         raise ValueError(key)
+     if shape.isNull() or not shape.isValid() or len(shape.Solids) != 1:
+@@ -294,7 +324,7 @@ def fastener_original(doc, kind, size, length=None):
+                               ("TapDrill", float(info["tap_drill"]), "Tap drill diameter of the thread"),
+                               ("ScrewLength", L or 0.0, "Nominal length")):
+         _set(obj, name, "App::PropertyLength", value, text, "Shelf")
+-    _set(obj, "FastenerKind", "App::PropertyString", key, "socket_head, countersunk, hex_bolt, hex_nut, plain_washer")
++    _set(obj, "FastenerKind", "App::PropertyString", key, "socket_head, countersunk, hex_bolt, hex_nut, plain_washer, spring_washer")
+     _set(obj, "FastenerSize", "App::PropertyString", s, "Nominal size (M5)")
+     _set(obj, "FastenerLength", "App::PropertyLength", L or 0.0, "Nominal length (0 for a nut or a washer)")
+     _set(obj, "FastenerStandard", "App::PropertyString", standard, "Standard")
+@@ -495,7 +525,8 @@ class Plan:
+         self.notes = []
+         self.engagement = None  # the thread engaged (mm), or the nut's
+         self.engagement_needed = None
+-        self.washer = None
++        self.washer = None  # the washer on the part (key)
++        self.washers = ()  # all the washers, from the head toward the part
+         self.nut = None
+         self.through = []
+         self.tapped = []
+@@ -569,33 +600,32 @@ def plan(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thro
+     p.through, p.tapped = through, tapped
+     if doc is None:
+         doc = (through + tapped)[0].Document if (through or tapped) else App.ActiveDocument
+-    washer_key = None
+-    if washer:
+-        washer_key = kind_key(washer)
+-        if washer_key != "plain_washer":
+-            raise ValueError("座金は平座金（\"plain\"）だけです")
+-        dims(washer_key, s)
++    washer_keys = washer_set(washer)
++    for wk in washer_keys:
++        dims(wk, s)  # ValueError if the table has no such size
+     nut_key = None
+     if nut:
+         nut_key = "hex_nut" if (nut is True or str(nut).lower() in ("hex", "六角")) else kind_key(nut)
+         if nut_key != "hex_nut":
+             raise ValueError("ナットは六角ナット（\"hex\"）だけです")
+         dims(nut_key, s)
+-    if key == "countersunk" and washer_key:
+-        washer_key = None  # a countersunk head sits in its countersink, without a washer
++    if key == "countersunk" and washer_keys:
++        washer_keys = ()  # a countersunk head sits in its countersink, without a washer
+     if counterbore and key != "socket_head":
+         p.warnings.append("ざぐりは六角穴付きボルト（CB）だけです。ざぐりは付けません。")
+         counterbore = False
+     if counterbore and not info.get("counterbore"):
+         p.warnings.append("{} のざぐりの寸法は表にありません。ざぐりは付けません。".format(s))
+         counterbore = False
+-    if counterbore and washer_key:
+-        washer_key = None  # the washer is wider than the counterbore
+-        p.notes.append("ざぐりに入るので平座金は付けません。")
+-    p.washer, p.nut = washer_key, nut_key
++    if counterbore and washer_keys:
++        washer_keys = ()  # the washer is wider than the counterbore
++        p.notes.append("ざぐりに入るので座金は付けません。")
++    washer_key = washer_keys[-1] if washer_keys else None  # the one on the part
++    stack = sum(float(dims(wk, s)["h"]) for wk in washer_keys)  # the washers' thickness, tightened
++    p.washer, p.washers, p.nut = washer_key, washer_keys, nut_key
+ 
+     # The parts along the axis: their extent under the head (an existing hole is inside it)
+-    foot = max(m.get("dk", 0), m.get("s", 0) * 2 / math.sqrt(3), dims("plain_washer", s)["d2"] if washer_key else 0, 2 * d) / 2 + 0.5
++    foot = max(m.get("dk", 0), m.get("s", 0) * 2 / math.sqrt(3), max([washer_outer(wk, s) for wk in washer_keys], default=0), 2 * d) / 2 + 0.5
+     shapes = {}
+     for o in through + tapped:
+         try:
+@@ -629,8 +659,8 @@ def plan(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thro
+         p.seat = 0.0
+     elif counterbore:
+         p.seat = float(info["counterbore"][1])
+-    elif washer_key:
+-        p.seat = -float(dims(washer_key, s)["h"])
++    elif washer_keys:
++        p.seat = -stack
+     else:
+         p.seat = 0.0
+     grip_end = max((spans[o.Name][1] for o in through), default=0.0)
+@@ -703,7 +733,7 @@ def plan(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thro
+         p.engagement_needed = min(need, thick) if p.tap_mode == "through" else need
+     elif nut_key:
+         nm = dims(nut_key, s)
+-        start = grip_end + (float(dims(washer_key, s)["h"]) if washer_key else 0.0)
++        start = grip_end + stack
+         tip_min = start + float(nm["m"]) + NUT_PROTRUSION_PITCHES * pitch
+     else:
+         tip_min = grip_end
+@@ -767,19 +797,21 @@ def plan(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thro
+         else:
+             h.thread_depth = b - a
+     elif nut_key:
+-        start = grip_end + (float(dims(washer_key, s)["h"]) if washer_key else 0.0)
++        start = grip_end + stack
+         p.engagement = max(0.0, min(tip, start + float(dims(nut_key, s)["m"])) - start)
+ 
+     # The parts and where they go
+     L = p.length
+     p.items.append((key, s, L, _placement(n, origin + n * p.seat, True)))
+-    if washer_key:
+-        p.items.append((washer_key, s, None, _placement(n, origin + n * p.seat, False)))
++    at = p.seat
++    for wk in washer_keys:  # from the head toward the part
++        p.items.append((wk, s, None, _placement(n, origin + n * at, False)))
++        at += float(dims(wk, s)["h"])
+     if nut_key and not tapped:
+         at = grip_end
+-        if washer_key:
+-            p.items.append((washer_key, s, None, _placement(n, origin + n * at, False)))
+-            at += float(dims(washer_key, s)["h"])
++        for wk in reversed(washer_keys):  # from the part toward the nut
++            p.items.append((wk, s, None, _placement(n, origin + n * at, False)))
++            at += float(dims(wk, s)["h"])
+         p.items.append((nut_key, s, None, _placement(n, origin + n * at, False)))
+     elif nut_key and tapped:
+         p.notes.append("ねじ込む部品があるのでナットは付けません。")
+@@ -1048,7 +1080,9 @@ def place(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thr
+         the first one gets the countersink of a countersunk screw, or a counterbore if
+         `counterbore` is true); tapped: the part it screws into (a tapped hole with a cosmetic
+         thread: a PartDesign hole in a body, else cut out of the shape, with the thread recorded).
+-    washer: "plain" or None (also under the nut); nut: "hex" (or True) or None.
++    washer: "plain", "spring" (a spring lock washer, JIS B 1251 general), "spring+plain" (the spring
++        washer under the head on a plain washer) or None (also under the nut); nut: "hex" (or True)
++        or None.
+     engagement: how deep into the tapped part, × d (default 1.0 in steel, 1.5 in aluminium or an
+         unknown material); tap_depth: None (blind if the part is thick enough), "through", or the
+         thread depth in mm.
+@@ -1068,7 +1102,7 @@ def place(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thr
+         r.objects.append(link)
+         if k in SCREWS:
+             r.screw = link
+-        elif k == "plain_washer":
++        elif k in WASHERS:
+             r.washers.append(link)
+         elif k == "hex_nut":
+             r.nut = link
+@@ -1268,7 +1302,8 @@ HELP = """ねじを置く（Fastener）: ボルト・座金・ナットを置き
+   --bom 文書            置いたねじ・座金・ナットの数（CSV）
+ 
+ 種類: CB（六角穴付きボルト JIS B 1176）・皿（六角穴付き皿ボルト JIS B 1194）・六角ボルト（JIS B 1180）
+-      ・六角ナット（JIS B 1181）・平座金（JIS B 1256）。呼びは M2〜M12（皿は M3 から）。
++      ・六角ナット（JIS B 1181）・平座金（JIS B 1256）・ばね座金（JIS B 1251 一般用 2号、washer="spring"
++      または "spring+plain"）。呼びは M2〜M12（皿は M3 から）。
+ 
+ スクリプトでの使い方（そのまま貼れます）:
+   import FreeCAD as App, Fastener
+diff --git a/src/Mod/Unified/FastenerData.json b/src/Mod/Unified/FastenerData.json
+index ad23071f7..6ba49aec3 100644
+--- a/src/Mod/Unified/FastenerData.json
++++ b/src/Mod/Unified/FastenerData.json
+@@ -710,6 +710,76 @@
+      "h": 2.5
+     }
+    }
++  },
++  "spring_washer": {
++   "name": "ばね座金",
++   "standard": "JIS B 1251",
++   "source": "JIS B 1251:2018 表4 一般用（2号）（kikakurui.com の規格票の画像で読み、PartsShelf の表と一致を確かめた）: d1=内径(基準寸法、最小), b=断面の幅(最小), h=断面の厚さ t(最小、締めた後の厚さとして使う), D=外径(最大), H0=自由高さ(約 2t)",
++   "dims": {
++    "M2": {
++     "d1": 2.1,
++     "b": 0.9,
++     "h": 0.5,
++     "D": 4.4,
++     "H0": 1.0
++    },
++    "M2.5": {
++     "d1": 2.6,
++     "b": 1.0,
++     "h": 0.6,
++     "D": 5.2,
++     "H0": 1.2
++    },
++    "M3": {
++     "d1": 3.1,
++     "b": 1.1,
++     "h": 0.7,
++     "D": 5.9,
++     "H0": 1.4
++    },
++    "M4": {
++     "d1": 4.1,
++     "b": 1.4,
++     "h": 1.0,
++     "D": 7.6,
++     "H0": 2.0
++    },
++    "M5": {
++     "d1": 5.1,
++     "b": 1.7,
++     "h": 1.3,
++     "D": 9.2,
++     "H0": 2.6
++    },
++    "M6": {
++     "d1": 6.1,
++     "b": 2.7,
++     "h": 1.5,
++     "D": 12.2,
++     "H0": 3.0
++    },
++    "M8": {
++     "d1": 8.2,
++     "b": 3.2,
++     "h": 2.0,
++     "D": 15.4,
++     "H0": 4.0
++    },
++    "M10": {
++     "d1": 10.2,
++     "b": 3.7,
++     "h": 2.5,
++     "D": 18.4,
++     "H0": 5.0
++    },
++    "M12": {
++     "d1": 12.2,
++     "b": 4.2,
++     "h": 3.0,
++     "D": 21.5,
++     "H0": 6.0
++    }
++   }
+   }
+  }
+ }
+diff --git a/src/Mod/Unified/TestFastener.py b/src/Mod/Unified/TestFastener.py
+index 2d6971de5..e9aa3e163 100644
+--- a/src/Mod/Unified/TestFastener.py
++++ b/src/Mod/Unified/TestFastener.py
+@@ -244,6 +244,25 @@ class PlaceTest(unittest.TestCase):
+             text = f.read()
+         self.assertIn("六角穴付きボルト,M5,16,JIS B 1176 / ISO 4762,3", text)
+ 
++    def test_spring_washer(self):
++        # JIS B 1251:2018 table 4 (general, type 2), M5: d 5.1, b 1.7, t 1.3, D 9.2
++        m = F.dims("spring", "M5")
++        self.assertEqual((m["d1"], m["b"], m["h"], m["D"]), (5.1, 1.7, 1.3, 9.2))
++        self.assertEqual(F.washer_set("spring+plain"), ("spring_washer", "plain_washer"))
++        with self.assertRaises(ValueError):
++            F.washer_set("hex_nut")
++        doc = self.doc
++        plate = _box(doc, "Plate", 30, 30, 5, (0, 0, 20))
++        block = _box(doc, "Block", 30, 30, 20)
++        doc.recompute()
++        r = F.place("CB", "M5", None, (15, 15, 25), (0, 0, -1), through=[plate], tapped=[block], washer="spring+plain")
++        self.assertEqual(len(r.washers), 2)
++        self.assertAlmostEqual(r.plan.seat, -(1.3 + 1.0), places=6)
++        kinds = sorted(w.getLinkedObject(True).FastenerKind for w in r.washers)
++        self.assertEqual(kinds, ["plain_washer", "spring_washer"])
++        overlaps, _fits = _overlaps(doc)
++        self.assertEqual(overlaps, [])
++
+     def test_assembly_parts_list(self):
+         doc = self.doc
+         try:
+-- 
+2.43.0
+

@@ -1,0 +1,1642 @@
+From 288bb09ac3217a2e2e8886ac75eccfab687ee18f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:45:03 +0900
+Subject: [PATCH 835/866] AssemblySequence: check an assembly order step by
+ step, with stills and a video
+
+Parts are placed one at a time in the order of a JSON or YAML file (or the
+document tree's order, from above) and each step is checked against the parts
+placed before it only: the insertion path (the volume swept along the direction,
+exact, then the first contact found by stepping and halving: the blocking part,
+the travel from the start and the distance left to the seat), the room for the
+tool of a screw placed by Fastener.place (a cylinder coaxial above the head, by
+size M2-M12, approximate, configurable) and the support (touching a placed part
+within 0.1 mm, else floating; a local bbox + distToShape check that can later
+use the shared contact check). A screw in its tapped hole is checked by its head
+against that part. --service-style pull-out checks against all other parts.
+
+Outputs: the JSON report, a Japanese text summary, a still per step (placed
+parts, the new part orange, a direction arrow, blockers red) and the frames of
+a video through PartViews.render, encoded with ffmpeg (MP4, a GIF kept if
+smaller) or else a GIF by Pillow. Doc page assembly-sequence.md; tests on a
+synthetic plate, bracket, screw, case and battery: FreeCADCmd -t TestAssemblySequence
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AssemblySequence.py     | 1225 +++++++++++++++++++++++
+ src/Mod/Unified/CMakeLists.txt          |    5 +
+ src/Mod/Unified/CliProgress.py          |    2 +-
+ src/Mod/Unified/TestAssemblySequence.py |  215 ++++
+ src/Mod/Unified/assembly-sequence.md    |  117 +++
+ 5 files changed, 1563 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Unified/AssemblySequence.py
+ create mode 100644 src/Mod/Unified/TestAssemblySequence.py
+ create mode 100644 src/Mod/Unified/assembly-sequence.md
+
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+new file mode 100644
+index 000000000..e169c15a8
+--- /dev/null
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -0,0 +1,1225 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The assembly sequence check (組立順の確認): the parts placed one step at a time in a given
++order, each step checked against the parts already placed, and the pictures and the video of
++the work instructions (user trial 2026-12).
++
++    FreeCADCmd model.FCStd --assembly-sequence seq.json -o report.json \\
++        --stills steps/ --video assembly.mp4 --service "Battery:+X:140"
++    FreeCADCmd model.FCStd --assembly-sequence tree     the document tree's order, from above
++
++Each step, against the parts placed before it only:
++
++1. the insertion path: the part (or group) moved from its start to where it is, along its
++   direction, must not hit a placed part. The volume it sweeps is checked exactly (the start
++   shape and each face extruded along the path), then the first contact is found by stepping
++   along the path and halving. Said: the blocking part, the travel from the start and the
++   distance left to the seat.
++2. the tool of a screw (Fastener.place): a cylinder, coaxial above the head, of the diameter
++   and length of a hex key, screwdriver or socket of the screw's size (TOOLS, approximate),
++   must not hit a placed part.
++3. the support: the part touches a placed part (within the tolerance), or it is the first.
++   Else 「支えが無い（浮き）」 with the nearest part and the gap. (A local distance check with a
++   box prefilter and distToShape; it can later use the shared contact check of DesignCheck.)
++
++The service check (--service "Battery:+X:140"): can the part be pulled out along the direction by
++that distance without hitting the others (all the other parts of the model).
++
++The sequence file (JSON or YAML)::
++
++    {"margin": 5,
++     "steps": [
++       "BasePlate",                                         # a part, from above (-Z)
++       {"part": "Bracket", "direction": "-Z"},
++       {"parts": "*M4*", "direction": "axis"},              # each screw along its shank axis
++       {"part": "Battery", "direction": [1, 0, 0], "distance": 120},
++       {"parts": ["Lid", "Lid screws*"], "direction": "-Z", "name": "蓋"}],
++     "tools": {"M4": [7, 70]},                              # diameter, length (mm)
++     "service": ["Battery:+X:140"]}
++
++A bare list is a list of steps. "part"/"parts": labels or names, * and ? match. A part matched by
++an earlier step is not taken again (so "*" at the end takes the rest). "direction": the way the
++part moves as it goes in: "-Z", "+X", [x, y, z], "x,y,z", or "axis" (a screw placed by
++Fastener.place: along its shank, FastenerShankAxis on the linked original; its washer on the head
++side goes with it; a nut comes from the tip side). "distance": how far the part travels (default:
++its size along the direction plus the margin). "tool": {"diameter": d, "length": L} or false.
++"support": false to leave out the support check for that step.
++
++    import AssemblySequence as AS
++    result = AS.check(doc, AS.load_sequence("seq.json"), service=["Battery:+X:140"])
++    print(AS.summary_text(result.report))
++    AS.render_stills(result, "steps/")
++    AS.render_video(result, "assembly.mp4")
++"""
++
++import fnmatch
++import json
++import math
++import os
++import shutil
++import tempfile
++import time
++
++import FreeCAD as App
++import Part
++
++V = App.Vector
++
++SCHEMA = "freecad-plus/assembly-sequence/1"
++MARGIN = 5.0          # mm beyond the part's size along its direction (where it starts)
++TOLERANCE = 0.1       # mm: closer than this supports (DesignCheck.CONTACT_TOLERANCE)
++STEP = 1.0            # mm between the positions tried along a path (then halved down to RESOLUTION)
++RESOLUTION = 0.05     # mm: the first contact found to this
++OVERLAP_MM3 = 1e-2    # mm³: a larger overlap is a hit (parts sliding along a face are not)
++MAX_SAMPLES = 400     # positions tried along one path at most
++
++# The room a tool needs above the head of a screw, by size (mm, approximate): "key" a hex key or a
++# screwdriver bit with its holder (a socket head or countersunk screw: about the head's diameter,
++# so that it fits a counterbore), "socket" a box wrench socket (a hex bolt: about the width across
++# corners plus the wall); "length" the key or the driver with its grip. A rough envelope for the
++# check, not a catalogue: give your own in the sequence file ("tools") or per step ("tool").
++TOOLS = {
++    "M2": {"key": 3.8, "socket": 8.0, "length": 50.0},
++    "M2.5": {"key": 4.5, "socket": 9.0, "length": 55.0},
++    "M3": {"key": 5.5, "socket": 10.0, "length": 60.0},
++    "M4": {"key": 7.0, "socket": 12.0, "length": 70.0},
++    "M5": {"key": 8.5, "socket": 13.0, "length": 80.0},
++    "M6": {"key": 10.0, "socket": 16.0, "length": 90.0},
++    "M8": {"key": 13.0, "socket": 19.0, "length": 110.0},
++    "M10": {"key": 16.0, "socket": 23.0, "length": 130.0},
++    "M12": {"key": 18.0, "socket": 26.0, "length": 150.0},
++}
++TOOL_NAMES = {"key": "六角レンチ・ドライバ", "socket": "ソケットレンチ"}
++
++COLOR_PLACED = (0.74, 0.76, 0.80)
++COLOR_NEW = (1.0, 0.55, 0.10)
++COLOR_BLOCKER = (0.90, 0.15, 0.15)
++COLOR_ARROW = (0.15, 0.40, 0.95)
++COLOR_TOOL = (0.60, 0.25, 0.80)
++
++ERROR, WARNING, INFO = "error", "warning", "info"
++SEVERITY_JA = {ERROR: "エラー", WARNING: "警告", INFO: "情報"}
++
++AXES = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}
++
++
++# ------------------------------------------------------------------ input
++def parse_direction(value, where="direction"):
++    """A unit vector from "-Z", "+x", "X", [x, y, z] or "x,y,z"; the string "axis" is returned as is"""
++    if isinstance(value, str):
++        text = value.strip()
++        if text.lower() == "axis":
++            return "axis"
++        low = text.lower()
++        sign = 1.0
++        if low[:1] in "+-" and low[1:] in AXES:
++            sign = -1.0 if low[0] == "-" else 1.0
++            low = low[1:]
++        if low in AXES:
++            return V(*AXES[low]) * sign
++        parts = [p for p in text.replace(";", ",").split(",") if p.strip()]
++        try:
++            value = [float(p) for p in parts]
++        except ValueError:
++            raise ValueError("%s: 向き %r が読めません（-Z、+X、1,0,0、axis のどれか）" % (where, value)) from None
++    try:
++        vec = V(*[float(c) for c in value])
++    except Exception:
++        raise ValueError("%s: 向き %r が読めません（-Z、+X、1,0,0、axis のどれか）" % (where, value)) from None
++    if vec.Length < 1e-9:
++        raise ValueError("%s: 向きが長さ 0 です" % where)
++    vec.normalize()
++    return vec
++
++
++def load_sequence(path):
++    """The sequence of a JSON or YAML file as a dict {"steps": [...], ...}"""
++    with open(path, encoding="utf-8") as f:
++        text = f.read()
++    ext = os.path.splitext(path)[1].lower()
++    data = None
++    if ext in (".yaml", ".yml"):
++        try:
++            import yaml
++        except ImportError:
++            raise RuntimeError("%s: YAML を読むには PyYAML が要ります（JSON なら要りません）" % path) from None
++        try:
++            data = yaml.safe_load(text)
++        except yaml.YAMLError as e:
++            raise ValueError("%s: YAML として読めません: %s" % (path, e)) from None
++    else:
++        try:
++            data = json.loads(text)
++        except json.JSONDecodeError as e:
++            try:
++                import yaml
++
++                data = yaml.safe_load(text)
++            except Exception:
++                raise ValueError("%s: JSON として読めません（%d 行 %d 列: %s）" % (path, e.lineno, e.colno, e.msg)) from None
++    if isinstance(data, list):
++        data = {"steps": data}
++    if not isinstance(data, dict) or not isinstance(data.get("steps"), list) or not data["steps"]:
++        raise ValueError("%s: 手順の一覧（\"steps\": [...]、または手順の並び）がありません" % path)
++    return data
++
++
++def tree_sequence(doc):
++    """The parts in the order of the document's tree, each from above (-Z); a screw placed by
++    Fastener.place along its shank axis (its washer with it, a nut from the tip side)"""
++    return {"steps": [{"part": name, "direction": "tree"} for name in _parts(doc)], "source": "tree"}
++
++
++# ------------------------------------------------------------------ the parts
++def _design_check():
++    import DesignCheck
++
++    return DesignCheck
++
++
++def _parts(doc):
++    """{Name: shape in model coordinates} of the parts the design check sees, in the tree's order"""
++    return _design_check().parts(doc)
++
++
++def _matches(obj, pattern):
++    return fnmatch.fnmatchcase(obj.Label, pattern) or fnmatch.fnmatchcase(obj.Name, pattern)
++
++
++def _shank(obj):
++    """(start, axis, length, d) of a screw placed by Fastener.place, or None"""
++    info = _design_check().fastener_shank(obj)
++    if info is None:
++        return None
++    start, axis, length, d = info
++    return V(*start), V(*axis), length, d
++
++
++def _fastener_data(obj):
++    try:
++        t = obj.getLinkedObject(True)
++    except Exception:
++        t = obj
++    return getattr(t, "FastenerKind", None), getattr(t, "FastenerSize", None)
++
++
++def _on_axis(shape, start, axis, d):
++    """Where along the screw's axis the centre of the shape is (t: 0 at the shank start, toward
++    the tip), or None when it is not on the axis"""
++    c = shape.BoundBox.Center
++    rel = c - start
++    t = rel.dot(axis)
++    off = rel - axis * t
++    return t if off.Length <= max(0.5, d * 0.25) else None
++
++
++def _extent(shape, v):
++    """(min, max) of the shape along unit v (its box's corners: never less than the shape)"""
++    bb = shape.BoundBox
++    vals = [V(x, y, z).dot(v) for x in (bb.XMin, bb.XMax) for y in (bb.YMin, bb.YMax) for z in (bb.ZMin, bb.ZMax)]
++    return min(vals), max(vals)
++
++
++def _compound(shapes):
++    shapes = [s for s in shapes if s is not None and not s.isNull()]
++    return shapes[0] if len(shapes) == 1 else Part.makeCompound(shapes)
++
++
++class Step:
++    """One step: the objects that go in together, the way they move and how far"""
++
++    def __init__(self, index, objs, shapes, direction, source, distance=None, name=None, tool=None,
++                 support=True, screw=None):  # fmt: skip
++        self.index = index
++        self.objs = objs
++        self.shapes = shapes
++        self.shape = _compound(shapes)
++        self.direction = direction
++        self.source = source
++        self.distance = distance
++        self.name = name or " + ".join(o.Label for o in objs)
++        self.tool = tool
++        self.support = support
++        self.screw = screw  # (obj, start, axis, length, d) of the screw of the step
++        self.result = None
++
++
++def _expand_axis(objs, shapes, step_index, explicit_names):
++    """Steps of objs moving along their screw's axis: one for each screw, with the washers on its
++    head side; a nut from the tip side. [(objs, direction, screw)]; ValueError for a part of no screw"""
++    screws, rest = [], []
++    for o in objs:
++        sh = _shank(o)
++        (screws if sh is not None else rest).append((o, sh))
++    groups = [([o], sh[1], (o,) + sh) for o, sh in screws]
++    lost = []
++    for o, _ in rest:
++        placed = False
++        for g in groups:
++            obj, start, axis, length, d = g[2]
++            t = _on_axis(shapes[o.Name], start, axis, d)
++            if t is None:
++                continue
++            kind, _size = _fastener_data(o)
++            if _head_side(t, length) and kind != "hex_nut":
++                g[0].append(o)  # a washer under the head goes in with the screw
++            else:
++                groups.append(([o], V(axis) * -1.0, None))  # a nut, from the tip side
++            placed = True
++            break
++        if not placed:
++            # a nut or a washer on a screw placed in an earlier step or not in this one
++            screw = _screw_of(o, shapes, explicit_names)
++            if screw is not None:
++                start, axis = screw[1], screw[2]
++                t = _on_axis(shapes[o.Name], start, axis, screw[4])
++                kind, _size = _fastener_data(o)
++                head = t is not None and _head_side(t, screw[3]) and kind != "hex_nut"
++                groups.append(([o], V(axis) * (1.0 if head else -1.0), None))
++            else:
++                lost.append(o.Label)
++    if lost:
++        raise ValueError("手順 %d: \"axis\"（ねじの軸）の向きが分からない部品: %s（「ねじを置く」で置いたねじと、"
++                         "その軸の上の座金・ナットだけ。ほかは -Z や 1,0,0 のように向きを書いてください）"
++                         % (step_index, "、".join(lost)))  # fmt: skip
++    return groups
++
++
++def _head_side(t, length):
++    """Whether a point t along the shank (0 under the head, toward the tip) is on the head's side"""
++    return t <= length * 0.5
++
++
++def _screw_of(obj, shapes, names):
++    """The screw (obj, start, axis, length, d) whose axis goes through obj, among names"""
++    doc = obj.Document
++    for n in names:
++        o = doc.getObject(n)
++        if o is None or o is obj:
++            continue
++        sh = _shank(o)
++        if sh is not None and _on_axis(shapes[obj.Name], sh[0], sh[1], sh[3]) is not None:
++            return (o,) + sh
++    return None
++
++
++def build_steps(doc, spec):
++    """[Step] of a sequence (dict of load_sequence / tree_sequence); ValueError for a step whose
++    parts are not found or whose direction is not known"""
++    shapes = _parts(doc)
++    if not shapes:
++        raise RuntimeError("--assembly-sequence: %s に部品（見えている形）がありません" % doc.Label)
++    objs = {n: doc.getObject(n) for n in shapes}
++    taken = set()
++    steps = []
++    raw_steps = spec["steps"]
++    for k, raw in enumerate(raw_steps, 1):
++        if isinstance(raw, str):
++            raw = {"part": raw}
++        if not isinstance(raw, dict):
++            raise ValueError("手順 %d: 部品の名前か {\"part\": ...} で書いてください" % k)
++        patterns = raw.get("parts", raw.get("part"))
++        if patterns is None:
++            raise ValueError("手順 %d: \"part\"（または \"parts\"）がありません" % k)
++        if isinstance(patterns, str):
++            patterns = [patterns]
++        found = []
++        for p in patterns:
++            hit = [n for n, o in objs.items() if n not in taken and n not in found and _matches(o, str(p))]
++            found += hit
++        if not found:
++            already = [o.Label for n, o in objs.items() if any(_matches(o, str(p)) for p in patterns)]
++            if already:
++                raise ValueError("手順 %d: %s はもっと前の手順で置いています" % (k, "、".join(already)))
++            raise ValueError("手順 %d: %s に合う部品がありません（ラベルか名前。* と ? が使える。部品は見えている形だけ）"
++                             % (k, "、".join(map(str, patterns))))  # fmt: skip
++        taken.update(found)
++        members = [objs[n] for n in found]
++        name = raw.get("name")
++        distance = raw.get("distance")
++        if distance is not None:
++            try:
++                distance = float(distance)
++            except (TypeError, ValueError):
++                raise ValueError("手順 %d: \"distance\" %r は数（mm）で" % (k, distance)) from None
++            if distance <= 0:
++                raise ValueError("手順 %d: \"distance\" は 0 より大きく" % k)
++        tool = raw.get("tool", True)
++        support = bool(raw.get("support", True))
++        raw_dir = raw.get("direction", spec.get("direction", "-Z"))
++        in_tree = raw_dir == "tree"
++        if in_tree:
++            sh = _shank(members[0]) if len(members) == 1 else None
++            kind, _ = _fastener_data(members[0])
++            raw_dir = "axis" if sh is not None or kind in ("hex_nut", "plain_washer") else "-Z"
++        source = "axis" if raw_dir == "axis" else ("tree" if in_tree else "given")
++        direction = parse_direction(raw_dir, "手順 %d" % k)
++        if direction == "axis":
++            if in_tree:
++                kind, _ = _fastener_data(members[0])
++                if _shank(members[0]) is None and kind in ("hex_nut", "plain_washer"):
++                    # a washer or nut in the tree: with its screw if it is on one (the step of the screw takes it)
++                    screw = _screw_of(members[0], shapes, list(shapes))
++                    if screw is None:
++                        direction, source = V(0, 0, -1), "tree"
++                    else:
++                        t = _on_axis(shapes[members[0].Name], screw[1], screw[2], screw[4])
++                        head_side = t is not None and _head_side(t, screw[3]) and kind != "hex_nut"
++                        if head_side and any(
++                                s.screw is not None and s.screw[0] is screw[0] for s in steps):  # fmt: skip
++                            for s in steps:
++                                if s.screw is not None and s.screw[0] is screw[0]:
++                                    s.objs.append(members[0])
++                                    s.shapes.append(shapes[members[0].Name])
++                                    s.shape = _compound(s.shapes)
++                                    s.name += " + " + members[0].Label
++                            continue
++                        if head_side:
++                            # the washer before its screw: it goes in with the screw, from the head side
++                            direction = V(screw[2])
++                        else:
++                            direction = V(screw[2]) * -1.0
++                    steps.append(Step(len(steps) + 1, members, [shapes[n] for n in found], direction, source,
++                                      distance, name, tool, support))  # fmt: skip
++                    continue
++            for group, d, screw in _expand_axis(members, shapes, k, list(shapes)):
++                gname = name if name and len(members) == len(group) else None
++                steps.append(Step(len(steps) + 1, group, [shapes[o.Name] for o in group], d, source, distance,
++                                  gname, tool, support, screw))  # fmt: skip
++            continue
++        screw = None
++        for o in members:
++            sh = _shank(o)
++            if sh is not None:
++                screw = (o,) + sh
++                break
++        steps.append(Step(len(steps) + 1, members, [shapes[n] for n in found], direction, source, distance,
++                          name, tool, support, screw))  # fmt: skip
++    rest = [objs[n].Label for n in shapes if n not in taken]
++    return steps, shapes, rest
++
++
++# ------------------------------------------------------------------ geometry
++def _overlap(a, b):
++    """Volume of the overlap of two shapes (mm³), None when it cannot be computed"""
++    if not a.BoundBox.intersect(b.BoundBox):
++        return 0.0
++    v, _center = _design_check()._common_volume(a, b)
++    return v
++
++
++def _boxes_meet(a, b, tol=0.0):
++    a = App.BoundBox(a)
++    a.enlarge(tol)
++    return a.intersect(b)
++
++
++def _prisms(shape, v, length):
++    """The solids each face of the shape sweeps along v by length (with the shape at the start,
++    they make up the volume the shape sweeps); faces along the path sweep nothing and are left out"""
++    out = []
++    vec = v * length
++    for f in shape.Faces:
++        try:
++            p = f.extrude(vec)
++            if p.isNull() or abs(p.Volume) < 1e-6:
++                continue
++            out.append((p, p.BoundBox))
++        except Exception:
++            out.append((None, None))  # could not be made: the path is then stepped along
++    return out
++
++
++def _first_contact(shape, v, length, obstacle, opt, fine=False):
++    """The travel (mm from the start) at which shape, moving along v, first overlaps obstacle, or
++    None when stepping along the path does not find it (thinner than the step, also when tried
++    again 8 times finer)"""
++    step = opt["step"] / (8.0 if fine else 1.0)
++    n = max(1, int(math.ceil(length / step)))
++    n = min(n, MAX_SAMPLES * (8 if fine else 1))
++    h = length / n
++    ob = obstacle.BoundBox
++    sb = shape.BoundBox
++    prev = None
++    thr = opt["overlap_mm3"]
++    for i in range(n + 1):
++        s = i * h
++        box = App.BoundBox(sb)
++        box.move(v * s)
++        if not box.intersect(ob):
++            prev = s
++            continue
++        vol = _overlap(shape.translated(v * s), obstacle)
++        if vol is not None and vol > thr:
++            if prev is None:
++                return 0.0
++            lo, hi = prev, s
++            while hi - lo > opt["resolution"]:
++                mid = 0.5 * (lo + hi)
++                vm = _overlap(shape.translated(v * mid), obstacle)
++                if vm is not None and vm > thr:
++                    hi = mid
++                else:
++                    lo = mid
++            return hi
++        prev = s
++    if not fine:
++        return _first_contact(shape, v, length, obstacle, opt, True)
++    return None
++
++
++def sweep_path(shape, v, length, obstacles, opt=None, alternates=None):
++    """What shape hits moving along unit v from where it is by length.
++
++    obstacles: [(name, shape)]; alternates: {name: shape to move instead against that obstacle}
++    (the head of a screw against the part it screws into). Returns (hits, unchecked): hits
++    [{"name", "travel", "volume"}] sorted by travel (None: hit somewhere along the path, not
++    found by stepping), unchecked the names whose overlap could not be computed."""
++    opt = options(opt)
++    end_box = App.BoundBox(shape.BoundBox)
++    end_box.move(v * length)
++    swept = App.BoundBox(shape.BoundBox)
++    swept.add(end_box)
++    prisms = {}
++    hits, unchecked = [], []
++    for name, ob in obstacles:
++        moving = (alternates or {}).get(name, shape)
++        if moving is None or moving.isNull():
++            continue
++        if not _boxes_meet(swept, ob.BoundBox, opt["resolution"]):
++            continue
++        key = id(moving)
++        if key not in prisms:
++            prisms[key] = _prisms(moving, v, length)
++        vol0 = _overlap(moving, ob)
++        if vol0 is None:
++            unchecked.append(name)
++            continue
++        hit = vol0 > opt["overlap_mm3"]
++        failed = False
++        if not hit:
++            for p, pb in prisms[key]:
++                if p is None:
++                    failed = True
++                    continue
++                if not pb.intersect(ob.BoundBox):
++                    continue
++                vp = _overlap(p, ob)
++                if vp is None:
++                    failed = True
++                elif vp > opt["overlap_mm3"]:
++                    hit = True
++                    break
++        travel = None
++        if hit or failed:
++            travel = _first_contact(moving, v, length, ob, opt)
++            if travel is None and not hit:
++                continue  # a face that could not be swept, and stepping found nothing
++        if hit or travel is not None:
++            vol = None
++            if travel is not None:
++                vol = _overlap(moving.translated(v * min(length, travel + max(opt["step"], 0.5))), ob)
++            hits.append({"name": name, "travel": travel, "volume": vol})
++    hits.sort(key=lambda h: (h["travel"] is None, h["travel"] if h["travel"] is not None else 0.0))
++    return hits, unchecked
++
++
++def _distance(a, b):
++    try:
++        return a.distToShape(b)[0]
++    except Exception:
++        return float("inf")
++
++
++def _box_gap(p, q):
++    dx = max(0.0, max(p.XMin - q.XMax, q.XMin - p.XMax))
++    dy = max(0.0, max(p.YMin - q.YMax, q.YMin - p.YMax))
++    dz = max(0.0, max(p.ZMin - q.ZMax, q.ZMin - p.ZMax))
++    return math.sqrt(dx * dx + dy * dy + dz * dz)
++
++
++def nearest(shape, others, tol=TOLERANCE):
++    """(name, gap) of the part nearest to shape among others [(name, shape)]: the boxes first
++    (those farther than the best gap found are not measured), then distToShape. A local check;
++    the contact check of DesignCheck (shared) can take its place later."""
++    best = (None, float("inf"))
++    order = sorted(others, key=lambda item: _box_gap(shape.BoundBox, item[1].BoundBox))
++    for name, s in order:
++        if _box_gap(shape.BoundBox, s.BoundBox) > min(best[1], 1e9):
++            break
++        d = _distance(shape, s)
++        if d < best[1]:
++            best = (name, d)
++        if best[1] <= tol:
++            break
++    return best
++
++
++def _head_only(screw_shape, start, axis, length, d):
++    """The screw without its shank (the head): what passes the part the screw goes into"""
++    try:
++        cyl = Part.makeCylinder(d / 2.0 + 0.05, length + 1.0, start, axis)
++        head = screw_shape.cut(cyl)
++        return head if not head.isNull() and head.Volume > 1e-6 else None
++    except Exception:
++        return None
++
++
++def tool_for(screw_obj, overrides=None, step_tool=None):
++    """(kind, diameter, length, size) of the tool of a screw: the step's "tool", the sequence's
++    "tools" for its size, else TOOLS; None when it has no size"""
++    kind, size = _fastener_data(screw_obj)
++    tkind = "socket" if kind == "hex_bolt" else "key"
++    if isinstance(step_tool, dict):
++        return (tkind, float(step_tool["diameter"]), float(step_tool["length"]), size)
++    if overrides and size in overrides:
++        d, L = overrides[size]
++        return (tkind, float(d), float(L), size)
++    row = TOOLS.get(size)
++    if row is None:
++        return None
++    return (tkind, row[tkind], row["length"], size)
++
++
++def tool_shape(screw_shape, start, axis, diameter, length):
++    """The tool as a cylinder coaxial with the screw, from the top of its head away from the tip"""
++    if screw_shape.Vertexes:
++        lo = min(V(p.X, p.Y, p.Z).sub(start).dot(axis) for p in screw_shape.Vertexes)
++    else:
++        lo = _extent(screw_shape, axis)[0] - start.dot(axis)
++    base = start + axis * lo
++    return Part.makeCylinder(diameter / 2.0, length, base, axis * -1.0)
++
++
++# ------------------------------------------------------------------ the check
++def options(opt=None, **kw):
++    out = {"margin": MARGIN, "tolerance": TOLERANCE, "step": STEP, "resolution": RESOLUTION,
++           "overlap_mm3": OVERLAP_MM3, "tool_check": True, "tools": None}  # fmt: skip
++    for src in (opt or {}, kw):
++        for k, val in src.items():
++            if val is not None:
++                out[k] = val
++    return out
++
++
++class Result:
++    def __init__(self, doc, steps, shapes, report):
++        self.doc = doc
++        self.steps = steps
++        self.shapes = shapes
++        self.report = report
++        self.services = []
++
++
++def _label(doc, name):
++    o = doc.getObject(name)
++    return o.Label if o is not None else name
++
++
++def _r(x, nd=2):
++    return None if x is None else round(float(x), nd)
++
++
++def _vec(v):
++    return [_r(v.x, 4) + 0.0, _r(v.y, 4) + 0.0, _r(v.z, 4) + 0.0]  # no -0
++
++
++def check_step(step, placed, opt, doc):
++    """Check one step against placed [(name, shape)]; fills step.result and returns it"""
++    t0 = time.monotonic()
++    v = step.direction
++    lo, hi = _extent(step.shape, v)
++    size = hi - lo
++    distance = step.distance if step.distance is not None else size + opt["margin"]
++    step.distance_used = distance
++    issues = []
++    res = {"index": step.index, "name": step.name,
++           "parts": [{"name": o.Name, "label": o.Label} for o in step.objs],
++           "direction": _vec(v), "direction_from": step.source, "distance": _r(distance)}  # fmt: skip
++    start_shape = step.shape.translated(v * -distance)
++    step.start_shape = start_shape
++
++    # what overlaps where the part ends up: a screw in its tapped hole, else an overlap
++    final_overlaps = []
++    alternates = {}
++    skip = set()
++    head = None
++    if step.screw is not None:
++        _o, s0, axis, length, d = step.screw
++        head = _head_only(step.shape, s0, axis, length, d)
++    for name, ob in placed:
++        vol = _overlap(step.shape, ob)
++        if vol is None or vol <= opt["overlap_mm3"]:
++            continue
++        threaded = False
++        if step.screw is not None and head is not None:
++            hv = _overlap(head, ob)
++            _o, s0, axis, length, d = step.screw
++            tap = d * 0.85
++            try:
++                t = _o.getLinkedObject(True)
++                tap = float(getattr(t, "FastenerTapDrill", tap))
++            except Exception:
++                pass
++            ring = math.pi / 4 * (d * d - tap * tap) * length
++            if (hv is None or hv <= opt["overlap_mm3"]) and vol <= ring * 1.05 + 1e-3:
++                threaded = True
++                alternates[name] = head.translated(v * -distance)
++        final_overlaps.append({"name": name, "label": _label(doc, name), "volume": _r(vol, 3), "thread": threaded})
++        if threaded:
++            continue
++        skip.add(name)
++        issues.append({"severity": WARNING, "code": "final_overlap", "part": _label(doc, name),
++                       "message": "置いた所で %s と重なっている（%.3g mm³）。設計の検査の重なりと同じ。差し込む道筋の"
++                                  "検査からは外した" % (_label(doc, name), vol)})  # fmt: skip
++    res["final_overlaps"] = final_overlaps
++
++    # 1. the insertion path
++    obstacles = [(n, s) for n, s in placed if n not in skip]
++    hits, unchecked = sweep_path(start_shape, v, distance, obstacles, opt, alternates)
++    path = {"clear": not hits, "hits": []}
++    for h in hits:
++        entry = {"part": h["name"], "label": _label(doc, h["name"]), "travel": _r(h["travel"]),
++                 "remaining": _r(distance - h["travel"]) if h["travel"] is not None else None,
++                 "volume": _r(h["volume"], 3)}  # fmt: skip
++        path["hits"].append(entry)
++    if unchecked:
++        path["unchecked"] = [_label(doc, n) for n in unchecked]
++        issues.append({"severity": WARNING, "code": "path_unchecked",
++                       "message": "重なりを計算できなかった部品: %s" % "、".join(path["unchecked"])})  # fmt: skip
++    if hits:
++        first = path["hits"][0]
++        path["first_hit"] = first
++        if first["travel"] is not None:
++            where = "動き始めから %.1f mm、置く所の手前 %.1f mm で" % (first["travel"], first["remaining"])
++        else:
++            where = "道筋の途中で"
++        others = [h["label"] for h in path["hits"][1:]]
++        issues.append({"severity": ERROR, "code": "path_blocked", "part": first["label"],
++                       "travel": first["travel"], "remaining": first["remaining"],
++                       "message": "差し込む道筋がふさがっている: %s %s に当たる%s" % (
++                           where, first["label"], "（ほかに %s）" % "、".join(others) if others else "")})  # fmt: skip
++    res["path"] = path
++
++    # 2. the tool of a screw
++    res["tool"] = None
++    if step.screw is not None and opt["tool_check"] and step.tool is not False:
++        o, s0, axis, length, d = step.screw
++        spec = tool_for(o, opt.get("tools"), step.tool if isinstance(step.tool, dict) else None)
++        if spec is None:
++            res["tool"] = {"checked": False, "reason": "呼び径が表に無い"}
++        else:
++            tkind, tdia, tlen, size = spec
++            screw_shape = None
++            for ob, sh in zip(step.objs, step.shapes):
++                if ob is o:
++                    screw_shape = sh
++            tshape = tool_shape(screw_shape or step.shape, s0, axis, tdia, tlen)
++            step.tool_shape = tshape
++            thits = []
++            for name, ob in placed:
++                vol = _overlap(tshape, ob)
++                if vol is not None and vol > opt["overlap_mm3"]:
++                    thits.append({"part": name, "label": _label(doc, name), "volume": _r(vol, 3)})
++            res["tool"] = {"checked": True, "kind": tkind, "size": size, "diameter": tdia, "length": tlen,
++                           "clear": not thits, "hits": thits}  # fmt: skip
++            if thits:
++                issues.append({"severity": ERROR, "code": "tool_blocked", "part": thits[0]["label"],
++                               "message": "工具が入らない: %s（%s の概略、直径 %g mm・長さ %g mm、頭の上に同軸）が %s に当たる"
++                                          % (TOOL_NAMES[tkind], size, tdia, tlen,
++                                             "、".join(h["label"] for h in thits))})  # fmt: skip
++
++    # 3. the support
++    if step.support:
++        if not placed:
++            res["support"] = {"supported": True, "first": True}
++        else:
++            name, gap = nearest(step.shape, placed, opt["tolerance"])
++            ok = gap <= opt["tolerance"]
++            res["support"] = {"supported": ok, "first": False, "nearest": _label(doc, name) if name else None,
++                              "gap": _r(gap, 3) if gap != float("inf") else None}  # fmt: skip
++            if not ok:
++                issues.append({"severity": WARNING, "code": "floating",
++                               "part": _label(doc, name) if name else None,
++                               "message": "支えが無い（浮き）: いちばん近い %s まで %.2f mm（許容 %.2f mm）"
++                                          % (_label(doc, name) if name else "-", gap, opt["tolerance"])})  # fmt: skip
++    else:
++        res["support"] = None
++    res["issues"] = issues
++    res["seconds"] = _r(time.monotonic() - t0, 2)
++    step.result = res
++    return res
++
++
++def parse_service(text):
++    """"Battery:+X:140" -> (pattern, direction, distance or None)"""
++    parts = str(text).rsplit(":", 2)
++    if len(parts) == 3:
++        try:
++            dist = float(parts[2])
++            pattern, direction = parts[0], parts[1]
++        except ValueError:
++            pattern, direction, dist = text.rsplit(":", 1)[0], text.rsplit(":", 1)[1], None
++    elif len(parts) == 2:
++        pattern, direction, dist = parts[0], parts[1], None
++    else:
++        raise ValueError("--service %r: 「部品:向き:距離」で（例 \"Battery:+X:140\"）" % text)
++    if not pattern.strip():
++        raise ValueError("--service %r: 部品の名前がありません" % text)
++    vec = parse_direction(direction, "--service %s" % text)
++    if vec == "axis":
++        raise ValueError("--service %r: 向きは -Z、+X、1,0,0 のように" % text)
++    if dist is not None and dist <= 0:
++        raise ValueError("--service %r: 距離は 0 より大きく" % text)
++    return pattern.strip(), vec, dist
++
++
++def service_check(doc, text, shapes=None, opt=None):
++    """Can the parts of `text` ("Battery:+X:140") be pulled out along the direction by the
++    distance without hitting the other parts? A dict for the report"""
++    opt = options(opt)
++    shapes = shapes if shapes is not None else _parts(doc)
++    pattern, v, dist = parse_service(text)
++    names = [n for n in shapes if _matches(doc.getObject(n), pattern)]
++    if not names:
++        raise ValueError("--service %s: %s に合う部品がありません" % (text, pattern))
++    moving = _compound([shapes[n] for n in names])
++    lo, hi = _extent(moving, v)
++    distance = dist if dist is not None else (hi - lo) + opt["margin"]
++    others = [(n, s) for n, s in shapes.items() if n not in names]
++    stuck = []
++    obstacles = []
++    for n, s in others:
++        vol = _overlap(moving, s)
++        if vol is not None and vol > opt["overlap_mm3"]:
++            stuck.append({"part": n, "label": _label(doc, n), "volume": _r(vol, 3)})
++        else:
++            obstacles.append((n, s))
++    hits, unchecked = sweep_path(moving, v, distance, obstacles, opt)
++    out = {"spec": text, "parts": [{"name": n, "label": _label(doc, n)} for n in names], "direction": _vec(v),
++           "distance": _r(distance), "clear": not hits and not stuck,
++           "hits": [{"part": h["name"], "label": _label(doc, h["name"]), "travel": _r(h["travel"]),
++                     "volume": _r(h["volume"], 3)} for h in hits],
++           "overlapping_now": stuck}  # fmt: skip
++    if unchecked:
++        out["unchecked"] = [_label(doc, n) for n in unchecked]
++    out["_moving"] = moving
++    out["_v"] = v
++    out["_names"] = names
++    return out
++
++
++def check(doc=None, spec=None, service=(), progress=None, **opt):
++    """Check a sequence (load_sequence / tree_sequence; None: the tree's order) on doc.
++    service: specs "Part:+X:140". Returns a Result (.report the dict of the JSON)."""
++    t0 = time.monotonic()
++    doc = doc or App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--assembly-sequence: 文書が開かれていません（.FCStd を渡してください）")
++    spec = spec or tree_sequence(doc)
++    file_opt = {k: spec[k] for k in ("margin", "tolerance", "step", "tool_check") if k in spec}
++    if isinstance(spec.get("tools"), dict):
++        file_opt["tools"] = {str(k): tuple(float(x) for x in val) for k, val in spec["tools"].items()}
++    opt = options(file_opt, **opt)
++    steps, shapes, rest = build_steps(doc, spec)
++    placed = []
++    results = []
++    for st in steps:
++        if progress:
++            progress("手順 %d/%d %s" % (st.index, len(steps), st.name))
++        results.append(check_step(st, placed, opt, doc))
++        placed += [(o.Name, s) for o, s in zip(st.objs, st.shapes)]
++    services = []
++    for text in list(spec.get("service") or []) + list(service or []):
++        if progress:
++            progress("取り出し %s" % text)
++        services.append(service_check(doc, text, shapes, opt))
++    counts = {ERROR: 0, WARNING: 0, INFO: 0}
++    for r in results:
++        for i in r["issues"]:
++            counts[i["severity"]] += 1
++    for s in services:
++        if not s["clear"]:
++            counts[ERROR] += 1
++    report = {
++        "schema": SCHEMA,
++        "document": doc.Label,
++        "file": doc.FileName or None,
++        "sequence": spec.get("source", "file"),
++        "options": {k: opt[k] for k in ("margin", "tolerance", "step", "resolution", "overlap_mm3", "tool_check")},
++        "steps": results,
++        "service": [{k: val for k, val in s.items() if not k.startswith("_")} for s in services],
++        "not_in_sequence": rest if steps else [],
++        "summary": {"steps": len(results), "errors": counts[ERROR], "warnings": counts[WARNING],
++                    "infos": counts[INFO], "ok": counts[ERROR] == 0},  # fmt: skip
++        "seconds": _r(time.monotonic() - t0, 2),
++    }
++    result = Result(doc, steps, shapes, report)
++    result.services = services
++    result.options = opt
++    return result
++
++
++# ------------------------------------------------------------------ text
++def summary_text(report):
++    lines = ["組立順の確認: %s（%d 手順）" % (report["document"], len(report["steps"]))
++             if report["steps"] else "取り出しの確認: %s" % report["document"]]
++    for r in report["steps"]:
++        marks = []
++        p = r["path"]
++        marks.append("道筋 OK" if p["clear"] else "道筋 NG")
++        if r.get("tool"):
++            t = r["tool"]
++            marks.append("工具 -" if not t.get("checked") else ("工具 OK" if t["clear"] else "工具 NG"))
++        if r.get("support"):
++            s = r["support"]
++            marks.append("最初の部品" if s.get("first") else ("支え OK" if s["supported"] else "支え NG"))
++        d = r["direction"]
++        lines.append("  %2d. %s  向き (%g, %g, %g) %g mm  [%s]" % (r["index"], r["name"], d[0], d[1], d[2],
++                                                                r["distance"], "・".join(marks)))  # fmt: skip
++        for i in r["issues"]:
++            lines.append("      %s: %s" % (SEVERITY_JA[i["severity"]], i["message"]))
++    for s in report.get("service", []):
++        d = s["direction"]
++        head = "  取り出し %s（%s、向き (%g, %g, %g) %g mm）: " % (
++            s["spec"], "・".join(p["label"] for p in s["parts"]), d[0], d[1], d[2], s["distance"])
++        if s["clear"]:
++            lines.append(head + "OK（当たらずに抜ける）")
++        else:
++            why = ["%s（%s mm 引いた所）" % (h["label"], "?" if h["travel"] is None else "%.1f" % h["travel"])
++                   for h in s["hits"]]  # fmt: skip
++            why += ["%s（今すでに重なっている）" % h["label"] for h in s.get("overlapping_now", [])]
++            lines.append(head + "NG: " + "、".join(why) + " に当たる")
++    if report.get("not_in_sequence"):
++        lines.append("  順序に無い部品（調べていない）: %s" % "、".join(report["not_in_sequence"]))
++    sm = report["summary"]
++    lines.append("エラー %d・警告 %d（%.1f 秒）" % (sm["errors"], sm["warnings"], report.get("seconds") or 0))
++    out = report.get("outputs") or {}
++    for key, word in (("report", "報告"), ("stills", "手順ごとの絵"), ("frames_dir", "動画のコマ"), ("video", "動画"),
++                      ("gif", "GIF")):  # fmt: skip
++        if out.get(key):
++            val = out[key]
++            lines.append("%s: %s" % (word, ("%s（%d 枚）" % (os.path.dirname(val[0]) or ".", len(val)))
++                                     if isinstance(val, list) and val else val))  # fmt: skip
++    if out.get("encoder"):
++        lines.append("動画の作り方: %s" % out["encoder"])
++    if out.get("video_note"):
++        lines.append(out["video_note"])
++    return "\n".join(lines)
++
++
++# ------------------------------------------------------------------ pictures
++def _colors(obj):
++    try:
++        import PartViews
++
++        c = PartViews.object_colors(obj)
++        if c:
++            return tuple(c[0][:3])
++    except Exception:
++        pass
++    return None
++
++
++def _arrow(final_shape, v, length):
++    """An arrow along v ending at the face of the part where it is (pointing in v)"""
++    bb = final_shape.BoundBox
++    c = bb.Center
++    lo, hi = _extent(final_shape, v)
++    tip = c + v * ((lo - c.dot(v)) - 1.0)
++    diag = max(bb.DiagonalLength, 1.0)
++    length = max(length, diag * 0.3)
++    r = max(0.4, diag * 0.015)
++    head_len = min(length * 0.4, r * 6)
++    base = tip - v * length
++    shaft = Part.makeCylinder(r, length - head_len, base, v)
++    cone = Part.makeCone(r * 2.5, 0, head_len, tip - v * head_len, v)
++    return shaft.fuse(cone)
++
++
++def _region(result):
++    box = App.BoundBox()
++    for st in result.steps:
++        box.add(st.shape.BoundBox)
++        sb = getattr(st, "start_shape", None)
++        if sb is not None:
++            box.add(sb.BoundBox)
++    return (box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax)
++
++
++def _render(items, path, render_opt):
++    import PartViews
++
++    PartViews.render(items, path, view=render_opt.get("view", "iso"), size=render_opt.get("size", "640x480"),
++                     region=render_opt.get("region"))  # fmt: skip
++
++
++def _font(px):
++    try:
++        from PIL import ImageFont
++    except ImportError:
++        return None
++    for path in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
++                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
++                 "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
++                 "C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/msgothic.ttc",
++                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"):  # fmt: skip
++        if os.path.isfile(path):
++            try:
++                return ImageFont.truetype(path, px)
++            except Exception:
++                continue
++    return None
++
++
++def _caption(path, text):
++    """The step written in the top left corner of the picture (Pillow and a font with kana;
++    nothing when either is missing)"""
++    try:
++        from PIL import Image, ImageDraw
++    except ImportError:
++        return False
++    img = Image.open(path).convert("RGB")
++    font = _font(max(12, img.height // 24))
++    if font is None:
++        return False
++    draw = ImageDraw.Draw(img)
++    draw.text((10, 8), text, fill=(30, 30, 40), font=font)
++    img.save(path)
++    return True
++
++
++def _scene(result, upto, moving_offset=None, highlight=True, blockers=(), arrow=None, tool=None):
++    """The items to draw: the parts of the steps before `upto` in their colours, those of step
++    `upto` highlighted (moved by moving_offset), the blockers red, the arrow and the tool"""
++    items = []
++    names_blocked = set(blockers)
++    for st in result.steps[:upto]:
++        for o, s in zip(st.objs, st.shapes):
++            color = COLOR_BLOCKER if o.Name in names_blocked else (_colors(o) or COLOR_PLACED)
++            items.append({"shape": s, "color": color, "label": o.Name})
++    if upto < len(result.steps):
++        st = result.steps[upto]
++        for o, s in zip(st.objs, st.shapes):
++            shape = s.translated(moving_offset) if moving_offset is not None else s
++            items.append({"shape": shape, "color": COLOR_NEW if highlight else (_colors(o) or COLOR_PLACED),
++                          "label": o.Name})  # fmt: skip
++    if arrow is not None:
++        items.append({"shape": arrow, "color": COLOR_ARROW, "label": "arrow"})
++    if tool is not None:
++        items.append({"shape": tool, "color": COLOR_TOOL, "label": "tool"})
++    return items
++
++
++def render_stills(result, folder, size="640x480", view="iso", caption=True):
++    """One picture a step (step_01.png ...): the parts placed before in their colours, the new
++    part orange where it goes, a blue arrow for its direction, what blocks it red (and the tool,
++    purple, when it is blocked). Returns the files written."""
++    os.makedirs(folder, exist_ok=True)
++    ropt = {"size": size, "view": view, "region": _region(result)}
++    written = []
++    for i, st in enumerate(result.steps):
++        r = st.result or {}
++        blockers = [h["part"] for h in (r.get("path") or {}).get("hits", [])]
++        tool = None
++        if r.get("tool") and r["tool"].get("checked") and not r["tool"]["clear"]:
++            tool = getattr(st, "tool_shape", None)
++            blockers += [h["part"] for h in r["tool"]["hits"]]
++        arrow = _arrow(st.shape, st.direction, getattr(st, "distance_used", 10.0) * 0.8)
++        path = os.path.join(folder, "step_%02d.png" % (i + 1))
++        _render(_scene(result, i, None, True, blockers, arrow, tool), path, ropt)
++        if caption:
++            _caption(path, "手順 %d/%d  %s" % (i + 1, len(result.steps), st.name))
++        written.append(path)
++    return written
++
++
++def _ease(x):
++    return 0.5 - 0.5 * math.cos(math.pi * x)
++
++
++def render_frames(result, folder, frames_per_step=12, size="640x480", view="iso", hold=None, caption=True):
++    """The pictures of the video: each step's part flies in along its direction and settles
++    (frames_per_step pictures), the whole held at the end. frame_0000.png ...; returns their paths"""
++    os.makedirs(folder, exist_ok=True)
++    ropt = {"size": size, "view": view, "region": _region(result)}
++    n = max(2, int(frames_per_step))
++    hold = max(1, n // 2) if hold is None else hold
++    paths = []
++
++    def out():
++        p = os.path.join(folder, "frame_%04d.png" % len(paths))
++        paths.append(p)
++        return p
++
++    for i, st in enumerate(result.steps):
++        dist = getattr(st, "distance_used", 10.0)
++        for k in range(n):
++            left = dist * (1.0 - _ease(k / (n - 1)))
++            p = out()
++            _render(_scene(result, i, st.direction * -left, True), p, ropt)
++            if caption:
++                _caption(p, "手順 %d/%d  %s" % (i + 1, len(result.steps), st.name))
++    last = out()
++    _render(_scene(result, len(result.steps)), last, ropt)
++    if caption:
++        _caption(last, "完成")
++    for _ in range(hold - 1):
++        p = out()
++        shutil.copyfile(last, p)
++    return paths
++
++
++def encode_video(pattern, count, out, fps=12, gif_if_smaller=True):
++    """The frames pattern % 0..count-1 made into `out`. MP4 with ffmpeg (the one of this FreeCAD,
++    else the PATH), and a GIF beside it kept only when smaller; no ffmpeg (or out ends in .gif):
++    a GIF with Pillow. Returns {"video", "gif", "encoder", "note"}"""
++    import subprocess
++
++    import MotionVideo
++
++    info = {"video": None, "gif": None, "encoder": None, "note": None}
++    want_gif_only = out.lower().endswith(".gif")
++    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++    if not want_gif_only:
++        exe = MotionVideo.ffmpeg()
++        enc = MotionVideo._encoder(exe) if exe else None
++        if enc:
++            cmd = [exe, "-hide_banner", "-loglevel", "error", "-y", "-framerate", str(fps), "-i", pattern,
++                   "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:color=white,format=yuv420p", "-c:v", enc]  # fmt: skip
++            if enc == "libx264":
++                cmd += ["-crf", "22"]
++            elif enc in ("libopenh264", "mpeg4"):
++                cmd += ["-b:v", "2M"]
++            cmd += ["-movflags", "+faststart", out]
++            proc = subprocess.run(cmd, capture_output=True, text=True)
++            if proc.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
++                info["video"] = out
++                info["encoder"] = "ffmpeg (%s)" % enc
++                if gif_if_smaller:
++                    gif = os.path.splitext(out)[0] + ".gif"
++                    if _gif(pattern, count, gif, fps) and os.path.getsize(gif) < os.path.getsize(out):
++                        info["gif"] = gif
++                    elif os.path.isfile(gif):
++                        os.remove(gif)
++                return info
++            info["note"] = "ffmpeg で MP4 を作れなかった: %s" % proc.stderr.strip()[-200:]
++        else:
++            info["note"] = "ffmpeg が無い（この FreeCAD にも PATH にも）"
++        out = os.path.splitext(out)[0] + ".gif"
++    if _gif(pattern, count, out, fps):
++        info["gif"] = out
++        info["encoder"] = "Pillow (GIF)"
++        if info["note"]:
++            info["note"] += "。代わりに GIF を Pillow で書いた: %s" % out
++    else:
++        info["note"] = (info["note"] + "。" if info["note"] else "") + "Pillow も無いので動画は作れなかった（コマの PNG だけ）"
++    return info
++
++
++def _gif(pattern, count, out, fps):
++    try:
++        from PIL import Image
++    except ImportError:
++        return False
++    pictures = [Image.open(pattern % i).convert("RGB") for i in range(count)]
++    if not pictures:
++        return False
++    pictures = [p.convert("P", palette=Image.ADAPTIVE, colors=128) for p in pictures]
++    pictures[0].save(out, save_all=True, append_images=pictures[1:], duration=int(1000 / fps), loop=0,
++                     optimize=True)  # fmt: skip
++    return True
++
++
++def render_video(result, out, frames_dir=None, frames_per_step=12, size="640x480", view="iso", fps=12):
++    """The frames (kept in frames_dir when given) and the video. Returns (info, frame paths)"""
++    tmp = None
++    folder = frames_dir
++    if folder is None:
++        tmp = folder = tempfile.mkdtemp(prefix="asmseq")
++    try:
++        paths = render_frames(result, folder, frames_per_step, size, view)
++        info = encode_video(os.path.join(folder, "frame_%04d.png"), len(paths), out, fps) if out else {}
++    finally:
++        if tmp:
++            shutil.rmtree(tmp, ignore_errors=True)
++    return info, (paths if frames_dir else [])
++
++
++# ------------------------------------------------------------------ command line
++def _cfg(key):
++    try:
++        return App.ConfigGet(key) or ""
++    except Exception:
++        return ""
++
++
++def _progress(text):
++    try:
++        import CliProgress
++
++        CliProgress.say(text)
++    except Exception:
++        pass
++
++
++def cli_main():
++    """--assembly-sequence seq.json|tree [-o report.json] [--stills d] [--frames-dir d]
++    [--video out.mp4] [--service "Part:+X:140"] [--frames-per-step 12] [--size 640x480] [--view iso]"""
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--assembly-sequence: 文書が開かれていません（.FCStd を渡してください）")
++    doc.recompute()
++    src = _cfg("AssemblySequence")
++    if src == "none":  # --service alone: the pull-out checks only
++        spec = {"steps": [], "source": "none"}
++    else:
++        spec = None if src in ("", "tree", "-", "1") else load_sequence(src)
++    services = [s for s in _cfg("AssemblyService").split("\n") if s.strip()]
++    result = check(doc, spec, service=services, progress=_progress)
++    report = result.report
++    outputs = {}
++    size = _cfg("RenderSize") or "640x480"
++    view = (_cfg("RenderView") or "iso").split(";")[0]
++    stills = _cfg("AssemblyStills")
++    frames_dir = _cfg("AssemblyFramesDir")
++    video = _cfg("AssemblyVideo")
++    try:
++        per_step = int(_cfg("AssemblyFramesPerStep") or 12)
++    except ValueError:
++        raise ValueError("--frames-per-step: 整数で（例 12）") from None
++    if per_step < 2:
++        raise ValueError("--frames-per-step: 2 以上で")
++    if stills:
++        t = time.monotonic()
++        _progress("手順ごとの絵 …")
++        outputs["stills"] = render_stills(result, stills, size, view)
++        _progress("手順ごとの絵 %.1f 秒" % (time.monotonic() - t))
++    if video or frames_dir:
++        t = time.monotonic()
++        _progress("動画のコマ（%d 手順 × %d 枚）…" % (len(result.steps), per_step))
++        info, paths = render_video(result, video or None, frames_dir or None, per_step, size, view)
++        _progress("動画 %.1f 秒" % (time.monotonic() - t))
++        if frames_dir:
++            outputs["frames_dir"] = paths
++        if info.get("video"):
++            outputs["video"] = info["video"]
++        if info.get("gif"):
++            outputs["gif"] = info["gif"]
++        if info.get("encoder"):
++            outputs["encoder"] = info["encoder"]
++        if info.get("note"):
++            outputs["video_note"] = info["note"]
++    out = _cfg("AssemblySequenceOut")
++    if out:
++        outputs["report"] = out
++    report["outputs"] = outputs
++    if out:
++        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++        with open(out, "w", encoding="utf-8") as f:
++            json.dump(report, f, ensure_ascii=False, indent=1)
++    if _cfg("CliJson") == "1":
++        print(json.dumps(report, ensure_ascii=False, indent=1))
++    else:
++        print(summary_text(report))
++    if not report["summary"]["ok"]:
++        raise SystemExit(1)
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index f451ccb1a..2f53cb3a6 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -106,6 +106,11 @@ if(BUILD_GUI)
+ endif(BUILD_GUI)
+ 
+ list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
++
++# The assembly sequence check (組立順の確認, --assembly-sequence): each step's insertion path, the
++# room for the tool of its screws, its support; the pictures and the video of the steps; the
++# pull-out of a part for service ("FreeCADCmd -t TestAssemblySequence")
++list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly-sequence.md)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts FastenerGui.py)
+ endif(BUILD_GUI)
+diff --git a/src/Mod/Unified/CliProgress.py b/src/Mod/Unified/CliProgress.py
+index 72b37e080..7071095bc 100644
+--- a/src/Mod/Unified/CliProgress.py
++++ b/src/Mod/Unified/CliProgress.py
+@@ -67,7 +67,7 @@ def step(label, start_line=True):
+ # what the options of runCliMain are called in the progress lines (None: its steps say themselves)
+ LABELS = {"DesignCheck": "設計の検査", "PlateCut": "板の切り出し図", "MjcfExport": "MuJoCo のモデル",
+           "PartViews": None, "MassReport": "質量と重心", "MatePlace": "面と軸で置く",
+-          "StepTools": "STEP の情報"}  # fmt: skip
++          "StepTools": "STEP の情報", "AssemblySequence": "組立順の確認"}  # fmt: skip
+ 
+ 
+ def label_of(module):
+diff --git a/src/Mod/Unified/TestAssemblySequence.py b/src/Mod/Unified/TestAssemblySequence.py
+new file mode 100644
+index 000000000..e3e9912b6
+--- /dev/null
++++ b/src/Mod/Unified/TestAssemblySequence.py
+@@ -0,0 +1,215 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The assembly sequence check (AssemblySequence.py) on a synthetic model: a base plate, a bracket
++# screwed to it with Fastener.place, a case open on +X with a battery box and a lid:
++#   FreeCADCmd -t TestAssemblySequence
++
++import json
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++import FreeCAD as App
++import Part
++
++import AssemblySequence as AS
++import Fastener
++
++V = App.Vector
++
++
++def _box(doc, name, size, at):
++    o = doc.addObject("Part::Feature", name)
++    o.Shape = Part.makeBox(*size, V(*at))
++    return o
++
++
++def model(doc, shelf=False, spacer=False):
++    """BasePlate 120 x 80 x 5; Bracket (foot z 5..8, wall up to 35) screwed with an M4 socket head
++    screw at (25, 22) into the plate; Case open on +X and on top (x 60..110, floor z 5..8, walls to
++    35); Battery 40 x 20 x 15 on the case floor; Lid on the walls (z 35..38). shelf: a plate over
++    the screw (z 32..35, hung on the bracket's wall); spacer: a block in the air."""
++    plate = _box(doc, "BasePlate", (120, 80, 5), (0, 0, 0))
++    bracket = doc.addObject("Part::Feature", "Bracket")
++    bracket.Shape = Part.makeBox(30, 20, 3, V(10, 10, 5)).fuse(Part.makeBox(30, 3, 30, V(10, 10, 5))).removeSplitter()
++    case = doc.addObject("Part::Feature", "Case")
++    case.Shape = Part.makeBox(50, 50, 3, V(60, 10, 5)).fuse([   # the floor
++        Part.makeBox(3, 50, 27, V(60, 10, 8)),                    # the back wall (-X)
++        Part.makeBox(47, 3, 27, V(63, 10, 8)),                    # the side walls
++        Part.makeBox(47, 3, 27, V(63, 57, 8)),
++    ]).removeSplitter()  # fmt: skip
++    _box(doc, "Battery", (40, 20, 15), (65, 25, 8))
++    _box(doc, "Lid", (50, 50, 3), (60, 10, 35))
++    if shelf:
++        _box(doc, "Shelf", (30, 20, 3), (10, 13, 32))
++    if spacer:
++        _box(doc, "Spacer", (10, 10, 10), (0, 60, 50))
++    doc.recompute()
++    r = Fastener.place("CB", "M4", None, (25, 22, 8), (0, 0, -1), through=[bracket], tapped=[plate], doc=doc)
++    doc.recompute()
++    return r
++
++
++SCREW = ["六角穴付きボルト*", "平座金*"]  # the screw and its washer
++
++
++class TestAssemblySequence(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("AsmSeq")
++        self.tmp = tempfile.mkdtemp(prefix="asmseq_test")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def step(self, report, i):
++        return report["steps"][i - 1]
++
++    def codes(self, step):
++        return [i["code"] for i in step["issues"]]
++
++    def test_clear_path(self):
++        model(self.doc)
++        spec = {"steps": ["BasePlate", {"part": "Bracket", "direction": "-Z"},
++                          {"parts": SCREW, "direction": "axis"},
++                          {"part": "Case"}, {"part": "Battery", "direction": "-Z"}, "Lid"]}  # fmt: skip
++        rep = AS.check(self.doc, spec).report
++        self.assertTrue(rep["summary"]["ok"], AS.summary_text(rep))
++        self.assertEqual(rep["summary"]["warnings"], 0, AS.summary_text(rep))
++        screw = self.step(rep, 3)
++        self.assertEqual(screw["direction_from"], "axis")
++        self.assertAlmostEqual(screw["direction"][2], -1.0)
++        self.assertEqual(len(screw["parts"]), 2, "the washer under the head goes in with the screw")
++        self.assertTrue(screw["tool"]["checked"] and screw["tool"]["clear"])
++        self.assertTrue(any(f["thread"] for f in screw["final_overlaps"]), "the screw is in its tapped hole")
++        self.assertTrue(self.step(rep, 1)["support"]["first"])
++        for s in rep["steps"]:
++            self.assertTrue(s["path"]["clear"], s["name"])
++
++    def test_tree_order(self):
++        model(self.doc)
++        res = AS.check(self.doc, None)
++        rep = res.report
++        self.assertEqual(rep["sequence"], "tree")
++        names = [s["name"] for s in rep["steps"]]
++        self.assertEqual(names[:3], ["BasePlate", "Bracket", "Case"])
++        # the battery from above goes in before the lid: clear
++        self.assertTrue(rep["summary"]["ok"], AS.summary_text(rep))
++        screw = [s for s in rep["steps"] if s["direction_from"] == "axis"]
++        self.assertEqual(len(screw), 1)
++        self.assertEqual(len(screw[0]["parts"]), 2)
++
++    def test_blocked_path_names_blocker(self):
++        model(self.doc)
++        spec = {"steps": ["BasePlate", "Case", "Lid", {"part": "Battery", "direction": "-Z", "distance": 40}]}
++        rep = AS.check(self.doc, spec).report
++        self.assertFalse(rep["summary"]["ok"])
++        bat = self.step(rep, 4)
++        self.assertFalse(bat["path"]["clear"])
++        first = bat["path"]["first_hit"]
++        self.assertEqual(first["label"], "Lid")
++        # the battery's bottom starts at z 48 and meets the lid's top (z 38) after 10 mm
++        self.assertAlmostEqual(first["travel"], 10.0, delta=0.15)
++        self.assertAlmostEqual(first["remaining"], 30.0, delta=0.15)
++        self.assertIn("path_blocked", self.codes(bat))
++        self.assertIn("Lid", AS.summary_text(rep))
++
++    def test_screw_tool_blocked(self):
++        model(self.doc, shelf=True)
++        spec = {"steps": ["BasePlate", "Bracket", "Shelf",
++                          {"parts": SCREW, "direction": "axis", "distance": 15}]}  # fmt: skip
++        rep = AS.check(self.doc, spec).report
++        screw = self.step(rep, 4)
++        self.assertTrue(screw["path"]["clear"], AS.summary_text(rep))
++        self.assertFalse(screw["tool"]["clear"])
++        self.assertEqual([h["label"] for h in screw["tool"]["hits"]], ["Shelf"])
++        self.assertIn("tool_blocked", self.codes(screw))
++        # a shorter tool fits under the shelf
++        spec["steps"][3]["tool"] = {"diameter": 7, "length": 15}
++        rep = AS.check(self.doc, spec).report
++        self.assertTrue(self.step(rep, 4)["tool"]["clear"])
++        # and without the screw's distance the screw itself starts in the shelf: the path is blocked
++        del spec["steps"][3]["distance"]
++        spec["steps"][3]["distance"] = 40
++        rep = AS.check(self.doc, spec).report
++        self.assertEqual(self.step(rep, 4)["path"]["first_hit"]["label"], "Shelf")
++
++    def test_floating_part(self):
++        model(self.doc, spacer=True)
++        rep = AS.check(self.doc, {"steps": ["BasePlate", "Spacer"]}).report
++        sp = self.step(rep, 2)
++        self.assertFalse(sp["support"]["supported"])
++        self.assertIn("floating", self.codes(sp))
++        self.assertIn("支えが無い（浮き）", AS.summary_text(rep))
++        self.assertAlmostEqual(sp["support"]["gap"], 45.0, delta=0.01)
++
++    def test_service(self):
++        model(self.doc)
++        rep = AS.check(self.doc, {"steps": ["BasePlate", "Case", "Battery", "Lid"]},
++                       service=["Battery:+X:60", "Battery:+Z:30", "Battery:-X:20"]).report  # fmt: skip
++        ok, up, back = rep["service"]
++        self.assertTrue(ok["clear"])
++        self.assertFalse(up["clear"])
++        self.assertEqual([h["label"] for h in up["hits"]], ["Lid"])
++        self.assertAlmostEqual(up["hits"][0]["travel"], 12.0, delta=0.15)
++        self.assertFalse(back["clear"])
++        self.assertEqual(back["hits"][0]["label"], "Case")
++        with self.assertRaises(ValueError):
++            AS.parse_service("Battery")
++        with self.assertRaises(ValueError):
++            AS.service_check(self.doc, "Nothing*:+X:10")
++
++    def test_errors_of_input(self):
++        model(self.doc)
++        with self.assertRaises(ValueError):
++            AS.check(self.doc, {"steps": ["NoSuchPart"]})
++        with self.assertRaises(ValueError):
++            AS.check(self.doc, {"steps": [{"part": "Bracket", "direction": "axis"}]})
++        with self.assertRaises(ValueError):
++            AS.parse_direction("sideways")
++        path = os.path.join(self.tmp, "seq.yaml")
++        with open(path, "w", encoding="utf-8") as f:
++            f.write("steps:\n  - BasePlate\n  - part: Bracket\n    direction: -Z\n")
++        self.assertEqual(len(AS.load_sequence(path)["steps"]), 2)
++
++    def test_stills_and_frames(self):
++        model(self.doc)
++        res = AS.check(self.doc, {"steps": ["BasePlate", "Bracket", {"parts": SCREW, "direction": "axis"}]})
++        stills = AS.render_stills(res, os.path.join(self.tmp, "stills"), size="160x120")
++        self.assertEqual(len(stills), 3)
++        for p in stills:
++            self.assertGreater(os.path.getsize(p), 0)
++        frames = os.path.join(self.tmp, "frames")
++        info, paths = AS.render_video(res, os.path.join(self.tmp, "seq.mp4"), frames, frames_per_step=2,
++                                      size="160x120")  # fmt: skip
++        self.assertEqual(len(paths), 3 * 2 + 1)
++        for p in paths:
++            self.assertTrue(os.path.isfile(p))
++        made = info.get("video") or info.get("gif")
++        self.assertTrue(made and os.path.getsize(made) > 0, info)
++
++    def test_cli(self):
++        exe = os.path.join(App.getHomePath(), "bin", "FreeCADCmd")
++        if not os.path.isfile(exe):
++            self.skipTest("no FreeCADCmd beside this FreeCAD")
++        model(self.doc)
++        fc = os.path.join(self.tmp, "m.FCStd")
++        self.doc.saveAs(fc)
++        seq = os.path.join(self.tmp, "seq.json")
++        with open(seq, "w", encoding="utf-8") as f:
++            json.dump({"steps": ["BasePlate", "Case", "Lid", "Battery"]}, f)
++        out = os.path.join(self.tmp, "r.json")
++        p = subprocess.run([exe, fc, "--assembly-sequence", seq, "-o", out, "--service", "Battery:+X:60"],
++                           capture_output=True, text=True, timeout=300)  # fmt: skip
++        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
++        self.assertIn("Lid", p.stdout)
++        with open(out, encoding="utf-8") as f:
++            rep = json.load(f)
++        self.assertEqual(rep["steps"][3]["path"]["first_hit"]["label"], "Lid")
++        self.assertTrue(rep["service"][0]["clear"])
++        self.assertFalse(os.path.exists(os.path.join(self.tmp, "r.FCStd")))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/assembly-sequence.md b/src/Mod/Unified/assembly-sequence.md
+new file mode 100644
+index 000000000..ed259d1d3
+--- /dev/null
++++ b/src/Mod/Unified/assembly-sequence.md
+@@ -0,0 +1,117 @@
++# 組立順の確認（--assembly-sequence）
++
++部品を決めた順に 1 つずつ置き、そのたびに、**それまでに置いた部品だけ**を相手に調べます。
++作業手順書のための、手順ごとの絵と、部品が飛んできて収まる動画も作れます。
++
++```
++freecadcmd-plus model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ --video assembly.mp4
++freecadcmd-plus model.FCStd --assembly-sequence tree --service "Battery:+X:140"
++```
++
++## 手順ごとに調べること
++
++1. **差し込む道筋** — 部品を、向きに沿って動き始めの位置から置く所まで動かしたとき、置いた部品に
++   当たらないか。部品が通る体積（動き始めの形と、各面を向きに沿って押し出した立体）で漏れなく調べ、
++   当たる部品があれば、向きに沿って少しずつ進めて最初に当たる距離を 0.05 mm まで求めます。
++   出すもの: 当たる部品、動き始めからの距離（`travel`）、置く所の手前の距離（`remaining`）。
++   面に沿って滑るだけ（電池がケースの床を滑る）は当たりではありません（重なりが 0.01 mm³ 以下）。
++2. **ねじの工具** — 「ねじを置く」（Fastener.place）で置いたねじは、頭の上に同軸の円柱を工具として置き、
++   置いた部品に当たらないかを調べます。円柱の大きさは呼び径ごとの表（下）で、**概略**です。
++3. **支え** — 新しい部品が、置いた部品のどれかに許容差（0.1 mm）より近いか。最初の部品は別。
++   離れていれば「支えが無い（浮き）」と、いちばん近い部品とすき間を出します（警告）。
++   いまは箱で絞ってから `distToShape` で測る、この機能だけの小さな検査です。設計の検査
++   （DesignCheck）の接触の検査を共通に使えるようになったら、そちらに切り替えられます。
++
++置く所ですでに重なっている部品は「置いた所で重なっている」（警告。設計の検査の重なりと同じ）として、
++道筋の検査からは外します。ねじがタップ穴にかかっている重なり（ねじ山の輪の体積以下で、頭は重ならない）は
++ねじ込みとみなし、その部品に対しては**頭だけ**の道筋を調べます。
++
++## 手順のファイル（JSON か YAML）
++
++```json
++{
++  "margin": 5,
++  "steps": [
++    "BasePlate",
++    {"part": "Bracket", "direction": "-Z"},
++    {"parts": ["六角穴付きボルト*", "平座金*"], "direction": "axis"},
++    "Case",
++    {"part": "Battery", "direction": "-X", "distance": 60},
++    {"parts": ["Lid", "Lid screw*"], "direction": "-Z", "name": "蓋"}
++  ],
++  "tools": {"M4": [7, 70]},
++  "service": ["Battery:+X:60"]
++}
++```
++
++YAML でも同じ形です（`.yaml`・`.yml`）。手順の並びだけ（`[...]`）でもかまいません。
++
++| 項目 | 意味 |
++|---|---|
++| `part` / `parts` | 部品のラベルか名前。`*` と `?` が使える。前の手順で取った部品は取らない（最後に `"*"` で残り全部） |
++| `direction` | 部品が**入っていく向き**。`-Z`（上から下へ）、`+X`、`[x, y, z]`、`"x,y,z"`、`axis`。既定は `-Z` |
++| `axis` | 「ねじを置く」のねじの軸（元の部品の `FastenerShankAxis`）に沿って。ねじごとに 1 手順。頭の側の座金は一緒に、ナットは先の側から |
++| `distance` | 動く距離（mm）。既定は向きに沿った大きさ + `margin`（5 mm） |
++| `tool` | `{"diameter": 7, "length": 70}` でこの手順の工具、`false` で工具を調べない |
++| `support` | `false` で支えを調べない（手で持っておく部品など） |
++| `tools` | 呼び径ごとの工具 `{"M4": [直径, 長さ]}` |
++| `service` | 取り出しの確認（下の `--service` と同じ書き方） |
++| `margin`, `tolerance`, `step` | 動き始めの余裕、支えの許容差（0.1 mm）、道筋を進める刻み（1 mm） |
++
++`--assembly-sequence tree` はファイルなしで、文書のツリーの順に 1 部品ずつ、上から（`-Z`）置きます。
++「ねじを置く」のねじは軸に沿って、その座金はねじと一緒に入れます。
++
++## 工具の表（概略）
++
++頭の直径ほどの六角レンチ・ドライバ（六角穴付きボルト・皿ボルト）か、ソケット（六角ボルト）の外径と、
++握りまでの長さです。カタログの値ではありません。実際の工具に合わせて `tools` か `tool` で変えてください。
++
++| 呼び | レンチ・ドライバ 直径 | ソケット 直径 | 長さ |
++|---|---|---|---|
++| M2 | 3.8 | 8 | 50 |
++| M2.5 | 4.5 | 9 | 55 |
++| M3 | 5.5 | 10 | 60 |
++| M4 | 7 | 12 | 70 |
++| M5 | 8.5 | 13 | 80 |
++| M6 | 10 | 16 | 90 |
++| M8 | 13 | 19 | 110 |
++| M10 | 16 | 23 | 130 |
++| M12 | 18 | 26 | 150 |
++
++## 取り出し（保守）の確認
++
++```
++freecadcmd-plus model.FCStd --assembly-sequence tree --service "Battery:+X:140" --service "Fan:+Z"
++freecadcmd-plus model.FCStd --service "Battery:+X:140"        手順は調べず、取り出しだけ
++```
++
++`部品:向き:距離`。向きは引き抜く向き、距離（mm）を省くと大きさ + 5 mm。ほかの**すべて**の部品を相手に、
++当たる部品と、何 mm 引いた所で当たるかを出します。
++
++## 出力
++
++- 標準出力: 手順ごとの要約（`--json` で JSON）。エラーがあれば終了コード 1（浮きは警告）
++- `-o report.json`: `steps`（`path.hits`・`path.first_hit`・`tool`・`support`・`final_overlaps`・`issues`）、
++  `service`、`not_in_sequence`（順序に無い部品）、`summary`、`outputs`
++- `--stills dir`: `step_01.png`…。置いた部品はそのままの色、新しい部品は橙、向きは青い矢印、当たる部品は赤、
++  当たった工具は紫。左上に手順の名前（日本語の書体と Pillow があるとき）
++- `--video out.mp4`: 1 手順 12 コマ（`--frames-per-step`）、640×480（`--size`）、iso（`--view`）。ffmpeg
++  （この FreeCAD に入っているもの、無ければ PATH）で MP4、同じ名前の GIF の方が小さければ GIF も残す。
++  ffmpeg が無ければ Pillow で GIF。どちらで作ったかは要約と JSON の `outputs.encoder` に出る
++- `--frames-dir d`: 動画のコマの PNG を残す
++
++## スクリプトから
++
++```python
++import AssemblySequence as AS
++res = AS.check(doc, AS.load_sequence("seq.json"), service=["Battery:+X:140"])
++print(AS.summary_text(res.report))
++AS.render_stills(res, "steps/", size="640x480", view="iso")
++info, frames = AS.render_video(res, "assembly.mp4", frames_dir=None, frames_per_step=12)
++```
++
++## 限り
++
++- 部品はまっすぐ動くだけ（回しながら入れる、傾けて入れるは調べない）
++- 工具は円柱の概略。L 形の六角レンチの曲がりや、回すための空間は見ない
++- 置かれていない部品（順序に無い部品）は相手にしない（要約に名前を出す）
+-- 
+2.43.0
+

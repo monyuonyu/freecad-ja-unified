@@ -1,0 +1,2154 @@
+From bc9ef350fb641fbd0c7f01a6efc8c74f2e00620c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 22:17:12 +0900
+Subject: [PATCH 849/866] CableRoute: cables routed around the parts, their
+ length, the tube, the plug room
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+From a user trial (2026-12): given the connectors, a wire diameter and a minimum
+bend radius, find the way around the parts and say how long the cable is.
+
+- Input: {"cables": [{"name", "from", "to", "diameter", "min_bend_radius",
+  "clearance", "via", "along", "service_loop", "pull"}]}; an end is a part
+  (label or name, * and ?) with an optional point and exit direction in the
+  part's coordinates (default the face on the direction's side; no direction:
+  the side with the most room), or a point in model coordinates.
+- Search: a voxel grid over the model's box (cube = wire radius + clearance,
+  coarser past max_cells, default 400000). The parts' faces are tessellated and
+  sampled; cubes within R + 0.87 h of a sample are blocked (numpy), so any
+  point in a free cube is R from the parts. A* over 26 neighbours with no corner
+  cutting; cubes beside a part, and near "along" parts, cost less so the route
+  follows walls and frames.
+- Smoothing: line-of-sight shortcuts that cost no more; corners too close for
+  the bend radius merged or dropped; vias kept on a straight piece; each corner
+  filleted to the bend radius, an arc that would touch a part moved outward, a
+  lead lengthened when its bend is short. Corners short of the radius are
+  warnings with the radius they got.
+- Exact check: distToShape of the centre line (face to face) to each part:
+  the smallest clearance; less than asked is a warning, into a part an error.
+- Length: lines and arcs face to face, and with the service loop (%).
+- No route: a second search may cross blocked cubes at a cost growing with
+  their depth; it says where the way is closed or how much room there is, and
+  the parts there.
+- Model: Cable_<name> (a circle swept along the line) in the group 配線,
+  going `insert` mm into each connector; that overlap is allowed only in a
+  small cylinder at each end (DesignCheck.allow_overlap_in). Routing again
+  replaces the shape and the allowances.
+- Plug room: a box of the plug (default the connector's size) moved out along
+  the exit by `pull` mm with AssemblySequence.sweep_path: the parts it hits.
+- cable-route.md; TestCableRoute (12 tests on a synthetic case with an inner
+  wall and a gap, a board connector and a motor connector).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt    |    3 +
+ src/Mod/Unified/CableRoute.py     | 1631 +++++++++++++++++++++++++++++
+ src/Mod/Unified/CliProgress.py    |    2 +-
+ src/Mod/Unified/TestCableRoute.py |  276 +++++
+ src/Mod/Unified/cable-route.md    |  144 +++
+ 5 files changed, 2055 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Unified/CableRoute.py
+ create mode 100644 src/Mod/Unified/TestCableRoute.py
+ create mode 100644 src/Mod/Unified/cable-route.md
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 74749316b..0efed95a5 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -111,6 +111,9 @@ list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
+ # room for the tool of its screws, its support; the pictures and the video of the steps; the
+ # pull-out of a part for service ("FreeCADCmd -t TestAssemblySequence")
+ list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly-sequence.md)
++# Cable routing (配線の経路, --cables): a route around the parts, its length and bend radii, the
++# cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
++list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+ list(APPEND Unified_Scripts RenderFrames.py)
+ if(BUILD_GUI)
+diff --git a/src/Mod/Unified/CableRoute.py b/src/Mod/Unified/CableRoute.py
+new file mode 100644
+index 000000000..38f719274
+--- /dev/null
++++ b/src/Mod/Unified/CableRoute.py
+@@ -0,0 +1,1631 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Cable routing (配線の経路): a route for each cable from connector to connector around the parts,
++its length, the cable added to the model as a tube so that the design check sees it, and the room
++to plug and unplug at each connector (user trial 2026-12).
++
++    FreeCADCmd model.FCStd --cables cables.json -o out.FCStd --report route.json --design-check
++
++The cable file (JSON, or YAML when PyYAML is there)::
++
++    {"clearance": 1, "service_loop": 10, "pull": 20,
++     "cables": [
++       {"name": "M1",
++        "from": {"part": "BoardConn", "direction": "+Z"},
++        "to": {"part": "MotorConn", "point": [0, 4, 3], "direction": "-X", "pull": 15},
++        "diameter": 3,                   # the wire or the bundle (mm); "bundle" is the same
++        "min_bend_radius": 15,           # default 5 x diameter
++        "via": [[60, 40, 30]],           # points the route goes through (model coordinates)
++        "along": ["Frame*"],             # keep near these parts (along a frame)
++        "clearance": 1}]}                # from the parts (mm), beside the wire's radius
++
++An end: {"part": label or name (* and ? match), "point": [x, y, z] in the part's own coordinates
++(default: the middle of the face of its box on the side of the direction), "direction": the way
++the wire leaves ("+Z", "-X", [x, y, z]; in the part's coordinates; default: the side with the most
++room), "plug": [w, h, length] the plug's box (default the connector's size across the direction
++and along it), "pull": mm (default 20)}; or {"point": [x, y, z], "direction": ...} in the model's
++coordinates; or a bare [x, y, z].
++
++How the route is found:
++
++1. A grid of cubes (voxels) over the model's box. The cube size h is the wire's radius plus the
++   clearance (R), made coarser while there would be more cubes than max_cells (default 400 000).
++2. The parts are made blocked cubes: their faces are sampled (tessellated, then points at most h/2
++   apart) and every cube whose centre is within R + 0.87 h of a sample is blocked (half a cube's
++   diagonal more than R, so that any point in a free cube is R from the parts). The inside of a
++   thick part is not filled: its faces wall it.
++3. A* over the free cubes (26 neighbours; a diagonal move only when the cubes it cuts past are free
++   too). A cube beside a part costs a little less (wall_bonus 0.15) so that the route follows walls
++   and frames; one near an "along" part less still (along_bonus 0.35).
++4. Smoothing: corners cut while the straight line stays in free cubes and costs no more; then each
++   corner rounded to the minimum bend radius (a corner moved outward when its arc would touch a
++   part). A corner that has no room for the radius is said with the radius it got.
++5. The route checked exactly (distToShape of the centre line to each part): the clearance it has.
++6. The length: centre line from connector face to connector face (lines and arcs), and with the
++   service loop allowance (service_loop %, default 10).
++7. No route: a second search that may cross blocked cubes at a high cost says where the way is
++   closed or too narrow, and which parts close it.
++
++The cable is a Part::Feature "Cable_<name>" (a circle swept along the route) in the group 「配線」,
++going `insert` mm (default its diameter) into each connector part as a wire into its housing. That
++overlap is allowed to the design check only in a small cylinder at each end
++(DesignCheck.allow_overlap_in); anything else the cable touches is a normal overlap.
++
++The plug space: at each connector, a box of the plug's size in front of the face is moved along
++the direction by `pull` mm (AssemblySequence.sweep_path, as --service): the parts it hits.
++
++    import CableRoute
++    result = CableRoute.route(doc, CableRoute.load_spec("cables.json"))
++    print(CableRoute.summary_text(result.report))
++"""
++
++import fnmatch
++import heapq
++import json
++import math
++import os
++import time
++
++import FreeCAD as App
++import Part
++
++V = App.Vector
++
++SCHEMA = "freecad-plus/cable-route/1"
++GROUP_LABEL = "配線"
++CABLE_PREFIX = "Cable_"
++DEFAULTS = {
++    "clearance": 1.0,        # mm from the parts, beside the wire's radius
++    "bend_factor": 5.0,      # minimum bend radius = bend_factor x diameter when not given
++    "service_loop": 10.0,    # % added to the length
++    "pull": 20.0,            # mm the plug is pulled out
++    "max_cells": 400000,     # cubes of the grid at most
++    "resolution": None,      # mm: the cube size (default the wire's radius + clearance)
++    "wall_bonus": 0.15,      # a cube beside a part costs this much less
++    "along_bonus": 0.35,     # a cube near an "along" part
++    "insert": None,          # mm the cable goes into the connector part (default its diameter)
++    "lead": None,            # mm straight out of the connector (default the bend radius + R)
++    "max_seconds": 60.0,     # search time of one cable at most
++}
++ERROR, WARNING, INFO = "error", "warning", "info"
++SEVERITY_JA = {ERROR: "エラー", WARNING: "警告", INFO: "情報"}
++MAX_SAMPLES = 4000000        # surface points at most (the sampling is made coarser beyond)
++
++
++def _np():
++    import numpy
++
++    return numpy
++
++
++def _r(x, nd=2):
++    return None if x is None else round(float(x), nd)
++
++
++def _vec(v):
++    return [_r(v.x, 4), _r(v.y, 4), _r(v.z, 4)]
++
++
++def _v(a):
++    return V(float(a[0]), float(a[1]), float(a[2]))
++
++
++def _label(doc, name):
++    o = doc.getObject(name)
++    return o.Label if o is not None else name
++
++
++def _as():
++    import AssemblySequence
++
++    return AssemblySequence
++
++
++def _dc():
++    import DesignCheck
++
++    return DesignCheck
++
++
++# ------------------------------------------------------------------ input
++def load_spec(src):
++    """The cables of a file (JSON or YAML), JSON text, a dict or a list -> {"cables": [...], ...}"""
++    if isinstance(src, (dict, list)):
++        spec = src
++    else:
++        text = str(src).strip()
++        if text.startswith(("{", "[")):
++            try:
++                spec = json.loads(text)
++            except ValueError as e:
++                raise ValueError("--cables: JSON が読めません: %s" % e) from None
++        else:
++            with open(text, encoding="utf-8") as f:
++                body = f.read()
++            if text.lower().endswith((".yaml", ".yml")):
++                try:
++                    import yaml
++                except ImportError:
++                    raise ValueError("--cables %s: YAML を読むには PyYAML が要ります（JSON なら要りません）" % text) from None
++                spec = yaml.safe_load(body)
++            else:
++                try:
++                    spec = json.loads(body)
++                except ValueError as e:
++                    raise ValueError("--cables %s: JSON が読めません: %s" % (text, e)) from None
++    if isinstance(spec, list):
++        spec = {"cables": spec}
++    if not isinstance(spec, dict) or not isinstance(spec.get("cables"), list) or not spec["cables"]:
++        raise ValueError('--cables: {"cables": [{"name", "from", "to", "diameter"}, ...]} の形で（ケーブルがありません）')
++    return spec
++
++
++def _num(value, what, name, positive=True, zero_ok=False):
++    try:
++        x = float(value)
++    except (TypeError, ValueError):
++        raise ValueError("--cables: %s の %s %r は数で（mm）" % (name, what, value)) from None
++    if positive and (x < 0 or (x == 0 and not zero_ok)):
++        raise ValueError("--cables: %s の %s は 0 より大きく" % (name, what))
++    return x
++
++
++def cable_options(spec, c, index):
++    """The options of one cable with the file's defaults filled in"""
++    if not isinstance(c, dict):
++        raise ValueError("--cables: %d 本目が {\"from\", \"to\", \"diameter\"} の形ではありません" % (index + 1))
++    name = str(c.get("name") or "W%d" % (index + 1))
++
++    def opt(*keys, default=None):
++        for k in keys:
++            if c.get(k) is not None:
++                return c[k]
++        for k in keys:
++            if spec.get(k) is not None:
++                return spec[k]
++        return default
++
++    d = opt("diameter", "bundle_diameter", "bundle")
++    if d is None:
++        raise ValueError("--cables: %s に太さ diameter（mm）がありません" % name)
++    d = _num(d, "diameter", name)
++    bend = opt("min_bend_radius", "bend_radius")
++    bend = _num(bend, "min_bend_radius", name, zero_ok=True) if bend is not None else \
++        float(opt("bend_factor", default=DEFAULTS["bend_factor"])) * d
++    out = {"name": name, "diameter": d, "bend_radius": bend,
++           "clearance": _num(opt("clearance", default=DEFAULTS["clearance"]), "clearance", name, zero_ok=True),
++           "service_loop": _num(opt("service_loop", default=DEFAULTS["service_loop"]), "service_loop", name,
++                                zero_ok=True),
++           "pull": _num(opt("pull", default=DEFAULTS["pull"]), "pull", name, zero_ok=True),
++           "max_cells": int(_num(opt("max_cells", default=DEFAULTS["max_cells"]), "max_cells", name)),
++           "resolution": opt("resolution", "grid"),
++           "wall_bonus": float(opt("wall_bonus", default=DEFAULTS["wall_bonus"])),
++           "along_bonus": float(opt("along_bonus", default=DEFAULTS["along_bonus"])),
++           "insert": opt("insert"), "lead": opt("lead"),
++           "max_seconds": float(opt("max_seconds", default=DEFAULTS["max_seconds"]))}  # fmt: skip
++    if out["resolution"] is not None:
++        out["resolution"] = _num(out["resolution"], "resolution", name)
++    for k in ("wall_bonus", "along_bonus"):
++        if not 0.0 <= out[k] < 0.9:
++            raise ValueError("--cables: %s の %s は 0〜0.9 の間で" % (name, k))
++    out["insert"] = d if out["insert"] is None else _num(out["insert"], "insert", name, zero_ok=True)
++    if out["lead"] is not None:
++        out["lead"] = _num(out["lead"], "lead", name, zero_ok=True)
++    for key in ("from", "to"):
++        if c.get(key) is None:
++            raise ValueError("--cables: %s に %s（つなぐ所）がありません" % (name, key))
++    out["from"], out["to"] = c["from"], c["to"]
++    via = c.get("via") or []
++    try:
++        out["via"] = [_v(p) for p in via]
++    except Exception:
++        raise ValueError("--cables: %s の via は [[x, y, z], ...] で" % name) from None
++    along = c.get("along", c.get("keep_near")) or []
++    out["along"] = [along] if isinstance(along, str) else [str(a) for a in along]
++    return out
++
++
++def _find_part(doc, pattern, shapes, where):
++    exact = [n for n in shapes if doc.getObject(n).Label == pattern or n == pattern]
++    if exact:
++        return doc.getObject(exact[0])
++    found = [n for n in shapes if fnmatch.fnmatchcase(doc.getObject(n).Label, pattern)
++             or fnmatch.fnmatchcase(n, pattern)]  # fmt: skip
++    if not found:
++        raise ValueError("--cables: %s: 部品 %r がありません" % (where, pattern))
++    if len(found) > 1:
++        raise ValueError("--cables: %s: %r に合う部品が %d 個あります（%s）。1 つに絞ってください"
++                         % (where, pattern, len(found), "、".join(doc.getObject(n).Label for n in found[:6])))
++    return doc.getObject(found[0])
++
++
++class End:
++    """One end of a cable: the connector part (or None), the point on its face, the exit direction"""
++
++    def __init__(self):
++        self.obj = None
++        self.face = None       # the point where the wire leaves (model coordinates)
++        self.dir = None        # unit, out of the connector
++        self.auto_dir = False
++        self.plug = None       # (w1, w2, length) given
++        self.pull = None
++        self.spec = None
++
++    def label(self):
++        return self.obj.Label if self.obj is not None else "(%.1f, %.1f, %.1f)" % (self.face.x, self.face.y, self.face.z)
++
++
++def _face_point(shape, center, v):
++    _lo, hi = _as()._extent(shape, v)
++    return center + v * (hi - center.dot(v))
++
++
++def resolve_end(doc, e, where, shapes, default_pull):
++    """An End from the spec of one end (the direction may be left for later: auto_dir)"""
++    AS = _as()
++    if isinstance(e, str):
++        e = {"part": e}
++    elif isinstance(e, (list, tuple)):
++        e = {"point": e}
++    if not isinstance(e, dict):
++        raise ValueError("--cables: %s: {\"part\", \"point\", \"direction\"} か [x, y, z] で" % where)
++    end = End()
++    end.spec = e
++    end.pull = float(e["pull"]) if e.get("pull") is not None else default_pull
++    direction = e.get("direction", e.get("exit"))
++    dvec = None
++    if direction is not None:
++        dvec = AS.parse_direction(direction, "--cables %s" % where)
++        if dvec == "axis":
++            raise ValueError("--cables: %s: 向きは +Z、-X、[x, y, z] で" % where)
++    point = e.get("point")
++    if point is not None:
++        try:
++            point = _v(point)
++        except Exception:
++            raise ValueError("--cables: %s: point は [x, y, z] で" % where) from None
++    plug = e.get("plug")
++    if plug is not None:
++        try:
++            if isinstance(plug, dict):
++                size = plug.get("size") or [plug["width"], plug["height"]]
++                plug = [size[0], size[1], plug.get("length", plug.get("depth"))]
++            end.plug = tuple(float(x) if x is not None else None for x in plug[:3])
++        except Exception:
++            raise ValueError("--cables: %s: plug は [幅, 高さ, 長さ]（mm）で" % where) from None
++    if e.get("part"):
++        end.obj = _find_part(doc, str(e["part"]), shapes, where)
++        shape = shapes[end.obj.Name]
++        pl = end.obj.getGlobalPlacement() if hasattr(end.obj, "getGlobalPlacement") else end.obj.Placement
++        if dvec is not None:
++            dvec = pl.Rotation.multVec(dvec)
++            dvec.normalize()
++        if point is not None:
++            end.face = pl.multVec(point)
++        elif dvec is not None:
++            end.face = _face_point(shape, shape.BoundBox.Center, dvec)
++        end.dir = dvec
++        end.auto_dir = dvec is None
++    else:
++        if point is None:
++            raise ValueError("--cables: %s: part か point が要ります" % where)
++        if dvec is None:
++            raise ValueError("--cables: %s: 点だけの端には向き direction が要ります（例 \"+Z\"）" % where)
++        end.face, end.dir = point, dvec
++    return end
++
++
++# ------------------------------------------------------------------ the grid
++def surface_points(shape, s):
++    """Points on the faces of shape at most about s apart (numpy N x 3)"""
++    np = _np()
++    tol = max(0.02, min(0.5, s * 0.25))
++    try:
++        pts, tris = shape.tessellate(tol)
++    except Exception:
++        pts, tris = [], []
++    if not pts:
++        return np.zeros((0, 3))
++    P = np.array([(p.x, p.y, p.z) for p in pts], dtype=float)
++    if not tris:
++        return P
++    T = np.asarray(tris, dtype=np.int64)
++    A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
++    # the longest edge as the base (B-C), the apex A: rows parallel to the base
++    e = [np.linalg.norm(B - C, axis=1), np.linalg.norm(C - A, axis=1), np.linalg.norm(A - B, axis=1)]
++    which = np.argmax(np.stack(e, axis=1), axis=1)
++    A2 = np.where((which == 0)[:, None], A, np.where((which == 1)[:, None], B, C))
++    B2 = np.where((which == 0)[:, None], B, np.where((which == 1)[:, None], C, A))
++    C2 = np.where((which == 0)[:, None], C, np.where((which == 1)[:, None], A, B))
++    base = np.linalg.norm(C2 - B2, axis=1)
++    area2 = np.linalg.norm(np.cross(B2 - A2, C2 - A2), axis=1)
++    height = np.where(base > 1e-12, area2 / np.maximum(base, 1e-12), 0.0)
++    nr = np.clip(np.ceil(height / s).astype(np.int64), 1, 400)
++    nc = np.clip(np.ceil(base / s).astype(np.int64), 1, 400)
++    out = [P]
++    keys = nr * 1000 + nc
++    for key in np.unique(keys):
++        r, c = int(key // 1000), int(key % 1000)
++        if r <= 1 and c <= 1:
++            continue
++        sel = keys == key
++        t = np.linspace(0.0, 1.0, r + 1)
++        u = np.linspace(0.0, 1.0, c + 1)
++        tt, uu = np.meshgrid(t, u, indexing="ij")
++        tt, uu = tt.ravel(), uu.ravel()
++        # P(t, u) = (1 - t)((1 - u) B + u C) + t A
++        wa = tt
++        wb = (1 - tt) * (1 - uu)
++        wc = (1 - tt) * uu
++        pts = (A2[sel][:, None, :] * wa[None, :, None] + B2[sel][:, None, :] * wb[None, :, None]
++               + C2[sel][:, None, :] * wc[None, :, None])  # fmt: skip
++        out.append(pts.reshape(-1, 3))
++    return np.concatenate(out)
++
++
++class Grid:
++    """Cubes of size h over a box, one blocked layer around it. state: 0 free, 1 blocked (a part
++    within reach), 2 the border"""
++
++    def __init__(self, box, h):
++        np = _np()
++        self.h = float(h)
++        self.o = np.array([box.XMin - h, box.YMin - h, box.ZMin - h])
++        n = np.ceil(np.array([box.XLength, box.YLength, box.ZLength]) / h).astype(int) + 2
++        self.n = tuple(int(max(3, x)) for x in n)
++        self.N = self.n[0] * self.n[1] * self.n[2]
++        self.blocked = np.zeros(self.n, dtype=bool)
++        self.border = np.zeros(self.n, dtype=bool)
++        for ax in range(3):
++            idx = [slice(None)] * 3
++            idx[ax] = 0
++            self.border[tuple(idx)] = True
++            idx[ax] = self.n[ax] - 1
++            self.border[tuple(idx)] = True
++        self._state = None
++        self.reach = 0.0
++
++    @staticmethod
++    def cells_for(box, h):
++        return int(math.prod(int(max(3, math.ceil(L / h) + 2)) for L in (box.XLength, box.YLength, box.ZLength)))
++
++    def cell(self, p):
++        np = _np()
++        return tuple(int(x) for x in np.floor((np.array([p.x, p.y, p.z]) - self.o) / self.h))
++
++    def flat(self, ijk):
++        return (ijk[0] * self.n[1] + ijk[1]) * self.n[2] + ijk[2]
++
++    def unflat(self, f):
++        nz, ny = self.n[2], self.n[1]
++        k = f % nz
++        r = f // nz
++        return (r // ny, r % ny, k)
++
++    def center(self, ijk):
++        return V(*[float(self.o[a] + (ijk[a] + 0.5) * self.h) for a in range(3)])
++
++    def inside(self, ijk):
++        return all(0 <= ijk[a] < self.n[a] for a in range(3))
++
++    def mark(self, pts, reach, target):
++        """target[cube] = True for each cube whose centre is within reach of a point, and each cube
++        a point is in"""
++        np = _np()
++        if len(pts) == 0:
++            return
++        h = self.h
++        q = (pts - self.o) / h
++        base = np.floor(q).astype(np.int64)
++        flat_t = target.reshape(-1)
++        _nx, ny, nz = self.n
++        m = int(math.ceil(reach / h + 0.5))
++        n_arr = np.array(self.n)
++        for di in range(-m, m + 1):
++            for dj in range(-m, m + 1):
++                for dk in range(-m, m + 1):
++                    lb = h * math.sqrt(sum(max(0.0, abs(x) - 0.5) ** 2 for x in (di, dj, dk)))
++                    if lb > reach:
++                        continue
++                    ci = base + np.array([di, dj, dk])
++                    ok = np.all((ci >= 0) & (ci < n_arr), axis=1)
++                    if (di, dj, dk) != (0, 0, 0):
++                        c = (ci + 0.5) * h + self.o
++                        ok &= np.einsum("ij,ij->i", pts - c, pts - c) <= reach * reach
++                    if not ok.any():
++                        continue
++                    sel = ci[ok]
++                    flat_t[(sel[:, 0] * ny + sel[:, 1]) * nz + sel[:, 2]] = True
++        self._state = None
++
++    def state(self):
++        """bytes, one a cube: 0 free, 1 blocked, 2 border"""
++        if self._state is None:
++            np = _np()
++            s = self.blocked.astype(np.uint8)
++            s[self.border] = 2
++            self._state = s.reshape(-1).tobytes()
++        return self._state
++
++    def near(self, mask, cubes=1):
++        """The free cubes within `cubes` cubes (26 neighbours) of mask"""
++        d = mask.copy()
++        for _ in range(cubes):
++            for ax in range(3):
++                e = d.copy()
++                lo = [slice(None)] * 3
++                hi = [slice(None)] * 3
++                lo[ax] = slice(0, -1)
++                hi[ax] = slice(1, None)
++                e[tuple(lo)] |= d[tuple(hi)]
++                e[tuple(hi)] |= d[tuple(lo)]
++                d = e
++        return d & ~self.blocked & ~self.border
++
++    def samples_free(self, pts):
++        """Whether all the points (numpy N x 3) are in free cubes; points out of the grid are not"""
++        np = _np()
++        q = np.floor((pts - self.o) / self.h).astype(np.int64)
++        if (q < 0).any() or (q >= np.array(self.n)).any():
++            return False
++        st = self.blocked | self.border
++        return not st[q[:, 0], q[:, 1], q[:, 2]].any()
++
++    def cubes_of(self, pts):
++        np = _np()
++        q = np.floor((pts - self.o) / self.h).astype(np.int64)
++        q = np.clip(q, 0, np.array(self.n) - 1)
++        return (q[:, 0] * self.n[1] + q[:, 1]) * self.n[2] + q[:, 2]
++
++
++def choose_resolution(box, R, d, max_cells, given=None):
++    """The cube size: given, or the wire's radius + clearance (R), coarser while there would be more
++    cubes than max_cells"""
++    h = float(given) if given else max(0.25, min(R, 2.0 * d))
++    for _ in range(60):
++        if Grid.cells_for(box, h) <= max_cells:
++            break
++        h *= max(1.02, (Grid.cells_for(box, h) / float(max_cells)) ** (1.0 / 3.0))
++    return h
++
++
++# ------------------------------------------------------------------ the search
++def _moves(n, h):
++    sx, sy = n[1] * n[2], n[2]
++    out = []
++    for di in (-1, 0, 1):
++        for dj in (-1, 0, 1):
++            for dk in (-1, 0, 1):
++                if (di, dj, dk) == (0, 0, 0):
++                    continue
++                subs = []
++                for a in ((0, di) if di else (0,)):
++                    for b in ((0, dj) if dj else (0,)):
++                        for c in ((0, dk) if dk else (0,)):
++                            if (a, b, c) not in ((0, 0, 0), (di, dj, dk)):
++                                subs.append(a * sx + b * sy + c)
++                out.append((di * sx + dj * sy + dk, h * math.sqrt(di * di + dj * dj + dk * dk), tuple(subs)))
++    return out
++
++
++def astar(grid, start, goal, factor, deadline, relaxed=None, penalty=40.0):
++    """Cubes (flat) from start to goal, or None. factor: cost a cube (list). relaxed: the depth of
++    each cube in the blocked band (bytes, 1 at its edge .. 4 at a part's face): blocked cubes may be
++    crossed at (1 + penalty x depth²) times the cost. ("timeout", explored) when out of time"""
++    state = grid.state()
++    nz, ny = grid.n[2], grid.n[1]
++    h = grid.h
++    moves = _moves(grid.n, h)
++    gi, gj, gk = grid.unflat(goal)
++    fmin = min(factor) if factor else 1.0
++    hk = h * fmin
++    sqrt = math.sqrt
++
++    def heur(f):
++        k = f % nz
++        r = f // nz
++        j = r % ny
++        i = r // ny
++        return hk * sqrt((i - gi) ** 2 + (j - gj) ** 2 + (k - gk) ** 2)
++
++    g = {start: 0.0}
++    came = {start: -1}
++    closed = bytearray(grid.N)
++    heap = [(heur(start), 0.0, start)]
++    pops = 0
++    push, pop = heapq.heappush, heapq.heappop
++    while heap:
++        _f, gc, cur = pop(heap)
++        if closed[cur]:
++            continue
++        if cur == goal:
++            path = [cur]
++            while came[path[-1]] != -1:
++                path.append(came[path[-1]])
++            path.reverse()
++            return path, pops
++        closed[cur] = 1
++        pops += 1
++        if pops % 20000 == 0 and time.monotonic() > deadline:
++            return "timeout", pops
++        for off, ln, subs in moves:
++            nb = cur + off
++            s = state[nb]
++            if closed[nb] or s == 2:
++                continue
++            if s:
++                if not relaxed:
++                    continue
++                c = ln * (1.0 + penalty * relaxed[nb] * relaxed[nb])
++            else:
++                if not relaxed and subs:
++                    bad = False
++                    for x in subs:
++                        if state[cur + x]:
++                            bad = True
++                            break
++                    if bad:
++                        continue
++                c = ln * factor[nb]
++            ng = gc + c
++            if ng < g.get(nb, 1e300):
++                g[nb] = ng
++                came[nb] = cur
++                push(heap, (ng + heur(nb), ng, nb))
++    return None, pops
++
++
++def _free_near(grid, ijk, cubes=3):
++    """The nearest free cube to ijk within `cubes` cubes, or None"""
++    best = None
++    for di in range(-cubes, cubes + 1):
++        for dj in range(-cubes, cubes + 1):
++            for dk in range(-cubes, cubes + 1):
++                c = (ijk[0] + di, ijk[1] + dj, ijk[2] + dk)
++                if not grid.inside(c) or grid.blocked[c] or grid.border[c]:
++                    continue
++                d = di * di + dj * dj + dk * dk
++                if best is None or d < best[0]:
++                    best = (d, c)
++    return best[1] if best else None
++
++
++# ------------------------------------------------------------------ smoothing
++class _Cost:
++    """The cost of a straight line on the grid (length x the cubes' factor), None through a blocked
++    cube"""
++
++    def __init__(self, grid, factor_np):
++        self.grid = grid
++        self.factor = factor_np.reshape(-1)
++        np = _np()
++        self.st = (grid.blocked | grid.border).reshape(-1)
++        self.np = np
++
++    def line(self, p, q):
++        np = self.np
++        L = float(np.linalg.norm(q - p))
++        n = max(2, int(math.ceil(L / (self.grid.h * 0.25))) + 1)
++        t = np.linspace(0.0, 1.0, n)[:, None]
++        pts = p[None, :] + (q - p)[None, :] * t
++        if not self.grid.samples_free(pts):
++            return None
++        cubes = self.grid.cubes_of(pts)
++        return L * float(self.factor[cubes].mean())
++
++
++def shortcut(points, cost, passes=2):
++    """Corners cut: a straight line from a point to a later one where it stays in free cubes and
++    costs no more (2 % leeway) than the way it replaces"""
++    np = _np()
++    pts = [np.asarray(p, dtype=float) for p in points]
++    for _ in range(passes):
++        if len(pts) <= 2:
++            break
++        seg = []
++        for a, b in zip(pts, pts[1:]):
++            c = cost.line(a, b)
++            seg.append(c if c is not None else float(np.linalg.norm(b - a)) * 1.0)
++        cum = [0.0]
++        for c in seg:
++            cum.append(cum[-1] + c)
++        out = [pts[0]]
++        i = 0
++        n = len(pts)
++        while i < n - 1:
++            best = i + 1
++            misses = 0
++            for j in range(i + 2, n):
++                c = cost.line(pts[i], pts[j])
++                if c is not None and c <= (cum[j] - cum[i]) * 1.02 + 1e-9:
++                    best = j
++                    misses = 0
++                else:
++                    misses += 1
++                    if misses > 12:
++                        break
++            out.append(pts[best])
++            i = best
++        pts = out
++    return pts
++
++
++def _unit(v):
++    np = _np()
++    L = float(np.linalg.norm(v))
++    return v / L if L > 1e-12 else v * 0.0, L
++
++
++def fillets(points, R, first_avail, last_avail):
++    """Each inner corner rounded: [{"i", "theta", "t", "r", "T1", "T2", "M", "b"}], r the radius it
++    got (less than R when the segments are too short), None for a straight corner"""
++    np = _np()
++    n = len(points)
++    segs = [_unit(points[k + 1] - points[k]) for k in range(n - 1)]
++    avail = [L for _u, L in segs]
++    if avail:
++        avail[0] = min(avail[0], first_avail)
++        avail[-1] = min(avail[-1], last_avail)
++    want = [0.0] * n
++    theta = [0.0] * n
++    for i in range(1, n - 1):
++        u, w = segs[i - 1][0], segs[i][0]
++        cosang = max(-1.0, min(1.0, float(np.dot(u, w))))
++        th = math.acos(cosang)
++        theta[i] = th
++        if th > 1e-3:
++            want[i] = R * math.tan(min(th, math.pi - 1e-6) / 2.0)
++    out = []
++    for i in range(1, n - 1):
++        if theta[i] <= 1e-3:
++            out.append(None)
++            continue
++        got = want[i]
++        for k, other in ((i - 1, i - 1), (i, i + 1)):
++            t_other = want[other] if 1 <= other <= n - 2 else 0.0
++            if want[i] + t_other > avail[k]:
++                got = min(got, avail[k] * want[i] / (want[i] + t_other))
++        u, w = segs[i - 1][0], segs[i][0]
++        half = theta[i] / 2.0
++        r = got / math.tan(half) if half > 1e-9 else 0.0
++        P = points[i]
++        b, _ = _unit(w - u)  # into the bend
++        T1, T2 = P - u * got, P + w * got
++        C = P + b * (r / math.cos(half))
++        M = C - b * r
++        out.append({"i": i, "theta": theta[i], "t": got, "r": r, "T1": T1, "T2": T2, "M": M, "C": C, "b": b})
++    return out
++
++
++def _arc_points(f, n=12):
++    np = _np()
++    # on the circle in the plane of T1, T2, C
++    C, r = f["C"], f["r"]
++    a, _ = _unit(f["T1"] - C)
++    c2, _ = _unit(f["T2"] - C)
++    ang = math.acos(max(-1.0, min(1.0, float(np.dot(a, c2)))))
++    perp, _ = _unit(c2 - a * float(np.dot(c2, a)))
++    return np.array([C + (a * math.cos(ang * k / n) + perp * math.sin(ang * k / n)) * r for k in range(n + 1)])
++
++
++def round_corners(points, R, first_avail, last_avail, grid, fixed, outward):
++    """Fillets, with a corner moved outward (along its bisector; a lead's end further along the
++    lead; a via not at all) while its two lines stay free: one whose arc would cross a blocked cube,
++    and a lead's end whose radius is short (a longer lead gives the bend room). Returns (points,
++    fillets, corners whose arc still crosses a blocked cube)"""
++    np = _np()
++    pts = [np.asarray(p, dtype=float) for p in points]
++    free = _Cost(grid, np.ones(grid.n))
++    step = grid.h * 0.5
++    touching = []
++    for _round in range(4 * len(pts) + 4):
++        n = len(pts)
++        fl = fillets(pts, R, first_avail, last_avail)
++        hit = {f["i"] for f in fl if f is not None and f["r"] > 1e-6 and not grid.samples_free(_arc_points(f))}
++        short = {f["i"] for f in fl if f is not None and f["i"] in outward and f["r"] < R - 1e-6}
++        todo = [f for f in fl if f is not None and (f["i"] in hit or f["i"] in short)]
++        if not todo:
++            return pts, fl, []
++        moved = False
++        touching = []
++        for f in todo:
++            i = f["i"]
++            if i in fixed and i not in outward:
++                touching.append(i)
++                continue
++            dirv = outward.get(i)
++            if dirv is None:
++                dirv = -f["b"]
++            best = None
++            for k in range(1, 21 if i in outward else 11):
++                cand = pts[i] + dirv * (k * step)
++                if not grid.samples_free(cand[None, :]):
++                    if i in outward:
++                        break
++                    continue
++                if (i != 1 and free.line(pts[i - 1], cand) is None) or (i != n - 2 and free.line(cand, pts[i + 1]) is None):
++                    continue
++                trial = pts[:i] + [cand] + pts[i + 1:]
++                fa = first_avail + (k * step if i == 1 else 0.0)
++                la = last_avail + (k * step if i == n - 2 else 0.0)
++                fi = fillets(trial, R, fa, la)[i - 1]
++                if fi is not None and fi["r"] > 1e-6 and not grid.samples_free(_arc_points(fi)):
++                    continue
++                r_new = fi["r"] if fi is not None else R
++                if i in hit or r_new > f["r"] + 1e-6:
++                    if best is None or r_new > best[0] + 1e-6:
++                        best = (r_new, trial, fa, la)
++                    if i in hit or r_new >= R - 1e-6:
++                        break
++            if best is None:
++                if i in hit:
++                    touching.append(i)
++                continue
++            _r_new, pts, first_avail, last_avail = best
++            moved = True
++            break  # the fillets again from the moved line
++        if not moved:
++            break
++    fl = fillets(pts, R, first_avail, last_avail)
++    return pts, fl, touching
++
++
++def _meet(a0, a1, b0, b1, tol):
++    """Where the line a0-a1 (on beyond a1) and the line b0-b1 (before b0) meet, or None"""
++    np = _np()
++    u, lu = _unit(a1 - a0)
++    w, lw = _unit(b1 - b0)
++    if lu < 1e-9 or lw < 1e-9:
++        return None
++    r = a0 - b0
++    b = float(np.dot(u, w))
++    den = 1.0 - b * b
++    if den < 1e-9:
++        return None
++    d, e = float(np.dot(u, r)), float(np.dot(w, r))
++    s = (b * e - d) / den
++    t = (e - b * d) / den
++    pa, pb = a0 + u * s, b0 + w * t
++    if float(np.linalg.norm(pa - pb)) > tol or s <= lu * 0.5 or t >= lw * 0.5:
++        return None
++    return (pa + pb) * 0.5
++
++
++def _score(pts, R, first_avail, last_avail):
++    fl = fillets(pts, R, first_avail, last_avail)
++    ratio = min([min(1.0, f["r"] / R) for f in fl if f is not None] or [1.0]) if R > 0 else 1.0
++    length = sum(float(_np().linalg.norm(b - a)) for a, b in zip(pts, pts[1:]))
++    return (round(ratio, 6), -length)
++
++
++def merge_corners(pts, R, first_avail, last_avail, grid, fixed):
++    """Corners too close together for the bend radius: one of them left out, or the two made one
++    where their outer lines meet, while the lines stay in free cubes"""
++    np = _np()
++    free = _Cost(grid, np.ones(grid.n))
++    pts = list(pts)
++
++    def is_fixed(p):
++        return tuple(np.round(p, 9)) in fixed
++
++    def lines_free(c):
++        return all(free.line(c[k], c[k + 1]) is not None for k in range(1, len(c) - 2))
++
++    for _round in range(60):
++        cur = _score(pts, R, first_avail, last_avail)
++        if cur[0] >= 1.0:
++            break
++        best = None
++        fl = fillets(pts, R, first_avail, last_avail)
++        for f in fl:
++            if f is None or f["r"] >= R - 1e-6:
++                continue
++            i = f["i"]
++            cands = []
++            for j in (i - 1, i, i + 1):
++                if 1 <= j <= len(pts) - 2 and not is_fixed(pts[j]):
++                    cands.append(pts[:j] + pts[j + 1:])
++            for lo in (i - 1, i):
++                hi = lo + 1
++                if lo < 1 or hi > len(pts) - 2 or is_fixed(pts[lo]) or is_fixed(pts[hi]):
++                    continue
++                X = _meet(pts[lo - 1], pts[lo], pts[hi], pts[hi + 1], grid.h)
++                if X is not None:
++                    cands.append(pts[:lo] + [X] + pts[hi + 1:])
++            for c in cands:
++                if not lines_free(c):
++                    continue
++                sc = _score(c, R, first_avail, last_avail)
++                if sc > cur and (best is None or sc > best[0]):
++                    best = (sc, c)
++        if best is None:
++            break
++        pts = best[1]
++    return pts
++
++
++def split_vias(pts, R, grid, vias):
++    """A via is on a straight piece of the line: its corner made two, a short way before and after
++    it along the mean direction, the via in line between them (the rounding would cut the corner
++    past the via)"""
++    np = _np()
++    free = _Cost(grid, np.ones(grid.n))
++    out = list(pts)
++    for v in vias:
++        for i in range(1, len(out) - 1):
++            if float(np.linalg.norm(out[i] - v)) > 1e-6:
++                continue
++            u, _ = _unit(out[i] - out[i - 1])
++            w, _ = _unit(out[i + 1] - out[i])
++            tau, lt = _unit(u + w)
++            if lt < 1e-9:
++                break
++            theta = math.acos(max(-1.0, min(1.0, float(np.dot(u, w)))))
++            s0 = max(grid.h, R * math.tan(theta / 4.0) * 1.05)
++            for s in (s0, s0 * 0.6, s0 * 0.3):
++                A, B = out[i] - tau * s, out[i] + tau * s
++                if all(free.line(p, q) is not None for p, q in ((out[i - 1], A), (A, B), (B, out[i + 1]))):
++                    out = out[:i] + [A, out[i], B] + out[i + 1:]  # the via stays, in line
++                    break
++            break
++    return out
++
++
++def build_wire(points, fl):
++    """The centre line: lines and arcs"""
++    edges = []
++    cur = points[0]
++
++    def line(a, b):
++        if float(_np().linalg.norm(b - a)) > 1e-6:
++            edges.append(Part.LineSegment(_v(a), _v(b)).toShape())
++
++    for f in fl:
++        if f is None:
++            continue
++        if f["r"] <= 1e-6 or f["t"] <= 1e-6:
++            line(cur, points[f["i"]])
++            cur = points[f["i"]]
++            continue
++        line(cur, f["T1"])
++        edges.append(Part.Arc(_v(f["T1"]), _v(f["M"]), _v(f["T2"])).toShape())
++        cur = f["T2"]
++    line(cur, points[-1])
++    return Part.Wire(edges)
++
++
++def make_tube(wire, r):
++    """A circle of radius r swept along the wire (a solid)"""
++    edges = wire.OrderedEdges
++    e0 = edges[0]
++    p0 = e0.valueAt(e0.FirstParameter)
++    t0 = e0.tangentAt(e0.FirstParameter)
++    expect = math.pi * r * r * wire.Length
++    tries = []
++    for frenet in (False, True):
++        try:
++            prof = Part.Wire([Part.makeCircle(r, p0, t0)])
++            s = wire.makePipeShell([prof], True, frenet)
++            tries.append(s)
++        except Exception:
++            continue
++    for s in tries:
++        try:
++            if s.isValid() and s.Solids and abs(abs(s.Volume) - expect) <= 0.03 * expect:
++                return s
++        except Exception:
++            pass
++    # one sweep an edge
++    parts = []
++    for e in edges:
++        p = e.valueAt(e.FirstParameter)
++        t = e.tangentAt(e.FirstParameter)
++        prof = Part.Wire([Part.makeCircle(r, p, t)])
++        parts.append(Part.Wire([e]).makePipeShell([prof], True, False))
++    return Part.makeCompound(parts)
++
++
++# ------------------------------------------------------------------ the route of one cable
++class Result:
++    def __init__(self):
++        self.report = None
++        self.cables = []
++        self.objects = []
++
++
++def _issue(level, code, text, **kw):
++    out = {"severity": level, "code": code, "message": text}
++    out.update(kw)
++    return out
++
++
++def _dist(a, b):
++    try:
++        return a.distToShape(b)[0]
++    except Exception:
++        return None
++
++
++def _box_gap(p, q):
++    dx = max(0.0, p.XMin - q.XMax, q.XMin - p.XMax)
++    dy = max(0.0, p.YMin - q.YMax, q.YMin - p.YMax)
++    dz = max(0.0, p.ZMin - q.ZMax, q.ZMin - p.ZMax)
++    return math.sqrt(dx * dx + dy * dy + dz * dz)
++
++
++def _lead_hits(e, face, v, lead, within, obstacles):
++    """The parts (names) closer than `within` to the straight lead out of the connector"""
++    seg = Part.LineSegment(face + v * 1e-3, face + v * lead).toShape()
++    out = []
++    for n, s in obstacles.items():
++        if e.obj is not None and n == e.obj.Name:
++            continue
++        if _box_gap(seg.BoundBox, s.BoundBox) > within:
++            continue
++        d = _dist(seg, s)
++        if d is not None and d < within:
++            out.append(n)
++    return out
++
++
++def _auto_direction(end, shape, grid, R, lead, obstacles):
++    """The side of the connector's box with the most room straight out of it: the lead clear of
++    the other parts, then the most free cubes beyond it (counted up to 30)"""
++    best = None
++    c = shape.BoundBox.Center
++    for v in (V(0, 0, 1), V(1, 0, 0), V(-1, 0, 0), V(0, 1, 0), V(0, -1, 0), V(0, 0, -1)):
++        face = end.face if end.face is not None else _face_point(shape, c, v)
++        if _lead_hits(end, face, v, lead, R, obstacles):
++            score = -1
++        else:
++            score = 0
++            while score < 30:
++                ijk = grid.cell(face + v * (lead + score * grid.h))
++                if not grid.inside(ijk) or grid.border[ijk] or grid.blocked[ijk]:
++                    break
++                score += 1
++        if best is None or score > best[0]:
++            best = (score, v, face)
++    end.dir, end.face = best[1], best[2]
++
++
++def _bottleneck(doc, grid, start, goal, factor, shapes, R, Rg, deadline):
++    """Where the way is closed: a search that may cross blocked cubes; the stretches it crosses,
++    the parts there and how much room there is"""
++    np = _np()
++    depth = np.zeros(grid.n, dtype=np.uint8)
++    for frac in (1.0, 0.75, 0.5, 0.25):
++        m = np.zeros(grid.n, dtype=bool)
++        for pts in grid.samples.values():
++            grid.mark(pts, max(Rg * frac, 1e-3), m)
++        depth += m
++    depth[~grid.blocked] = 0
++    path, _n = astar(grid, start, goal, factor, deadline + 30.0, relaxed=depth.reshape(-1).tobytes())
++    if not path or path == "timeout":
++        return []
++    runs, cur = [], []
++    for f in path:
++        if grid.blocked[grid.unflat(f)]:
++            cur.append(f)
++        elif cur:
++            runs.append(cur)
++            cur = []
++    if cur:
++        runs.append(cur)
++    out = []
++    for run in runs[:4]:
++        pts = [grid.center(grid.unflat(f)) for f in run]
++        best = None
++        for p in pts:
++            v = Part.Vertex(p)
++            near = []
++            for n, s in shapes.items():
++                bb = s.BoundBox
++                if _box_gap(bb, App.BoundBox(p, p)) > Rg + grid.h:
++                    continue
++                d = _dist(v, s)
++                if d is not None and d < Rg + grid.h:
++                    near.append((d, n))
++            room = min(d for d, _n in near) if near else Rg
++            if best is None or room < best[0]:  # the narrowest point of the stretch
++                best = (room, p, near)
++        room, p, near = best
++        lo = V(min(q.x for q in pts), min(q.y for q in pts), min(q.z for q in pts))
++        hi = V(max(q.x for q in pts), max(q.y for q in pts), max(q.z for q in pts))
++        names = sorted({n for _d, n in near}, key=lambda n: _label(doc, n))
++        out.append({"at": _vec(p), "box": _vec(lo) + _vec(hi), "room": _r(room),
++                    "needed": _r(R), "closed": room < 0.05,
++                    "parts": [{"name": n, "label": _label(doc, n)} for n in names]})  # fmt: skip
++    return out
++
++
++def route_cable(doc, co, shapes, cable_names, grids, progress=None):
++    """Route one cable (cable_options). Returns its report dict and the tube (or None)"""
++    np = _np()
++    t0 = time.monotonic()
++    name = co["name"]
++    d = co["diameter"]
++    r = d / 2.0
++    R = r + co["clearance"]
++    rep = {"name": name, "object": None, "diameter": _r(d), "min_bend_radius_wanted": _r(co["bend_radius"]),
++           "clearance_wanted": _r(co["clearance"]), "issues": [], "found": False}  # fmt: skip
++    issues = rep["issues"]
++    a = resolve_end(doc, co["from"], "%s の from" % name, shapes, co["pull"])
++    b = resolve_end(doc, co["to"], "%s の to" % name, shapes, co["pull"])
++    obstacles = {n: s for n, s in shapes.items() if n not in cable_names}
++    # the grid's box: the parts, the ends and the vias
++    box = App.BoundBox()
++    for s in obstacles.values():
++        box.add(s.BoundBox)
++    for e in (a, b):
++        sh = obstacles.get(e.obj.Name) if e.obj is not None else None
++        if e.face is not None:
++            box.add(e.face)
++        if sh is not None:
++            box.add(sh.BoundBox)
++    for p in co["via"]:
++        box.add(p)
++    lead0 = co["lead"] if co["lead"] is not None else co["bend_radius"] + R
++    h = choose_resolution(box, R, d, co["max_cells"], co["resolution"])
++    Rg = R + 0.87 * h
++    lead = max(lead0, Rg + 1.5 * h)
++    box.enlarge(Rg + lead + 2 * h)
++    h = choose_resolution(box, R, d, co["max_cells"], co["resolution"])
++    Rg = R + 0.87 * h  # a point anywhere in a free cube is R from the parts
++    lead = max(lead0, Rg + 1.5 * h)
++    key = (round(h, 6), round(Rg, 6), tuple(sorted(obstacles)), tuple(round(x, 3) for x in
++           (box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax)))  # fmt: skip
++    tg = time.monotonic()
++    grid = grids.get(key)
++    if grid is None:
++        grid = Grid(box, h)
++        samples = {}
++        s = min(h, R) * 0.5
++        for n, sh in obstacles.items():
++            pts = surface_points(sh, s)
++            if len(pts) > MAX_SAMPLES:
++                pts = surface_points(sh, s * math.sqrt(len(pts) / float(MAX_SAMPLES)))
++            grid.mark(pts, Rg + s * 0.5, grid.blocked)
++            samples[n] = pts
++        grid.reach = Rg
++        grid.samples = samples
++        grids[key] = grid
++    grid_seconds = time.monotonic() - tg
++    rep["grid"] = {"cube": _r(h, 3), "cubes": grid.N, "size": list(grid.n), "reach": _r(Rg, 3),
++                   "blocked": int(grid.blocked.sum()), "seconds": _r(grid_seconds, 2)}  # fmt: skip
++    if h > 1.5 * R:
++        issues.append(_issue(INFO, "coarse", "格子が粗い（%.1f mm。線の半径＋すき間は %.1f mm）: 細いすき間は通れないと出ることがあります。"
++                             "max_cells を増やすか resolution で細かく" % (h, R)))
++    for e, which in ((a, "from"), (b, "to")):
++        if e.auto_dir:
++            _auto_direction(e, obstacles[e.obj.Name], grid, R, lead, obstacles)
++            issues.append(_issue(INFO, "auto_direction", "%s（%s）の出る向きは %s（いちばん空いている側）"
++                                 % (which, e.label(), _as_dir_text(e.dir)), end=which))  # fmt: skip
++    rep["from"] = _end_report(a)
++    rep["to"] = _end_report(b)
++    rep["_ends"] = (a, b)
++    # the factor of each cube: beside a part a little cheaper, near an "along" part cheaper still
++    factor = np.ones(grid.n, dtype=float)
++    if co["wall_bonus"] > 0:
++        factor[grid.near(grid.blocked, 1)] = 1.0 - co["wall_bonus"]
++    along_names = []
++    if co["along"]:
++        mask = np.zeros(grid.n, dtype=bool)
++        for pat in co["along"]:
++            hit = [n for n in obstacles if fnmatch.fnmatchcase(doc.getObject(n).Label, pat) or fnmatch.fnmatchcase(n, pat)]
++            if not hit:
++                issues.append(_issue(WARNING, "along_missing", "along: %r に合う部品がありません" % pat))
++            along_names += hit
++        for n in along_names:
++            pts = surface_points(obstacles[n], min(h, R) * 0.5)
++            grid.mark(pts, Rg + 2.0 * h, mask)
++        factor[mask & ~grid.blocked & ~grid.border] = 1.0 - co["along_bonus"]
++    fac_list = factor.reshape(-1).tolist()
++    cost = _Cost(grid, factor)
++    # the points the route goes through: the ends' leads, the vias
++    stubs = []
++    for e, which in ((a, "from"), (b, "to")):
++        p = e.face + e.dir * lead
++        hit = _lead_hits(e, e.face, e.dir, lead, r, obstacles)
++        if hit:
++            issues.append(_issue(ERROR, "exit_blocked", "%s（%s）の出口: %s へまっすぐ %.1f mm 出す所に %s があります（向き direction か "
++                                 "lead を変えてください）" % (which, e.label(), _as_dir_text(e.dir), lead,
++                                                       "、".join(_label(doc, n) for n in hit)), end=which,
++                                 parts=[_label(doc, n) for n in hit]))  # fmt: skip
++            stubs.append(None)
++            continue
++        ijk = grid.cell(p)
++        if not grid.inside(ijk) or grid.blocked[ijk] or grid.border[ijk]:
++            c = _free_near(grid, ijk, 3) if grid.inside(ijk) else None
++            if c is None:
++                issues.append(_issue(ERROR, "exit_blocked", "%s（%s）の出口の前が塞がっています（%s へ %.1f mm の所）"
++                                     % (which, e.label(), _as_dir_text(e.dir), lead), end=which))  # fmt: skip
++                stubs.append(None)
++                continue
++            issues.append(_issue(WARNING, "exit_narrow", "%s（%s）の出口の前が狭く、少しずらした所から引いています"
++                                 % (which, e.label()), end=which))  # fmt: skip
++            p = grid.center(c)
++        stubs.append(p)
++    if None in stubs:
++        rep["seconds"] = _r(time.monotonic() - t0)
++        return rep, None
++    stops = [stubs[0]] + list(co["via"]) + [stubs[1]]
++    for k, p in enumerate(co["via"]):
++        ijk = grid.cell(p)
++        if not grid.inside(ijk) or grid.blocked[ijk] or grid.border[ijk]:
++            issues.append(_issue(ERROR, "via_blocked", "via %d (%.1f, %.1f, %.1f) は部品に近すぎて通れません"
++                                 % (k + 1, p.x, p.y, p.z)))  # fmt: skip
++            rep["seconds"] = _r(time.monotonic() - t0)
++            return rep, None
++    deadline = time.monotonic() + co["max_seconds"]
++    ta = time.monotonic()
++    legs = []
++    explored = 0
++    for k in range(len(stops) - 1):
++        ci, cj = grid.cell(stops[k]), grid.cell(stops[k + 1])
++        si, gj = grid.flat(ci), grid.flat(cj)
++        path, n = astar(grid, si, gj, fac_list, deadline)
++        explored += n
++        if path == "timeout":
++            issues.append(_issue(ERROR, "timeout", "時間切れ（%.0f 秒）: 経路を探しきれませんでした。max_seconds を延ばすか、"
++                                 "resolution を粗く" % co["max_seconds"]))  # fmt: skip
++            rep["seconds"] = _r(time.monotonic() - t0)
++            return rep, None
++        if path is None:
++            where = _bottleneck(doc, grid, si, gj, fac_list, obstacles, R, Rg, deadline)
++            rep["bottleneck"] = where
++            text = "経路がありません（%s から %s へ）" % (("from" if k == 0 else "via %d" % k),
++                                                ("to" if k == len(stops) - 2 else "via %d" % (k + 1)))
++            for w in where:
++                names = "、".join(p["label"] for p in w["parts"]) or "（部品の外側）"
++                if w["closed"]:
++                    text += "。(%.0f, %.0f, %.0f) 付近が閉じている: %s" % (w["at"][0], w["at"][1], w["at"][2], names)
++                elif w["room"] < R:
++                    text += "。(%.0f, %.0f, %.0f) 付近は部品まで %.1f mm しかない（線の半径＋すき間 %.1f mm が要る）: %s" % (
++                        w["at"][0], w["at"][1], w["at"][2], w["room"], R, names)
++                else:
++                    text += ("。(%.0f, %.0f, %.0f) 付近は部品まで %.1f mm（線の半径＋すき間 %.1f mm は足りるが、格子 %.1f mm の"
++                             "粗さで通れないと見た。resolution を小さくして試してください）: %s") % (
++                        w["at"][0], w["at"][1], w["at"][2], w["room"], R, h, names)
++            issues.append(_issue(ERROR, "no_path", text, bottleneck=where))
++            rep["seconds"] = _r(time.monotonic() - t0)
++            rep["search"] = {"explored": explored, "seconds": _r(time.monotonic() - ta, 2)}
++            return rep, None
++        pts = [np.array([stops[k].x, stops[k].y, stops[k].z])]
++        pts += [np.array(tuple(grid.center(grid.unflat(f)))) for f in path[1:-1]]
++        pts.append(np.array([stops[k + 1].x, stops[k + 1].y, stops[k + 1].z]))
++        legs.append(shortcut(pts, cost))
++    search_seconds = time.monotonic() - ta
++    # the whole line: inside the connector, its face, the lead, the legs, back the other way
++    pin_a = a.face - a.dir * (co["insert"] if a.obj is not None else 0.0)
++    pin_b = b.face - b.dir * (co["insert"] if b.obj is not None else 0.0)
++    pts = [np.array(tuple(pin_a))]
++    for leg in legs:
++        pts += leg if not len(pts) > 1 else leg[1:]
++    pts.append(np.array(tuple(pin_b)))
++    # drop points on a straight line (the lead and the first point of the leg are in line)
++    pts = _straighten(pts)
++    vias = [np.array(tuple(p)) for p in co["via"]]
++    fixed = {tuple(np.round(p, 9)) for p in [pts[1], pts[-2]] + vias}
++    # straight out of the face by the radius and the clearance at least before the bend, so that
++    # the bend does not graze the connector's own edge
++    first_avail = max(0.0, float(np.linalg.norm(pts[1] - np.array(tuple(a.face)))) - R)
++    last_avail = max(0.0, float(np.linalg.norm(pts[-2] - np.array(tuple(b.face)))) - R)
++    pts = merge_corners(pts, co["bend_radius"], first_avail, last_avail, grid, fixed)
++    pts = split_vias(pts, co["bend_radius"], grid, vias)
++    n = len(pts)
++    fixed_idx = {i for i, p in enumerate(pts) if i in (1, n - 2) or tuple(np.round(p, 9)) in fixed}
++    for v in vias:  # the two corners a via was made into stay where they are
++        for i in range(1, n - 1):
++            if float(np.linalg.norm(pts[i] - v)) < 1e-6:
++                fixed_idx |= {i - 1, i, i + 1} - {0, n - 1}
++    outward = {1: np.array(tuple(a.dir)), n - 2: np.array(tuple(b.dir))}
++    pts, fl, _touching = round_corners(pts, co["bend_radius"], first_avail, last_avail, grid, fixed_idx, outward)
++    wire = build_wire(pts, fl)
++    total = wire.Length
++    inside = (co["insert"] if a.obj is not None else 0.0) + (co["insert"] if b.obj is not None else 0.0)
++    length = total - inside
++    radii = [f["r"] for f in fl if f is not None]
++    corners = []
++    for f in fl:
++        if f is None:
++            continue
++        ok = f["r"] >= co["bend_radius"] - 1e-6
++        corners.append({"at": [_r(x) for x in pts[f["i"]]], "turn": _r(math.degrees(f["theta"]), 1),
++                        "radius": _r(f["r"]), "ok": ok})  # fmt: skip
++        if not ok:
++            issues.append(_issue(WARNING, "bend_radius", "(%.0f, %.0f, %.0f) の曲がり %.0f° は半径 %.1f mm までしか取れません"
++                                 "（指定 %.1f mm 以上。前後の直線が短い）" % (pts[f["i"]][0], pts[f["i"]][1], pts[f["i"]][2],
++                                 math.degrees(f["theta"]), f["r"], co["bend_radius"]), at=corners[-1]["at"]))  # fmt: skip
++    # a corner whose arc stays near a part (touching) is measured by the exact check below
++    rep.update({"found": True, "length": _r(length, 1), "service_loop": _r(co["service_loop"], 1),
++                "length_with_loop": _r(length * (1.0 + co["service_loop"] / 100.0), 1),
++                "inside_connectors": _r(inside, 1),
++                "min_bend_radius": _r(min(radii)) if radii else None, "corners": corners,
++                "lead": _r(lead), "points": [[_r(x) for x in p] for p in pts]})  # fmt: skip
++    # the exact check: the centre line against each part
++    # from face to face: the part inside the connectors left out (it is in its connector on purpose)
++    edges = _outside(wire.OrderedEdges, a.face, b.face)
++    wire_out = Part.Wire(edges)
++    own = {e.obj.Name: idx for e, idx in ((a, 0), (b, len(edges) - 1)) if e.obj is not None}
++    lead_a = Part.Wire(edges[1:]) if len(edges) > 1 else None
++    lead_b = Part.Wire(edges[:-1]) if len(edges) > 1 else None
++    nearest = None
++    close = []
++    for n2, s in obstacles.items():
++        if _box_gap(wire.BoundBox, s.BoundBox) > R + 1.0:
++            continue
++        if n2 in own:
++            w = lead_a if own[n2] == 0 else lead_b
++            if a.obj is not None and b.obj is not None and a.obj.Name == b.obj.Name:
++                w = Part.Wire(edges[1:-1]) if len(edges) > 2 else None
++            if w is None:
++                continue
++        else:
++            w = wire_out
++        if _box_gap(w.BoundBox, s.BoundBox) > R + 1.0:
++            continue
++        dd = _dist(w, s)
++        if dd is None:
++            continue
++        gap = dd - r
++        if nearest is None or gap < nearest[0]:
++            nearest = (gap, n2)
++        if gap < co["clearance"] - 0.05:
++            close.append((gap, n2))
++    if nearest is not None:
++        rep["min_clearance"] = {"mm": _r(nearest[0]), "part": _label(doc, nearest[1])}
++    for gap, n2 in sorted(close):
++        if gap < -1e-3:
++            issues.append(_issue(ERROR, "overlap", "ケーブルが %s に食い込みます（%.2f mm）" % (_label(doc, n2), -gap),
++                                 part=_label(doc, n2)))  # fmt: skip
++        else:
++            issues.append(_issue(WARNING, "clearance", "%s とのすき間 %.2f mm（指定 %.1f mm）" % (_label(doc, n2), gap,
++                                                                                    co["clearance"]),
++                                 part=_label(doc, n2)))  # fmt: skip
++    tube = None
++    try:
++        tube = make_tube(wire, r)
++    except Exception as e:
++        issues.append(_issue(ERROR, "tube", "管の形を作れませんでした: %s" % e))
++    rep["search"] = {"explored": explored, "seconds": _r(search_seconds, 2)}
++    rep["seconds"] = _r(time.monotonic() - t0, 2)
++    rep["_wire"] = wire
++    rep["_pin"] = (pin_a, pin_b)
++    return rep, tube
++
++
++def _outside(edges, face_a, face_b):
++    """The edges of the centre line from face_a to face_b (the first and the last line cut at the
++    connector faces)"""
++    edges = list(edges)
++
++    def cut(e, p, at_start):
++        a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
++        if not isinstance(e.Curve, (Part.Line, Part.LineSegment)):
++            return e
++        q, other = (p, b) if at_start else (a, p)
++        return Part.LineSegment(q, other).toShape() if (other - q).Length > 1e-6 else None
++
++    if len(edges) == 1:
++        e = edges[0]
++        return [Part.LineSegment(face_a, face_b).toShape()] if isinstance(e.Curve, (Part.Line, Part.LineSegment)) else edges
++    first = cut(edges[0], face_a, True)
++    last = cut(edges[-1], face_b, False)
++    return ([first] if first else []) + edges[1:-1] + ([last] if last else [])
++
++
++def _straighten(pts):
++    np = _np()
++    out = [pts[0]]
++    for i in range(1, len(pts) - 1):
++        u, lu = _unit(pts[i] - out[-1])
++        w, lw = _unit(pts[i + 1] - pts[i])
++        if lu < 1e-9:
++            continue
++        if lw > 1e-9 and float(np.dot(u, w)) > 1.0 - 1e-9:
++            continue
++        out.append(pts[i])
++    out.append(pts[-1])
++    return out
++
++
++def _as_dir_text(v):
++    for name, a in (("+X", (1, 0, 0)), ("-X", (-1, 0, 0)), ("+Y", (0, 1, 0)), ("-Y", (0, -1, 0)),
++                    ("+Z", (0, 0, 1)), ("-Z", (0, 0, -1))):  # fmt: skip
++        if (v - V(*a)).Length < 1e-6:
++            return name
++    return "(%.2f, %.2f, %.2f)" % (v.x, v.y, v.z)
++
++
++def _end_report(e):
++    out = {"point": _vec(e.face), "direction": _vec(e.dir), "direction_text": _as_dir_text(e.dir)}
++    if e.obj is not None:
++        out["part"] = e.obj.Label
++        out["name"] = e.obj.Name
++    return out
++
++
++# ------------------------------------------------------------------ the plug space
++def _basis(v):
++    for a in (V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)):
++        if abs(abs(v.dot(a)) - 1.0) < 1e-9:
++            others = [x for x in (V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)) if abs(x.dot(a)) < 0.5]
++            e1, e2 = others
++            if e1.cross(e2).dot(v) < 0:
++                e1, e2 = e2, e1
++            return e1, e2
++    up = V(0, 0, 1) if abs(v.z) < 0.9 else V(1, 0, 0)
++    e1 = up.cross(v)
++    e1.normalize()
++    e2 = v.cross(e1)
++    e2.normalize()
++    return e1, e2
++
++
++def plug_box(end, shapes):
++    """The plug's box in front of the face (model coordinates) and its size (w1, w2, length)"""
++    v = end.dir
++    e1, e2 = _basis(v)
++    given = end.plug or (None, None, None)
++    w1, w2, L = given
++    AS = _as()
++    if end.obj is not None:
++        conn = shapes[end.obj.Name]
++        if w1 is None:
++            lo, hi = AS._extent(conn, e1)
++            w1 = hi - lo
++        if w2 is None:
++            lo, hi = AS._extent(conn, e2)
++            w2 = hi - lo
++        if L is None:
++            lo, hi = AS._extent(conn, v)
++            L = max(3.0, hi - lo)
++    if None in (w1, w2, L):
++        return None, None
++    m = App.Matrix(e1.x, e2.x, v.x, 0, e1.y, e2.y, v.y, 0, e1.z, e2.z, v.z, 0, 0, 0, 0, 1)
++    box = Part.makeBox(w1, w2, L, V(-w1 / 2.0, -w2 / 2.0, 0))
++    box = box.transformGeometry(m)
++    box.translate(end.face)
++    return box, (w1, w2, L)
++
++
++def plug_check(doc, end, which, shapes, skip):
++    """Can a plug in front of the connector be pulled out along the exit direction by end.pull?"""
++    AS = _as()
++    out = {"end": which, "part": end.label(), "direction": _vec(end.dir), "direction_text": _as_dir_text(end.dir),
++           "pull": _r(end.pull)}  # fmt: skip
++    if end.pull <= 0:
++        out["skipped"] = "pull 0"
++        return out
++    box, size = plug_box(end, shapes)
++    if box is None:
++        out["skipped"] = "部品の無い端: plug [幅, 高さ, 長さ] が要ります"
++        return out
++    out["size"] = [_r(x) for x in size]
++    opt = AS.options()
++    others = [(n, s) for n, s in shapes.items() if n not in skip and (end.obj is None or n != end.obj.Name)]
++    stuck, obstacles = [], []
++    for n, s in others:
++        if not box.BoundBox.intersect(s.BoundBox):
++            obstacles.append((n, s))
++            continue
++        vol = AS._overlap(box, s)
++        if vol is not None and vol > opt["overlap_mm3"]:
++            stuck.append({"part": n, "label": _label(doc, n), "volume": _r(vol, 3)})
++        else:
++            obstacles.append((n, s))
++    hits, unchecked = AS.sweep_path(box, end.dir, end.pull, obstacles, opt)
++    out["clear"] = not hits and not stuck
++    out["hits"] = [{"part": h["name"], "label": _label(doc, h["name"]), "travel": _r(h["travel"])} for h in hits]
++    out["overlapping_now"] = stuck
++    if unchecked:
++        out["unchecked"] = [_label(doc, n) for n in unchecked]
++    out["_box"] = box
++    return out
++
++
++# ------------------------------------------------------------------ the model
++def _group(doc):
++    for o in doc.Objects:
++        if o.TypeId == "App::DocumentObjectGroup" and o.Label == GROUP_LABEL:
++            return o
++    g = doc.addObject("App::DocumentObjectGroup", "Wiring")
++    g.Label = GROUP_LABEL
++    return g
++
++
++def cable_objects(doc):
++    """{Name: object} of the cables made here (they have CableName)"""
++    return {o.Name: o for o in doc.Objects if hasattr(o, "CableName")}
++
++
++def _cable_object(doc, name):
++    for o in doc.Objects:
++        if getattr(o, "CableName", None) == name:
++            return o
++    o = doc.addObject("Part::Feature", "Cable")
++    o.addProperty("App::PropertyString", "CableName", "Cable", "配線の名前（CableRoute）")
++    o.addProperty("App::PropertyLength", "CableDiameter", "Cable", "太さ")
++    o.addProperty("App::PropertyLength", "CableLength", "Cable", "長さ（コネクタの面から面まで）")
++    o.addProperty("App::PropertyLength", "CableLengthWithLoop", "Cable", "余長込みの長さ")
++    o.addProperty("App::PropertyLength", "CableBendRadius", "Cable", "最小の曲げ半径（取れたもの）")
++    o.addProperty("App::PropertyString", "CableEnds", "Cable", "つないだ部品")
++    o.CableName = name
++    _group(doc).addObject(o)
++    return o
++
++
++def add_cable(doc, rep, tube, co):
++    """The tube in the model as Cable_<name> in 「配線」, its ends allowed into their connectors"""
++    DC = _dc()
++    o = _cable_object(doc, co["name"])
++    o.Label = CABLE_PREFIX + co["name"]
++    o.Shape = tube
++    o.CableDiameter = co["diameter"]
++    o.CableLength = rep["length"]
++    o.CableLengthWithLoop = rep["length_with_loop"]
++    o.CableBendRadius = rep["min_bend_radius"] or 0.0
++    a, b = rep["_ends"]
++    o.CableEnds = " → ".join(e.label() for e in (a, b))
++    try:
++        vo = o.ViewObject
++        if vo is not None:
++            vo.ShapeColor = (0.12, 0.12, 0.14)
++    except Exception:
++        pass
++    for entry in list(DC.allowed_regions(doc)):
++        if o.Name in (entry.get("a"), entry.get("b")):
++            DC.remove_allowed_region(doc, entry)
++    allowed = []
++    for e, pin in zip((a, b), rep["_pin"]):
++        if e.obj is None:
++            continue
++        ins = co["insert"]
++        entry = DC.allow_overlap_in(doc, o, e.obj,
++                                    cylinder=(pin - e.dir * 0.5, e.dir, co["diameter"] * 1.2 + 0.2, ins + 1.0),
++                                    note="配線 %s の端（コネクタに差し込む所）" % co["name"])  # fmt: skip
++        allowed.append(entry)
++    rep["object"] = o.Label
++    rep["allowed_regions"] = allowed
++    return o
++
++
++# ------------------------------------------------------------------ all the cables
++def route(doc=None, spec=None, progress=None, add=True, plugs=True):
++    """Route the cables of spec (load_spec) on doc; add them to the model (add) and check the plug
++    space (plugs). Returns a Result (.report the dict of the JSON)"""
++    t0 = time.monotonic()
++    doc = doc or App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--cables: 文書が開かれていません（.FCStd を渡してください）")
++    spec = load_spec(spec)
++    opts = [cable_options(spec, c, i) for i, c in enumerate(spec["cables"])]
++    names = [c["name"] for c in opts]
++    dup = sorted({n for n in names if names.count(n) > 1})
++    if dup:
++        raise ValueError("--cables: 同じ名前のケーブルがあります: %s" % "、".join(dup))
++    shapes = _dc().parts(doc)
++    cable_names = set(cable_objects(doc))
++    grids = {}
++    result = Result()
++    reports = []
++    for co in opts:
++        if progress:
++            progress("配線 %s の経路 …" % co["name"])
++        rep, tube = route_cable(doc, co, shapes, cable_names, grids, progress)
++        if tube is not None and add:
++            o = add_cable(doc, rep, tube, co)
++            result.objects.append(o)
++            cable_names.add(o.Name)
++        if plugs and "_ends" in rep:
++            rep["plug"] = []
++            for e, which in zip(rep["_ends"], ("from", "to")):
++                pc = plug_check(doc, e, which, shapes, cable_names)
++                rep["plug"].append(pc)
++                if pc.get("clear") is False:
++                    what = "、".join("%s（%.1f mm 動いた所）" % (h["label"], h["travel"]) if h["travel"] is not None
++                                    else h["label"] for h in pc["hits"])  # fmt: skip
++                    what = what or "、".join(s["label"] for s in pc["overlapping_now"]) + "（はじめから重なっている）"
++                    rep["issues"].append(_issue(ERROR, "plug_blocked", "%s（%s）の抜き差し: %s へ %.0f mm 引くと %s に当たる"
++                                                % (which, e.label(), pc["direction_text"], e.pull, what), end=which))  # fmt: skip
++        elif "_ends" not in rep:
++            rep.setdefault("plug", [])
++        if progress:
++            progress("配線 %s %.1f 秒" % (co["name"], rep.get("seconds") or 0.0))
++        result.cables.append(rep)
++        reports.append(rep)
++    if add and result.objects:
++        doc.recompute()
++    clean = [{k: val for k, val in rep.items() if not k.startswith("_")} for rep in reports]
++    for rep in clean:
++        for pc in rep.get("plug", []):
++            pc.pop("_box", None)
++    errors = sum(1 for rep in clean for i in rep["issues"] if i["severity"] == ERROR)
++    warnings = sum(1 for rep in clean for i in rep["issues"] if i["severity"] == WARNING)
++    result.report = {"schema": SCHEMA, "document": doc.Label, "cables": clean,
++                     "summary": {"cables": len(clean), "routed": sum(1 for r in clean if r["found"]),
++                                 "errors": errors, "warnings": warnings, "ok": errors == 0,
++                                 "length_total": _r(sum(r.get("length") or 0 for r in clean), 1),
++                                 "length_with_loop_total": _r(sum(r.get("length_with_loop") or 0 for r in clean), 1)},
++                     "seconds": _r(time.monotonic() - t0, 2)}  # fmt: skip
++    return result
++
++
++def summary_text(report):
++    """The report as lines for people (Japanese)"""
++    lines = []
++    for c in report["cables"]:
++        head = "配線 %s（太さ %.1f mm）" % (c["name"], c["diameter"])
++        if c.get("found"):
++            mb = c.get("min_bend_radius")
++            bend = "曲がりなし" if mb is None else "最小の曲げ半径 %.1f mm（指定 %.1f mm 以上）" % (mb, c["min_bend_radius_wanted"])
++            lines.append("%s: 長さ %.1f mm（余長 %g%% 込みで %.1f mm）、%s" % (
++                head, c["length"], c["service_loop"], c["length_with_loop"], bend))
++            if c.get("min_clearance"):
++                lines.append("  部品とのすき間の最小 %.2f mm（%s）" % (c["min_clearance"]["mm"], c["min_clearance"]["part"]))
++            if c.get("object"):
++                lines.append("  モデルに %s を足した（グループ「%s」）" % (c["object"], GROUP_LABEL))
++        else:
++            lines.append("%s: 経路が見つかりません" % head)
++        for pc in c.get("plug", []):
++            if pc.get("skipped"):
++                lines.append("  抜き差し %s（%s）: 調べていない（%s）" % (pc["end"], pc["part"], pc["skipped"]))
++            elif pc.get("clear"):
++                lines.append("  抜き差し %s（%s）: %s へ %.0f mm 空いている" % (pc["end"], pc["part"], pc["direction_text"], pc["pull"]))
++        for i in c["issues"]:
++            if i["severity"] == INFO and i["code"] == "auto_direction":
++                lines.append("  " + i["message"])
++                continue
++            lines.append("  %s: %s" % (SEVERITY_JA[i["severity"]], i["message"]))
++        g = c.get("grid")
++        if g:
++            lines.append("  格子 %.2f mm × %d 個（%.1f 秒）、探索 %s 秒、計 %s 秒" % (
++                g["cube"], g["cubes"], g["seconds"], (c.get("search") or {}).get("seconds", "-"), c.get("seconds")))
++    s = report["summary"]
++    lines.append("計 %d 本中 %d 本の経路、長さの合計 %.1f mm（余長込み %.1f mm）、エラー %d、警告 %d（%.1f 秒）" % (
++        s["cables"], s["routed"], s["length_total"], s["length_with_loop_total"], s["errors"], s["warnings"],
++        report["seconds"]))
++    return "\n".join(lines)
++
++
++# ------------------------------------------------------------------ command line
++def _cfg(key):
++    try:
++        return App.ConfigGet(key) or ""
++    except Exception:
++        return ""
++
++
++def _progress(text):
++    try:
++        import CliProgress
++
++        CliProgress.say(text)
++    except Exception:
++        pass
++
++
++def cli_main():
++    """--cables cables.json [--report r.json] [--json]; -o out.FCStd saves the model with the cables
++    (written after this runs); --design-check checks it with them"""
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--cables: 文書が開かれていません（.FCStd を渡してください）")
++    doc.recompute()
++    result = route(doc, _cfg("CableSpec"), progress=_progress)
++    report = result.report
++    out = _cfg("CableReport")
++    if out:
++        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++        with open(out, "w", encoding="utf-8") as f:
++            json.dump(report, f, ensure_ascii=False, indent=1)
++    if _cfg("CliJson") == "1":
++        print(json.dumps(report, ensure_ascii=False, indent=1))
++    else:
++        print(summary_text(report))
++        if out:
++            print("Wrote %s" % out)
++        if not _cfg("SaveFile") and result.objects:
++            print("（-o out.FCStd で保存しないと、モデルの配線は残りません）")
++    if not report["summary"]["ok"]:
++        raise SystemExit(1)
+diff --git a/src/Mod/Unified/CliProgress.py b/src/Mod/Unified/CliProgress.py
+index 81d147dfa..e69fbee57 100644
+--- a/src/Mod/Unified/CliProgress.py
++++ b/src/Mod/Unified/CliProgress.py
+@@ -67,7 +67,7 @@ def step(label, start_line=True):
+ # what the options of runCliMain are called in the progress lines (None: its steps say themselves)
+ LABELS = {"DesignCheck": "設計の検査", "PlateCut": "板の切り出し図", "MjcfExport": "MuJoCo のモデル",
+           "PartViews": None, "MassReport": "質量と重心", "MatePlace": "面と軸で置く",
+-          "StepTools": "STEP の情報", "AssemblySequence": "組立順の確認"}  # fmt: skip
++          "StepTools": "STEP の情報", "AssemblySequence": "組立順の確認", "CableRoute": "配線の経路"}  # fmt: skip
+ 
+ # the rough estimates (--thermal, --beam / --pullout / --loosening, --print-fit)
+ LABELS.update({"ThermalEstimate": "温度上昇の目安", "QuickStrength": "強度とゆるみの目安", "PrintFit": "造形範囲に入るか"})
+diff --git a/src/Mod/Unified/TestCableRoute.py b/src/Mod/Unified/TestCableRoute.py
+new file mode 100644
+index 000000000..d3e48736f
+--- /dev/null
++++ b/src/Mod/Unified/TestCableRoute.py
+@@ -0,0 +1,276 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# Cable routing (CableRoute.py) on synthetic models: a case with an inner wall that has a gap, a
++# board with a connector on one side, a motor with its connector on the other:
++#   FreeCADCmd -t TestCableRoute
++
++import json
++import math
++import os
++import shutil
++import subprocess
++import tempfile
++import time
++import unittest
++
++import FreeCAD as App
++import Part
++
++import CableRoute as CR
++import DesignCheck
++
++V = App.Vector
++
++
++def _box(doc, name, size, at):
++    o = doc.addObject("Part::Feature", name)
++    o.Shape = Part.makeBox(*size, V(*at))
++    return o
++
++
++def model(doc, gap=True, lid=False):
++    """Case: floor 200 x 120 x 3, walls 3 thick up to z 60, a cover on top (z 60..63). Wall: inside at x 98..102,
++    from the floor to z 60, with a gap y 80..105 (gap=False: closed). Board 60 x 70 x 2 on the
++    floor at (15, 15); BoardConn 10 x 6 x 8 on it at (40, 40, 5), the wire leaving +Z. Motor: a
++    cylinder r 15 along X (x 140..185, y 50, z 30) on a block; MotorConn 8 x 12 x 12 on its -X end
++    (x 132..140), the wire leaving -X. lid: a plate 10 mm above BoardConn (z 23..26)."""
++    floor = Part.makeBox(200, 120, 3)
++    walls = [Part.makeBox(3, 120, 57, V(0, 0, 3)), Part.makeBox(3, 120, 57, V(197, 0, 3)),
++             Part.makeBox(194, 3, 57, V(3, 0, 3)), Part.makeBox(194, 3, 57, V(3, 117, 3))]
++    case = doc.addObject("Part::Feature", "Case")
++    case.Shape = floor.fuse(walls).removeSplitter()
++    _box(doc, "Cover", (200, 120, 3), (0, 0, 60))
++    if gap:
++        wall = Part.makeBox(4, 77, 57, V(98, 3, 3)).fuse(Part.makeBox(4, 12, 57, V(98, 105, 3))).removeSplitter()
++    else:
++        wall = Part.makeBox(4, 114, 57, V(98, 3, 3))
++    w = doc.addObject("Part::Feature", "Wall")
++    w.Shape = wall
++    _box(doc, "Board", (60, 70, 2), (15, 15, 3))
++    _box(doc, "BoardConn", (10, 6, 8), (40, 40, 5))
++    motor = doc.addObject("Part::Feature", "Motor")
++    motor.Shape = Part.makeCylinder(15, 45, V(140, 50, 30), V(1, 0, 0)).fuse(
++        Part.makeBox(45, 20, 12, V(140, 40, 3))).removeSplitter()
++    _box(doc, "MotorConn", (8, 12, 12), (132, 44, 24))
++    if lid:
++        _box(doc, "Lid", (40, 40, 3), (25, 23, 23))
++    doc.recompute()
++
++
++def straight_model(doc):
++    """Two connectors facing each other 100 mm apart on a plate, nothing between"""
++    _box(doc, "Plate", (160, 60, 3), (0, 0, 0))
++    _box(doc, "ConnA", (10, 10, 10), (20, 25, 3))
++    _box(doc, "ConnB", (10, 10, 10), (130, 25, 3))
++    doc.recompute()
++
++
++CABLE = {"name": "M1", "from": {"part": "BoardConn", "direction": "+Z"},
++         "to": {"part": "MotorConn", "direction": "-X"}, "diameter": 3, "min_bend_radius": 10}  # fmt: skip
++
++
++class TestCableRoute(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("CableRoute")
++        self.tmp = tempfile.mkdtemp(prefix="cable_test")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _route(self, cables, **kw):
++        spec = {"cables": cables}
++        spec.update(kw)
++        return CR.route(self.doc, spec)
++
++    def test_straight(self):
++        straight_model(self.doc)
++        res = self._route([{"name": "S", "from": {"part": "ConnA", "direction": "+X"},
++                            "to": {"part": "ConnB", "direction": "-X"}, "diameter": 2}])  # fmt: skip
++        c = res.report["cables"][0]
++        self.assertTrue(c["found"], c["issues"])
++        # face to face: x 30 to x 130, straight, no corner
++        self.assertAlmostEqual(c["length"], 100.0, delta=0.5)
++        self.assertIsNone(c["min_bend_radius"])
++        self.assertAlmostEqual(c["length_with_loop"], 110.0, delta=0.6)
++        self.assertTrue(res.report["summary"]["ok"], res.report)
++
++    def test_gap(self):
++        model(self.doc)
++        res = self._route([CABLE])
++        c = res.report["cables"][0]
++        self.assertTrue(c["found"], c["issues"])
++        # the route goes through the gap of the wall (y 80..105) where it crosses x 100
++        w = res.cables[0]["_wire"]
++        at = [p for p in w.discretize(Distance=0.25) if abs(p.x - 100.0) < 0.3]
++        self.assertTrue(at, "the route does not cross x = 100")
++        for p in at:
++            self.assertTrue(80.0 + 1.5 <= p.y <= 105.0 - 1.5, p)
++        # longer than straight, and no part closer than the clearance
++        straight = (self.doc.getObject("BoardConn").Shape.BoundBox.Center - self.doc.getObject("MotorConn").Shape.BoundBox.Center).Length
++        self.assertGreater(c["length"], straight)
++        self.assertGreaterEqual(c["min_clearance"]["mm"], 1.0 - 0.06, c)
++        self.assertFalse([i for i in c["issues"] if i["severity"] == CR.ERROR], c["issues"])
++        self.assertIn("配線 M1", CR.summary_text(res.report))
++
++    def test_no_path(self):
++        model(self.doc, gap=False)
++        res = self._route([CABLE])
++        c = res.report["cables"][0]
++        self.assertFalse(c["found"])
++        no = [i for i in c["issues"] if i["code"] == "no_path"]
++        self.assertTrue(no, c["issues"])
++        labels = {p["label"] for w in c.get("bottleneck", []) for p in w["parts"]}
++        self.assertIn("Wall", labels, c.get("bottleneck"))
++        self.assertTrue(c["bottleneck"][0]["closed"], c["bottleneck"])
++        self.assertIn("Wall", no[0]["message"])
++        self.assertFalse(res.report["summary"]["ok"])
++        self.assertIsNone(self.doc.getObject("Cable"))
++
++    def test_narrow_gap(self):
++        # the gap made 4 mm wide (y 80..84): the 3 mm wire with 1 mm clearance needs 5 mm
++        model(self.doc)
++        self.doc.getObject("Wall").Shape = Part.makeBox(4, 77, 57, V(98, 3, 3)).fuse(
++            Part.makeBox(4, 33, 57, V(98, 84, 3))).removeSplitter()
++        self.doc.recompute()
++        res = self._route([CABLE])
++        c = res.report["cables"][0]
++        self.assertFalse(c["found"])
++        w = c["bottleneck"][0]
++        self.assertFalse(w["closed"], w)
++        self.assertLess(w["room"], 2.5)
++        self.assertTrue(80.0 <= w["at"][1] <= 84.0, w)
++        self.assertEqual([p["label"] for p in w["parts"]], ["Wall"])
++        self.assertIn("しかない", c["issues"][-1]["message"])
++
++    def test_bend_radius(self):
++        model(self.doc)
++        res = self._route([dict(CABLE, min_bend_radius=12)])
++        c = res.report["cables"][0]
++        self.assertTrue(c["found"], c["issues"])
++        self.assertGreaterEqual(c["min_bend_radius"], 12.0 - 1e-6, c["corners"])
++        # the arcs of the line have the radius
++        w = res.cables[0]["_wire"]
++        arcs = [e for e in w.Edges if isinstance(e.Curve, Part.Circle)]
++        self.assertTrue(arcs)
++        for e in arcs:
++            self.assertGreaterEqual(e.Curve.Radius, 12.0 - 1e-6)
++        # G1: the tangents meet at each joint
++        edges = w.OrderedEdges
++        for e1, e2 in zip(edges, edges[1:]):
++            t1 = e1.tangentAt(e1.LastParameter)
++            t2 = e2.tangentAt(e2.FirstParameter)
++            self.assertGreater(t1.dot(t2), 0.999)
++
++    def test_bend_radius_unmet(self):
++        straight_model(self.doc)
++        # ConnB faces up: the cable has to turn within a short way; a big radius cannot fit
++        res = self._route([{"name": "T", "from": {"part": "ConnA", "direction": "+X"},
++                            "to": {"part": "ConnB", "direction": "+Z"}, "diameter": 2, "min_bend_radius": 200,
++                            "lead": 8}])  # fmt: skip
++        c = res.report["cables"][0]
++        self.assertTrue(c["found"], c["issues"])
++        self.assertLess(c["min_bend_radius"], 200)
++        self.assertTrue([i for i in c["issues"] if i["code"] == "bend_radius"], c["issues"])
++
++    def test_tube_and_design_check(self):
++        model(self.doc)
++        res = self._route([CABLE])
++        c = res.report["cables"][0]
++        o = self.doc.getObject(res.objects[0].Name)
++        self.assertEqual(o.Label, "Cable_M1")
++        self.assertIn(o, CR._group(self.doc).Group)
++        self.assertEqual(CR._group(self.doc).Label, "配線")
++        self.assertTrue(o.Shape.isValid())
++        r = 1.5
++        self.assertAlmostEqual(o.Shape.Volume, math.pi * r * r * (c["length"] + c["inside_connectors"]),
++                               delta=0.03 * o.Shape.Volume)
++        rep = DesignCheck.interference_report(self.doc)
++        cable_hits = [f for f in rep["interferences"] if o.Label in (f["a"], f["b"])]
++        self.assertEqual(cable_hits, [], cable_hits)
++        allowed = [x for x in rep["allowed"] if o.Label in json.dumps(x, ensure_ascii=False)]
++        self.assertEqual(len(allowed), 2, rep["allowed"])
++        # the allowance is near the ends only: the cable moved into the wall is an overlap
++        o.Placement.Base = V(0, -40, 0)
++        self.doc.recompute()
++        rep2 = DesignCheck.interference_report(self.doc)
++        self.assertTrue([f for f in rep2["interferences"] if o.Label in (f["a"], f["b"])])
++        # routed again: the same object, the allowances replaced
++        o.Placement.Base = V(0, 0, 0)
++        res2 = self._route([CABLE])
++        self.assertEqual(res2.objects[0].Name, o.Name)
++        self.assertEqual(len([e for e in DesignCheck.allowed_regions(self.doc) if e["a"] == o.Name]), 2)
++
++    def test_plug_space(self):
++        model(self.doc)
++        res = self._route([CABLE])
++        plug = res.report["cables"][0]["plug"]
++        self.assertTrue(all(p["clear"] for p in plug), plug)
++        self.doc2 = App.newDocument("CableRouteLid")
++        try:
++            model(self.doc2, lid=True)
++            res = CR.route(self.doc2, {"cables": [dict(CABLE, to={"point": [120, 50, 30], "direction": "-X"})]})
++            c = res.report["cables"][0]
++            p0 = c["plug"][0]
++            self.assertFalse(p0["clear"], p0)
++            self.assertEqual([h["label"] for h in p0["hits"]], ["Lid"])
++            # BoardConn top z 13, plug 8 long: its top at 21, the lid at 23: 2 mm of travel
++            self.assertAlmostEqual(p0["hits"][0]["travel"], 2.0, delta=0.1)
++            self.assertTrue([i for i in c["issues"] if i["code"] == "plug_blocked"])
++            self.assertTrue(c["plug"][1].get("skipped"))
++        finally:
++            App.closeDocument(self.doc2.Name)
++
++    def test_timing(self):
++        model(self.doc)
++        t = time.monotonic()
++        res = self._route([CABLE, dict(CABLE, name="M2", diameter=6, min_bend_radius=20)])
++        took = time.monotonic() - t
++        self.assertEqual(res.report["summary"]["routed"], 2, res.report)
++        self.assertLess(took, 60.0)
++        print("TestCableRoute timing: 2 cables %.1f s (%s)" % (took, ", ".join(
++            "%s grid %s s search %s s" % (c["name"], c["grid"]["seconds"], c["search"]["seconds"])
++            for c in res.report["cables"])))
++
++    def test_spec_errors(self):
++        model(self.doc)
++        with self.assertRaises(ValueError):
++            CR.load_spec({"cables": []})
++        with self.assertRaises(ValueError):
++            self._route([dict(CABLE, diameter=None)])
++        with self.assertRaises(ValueError):
++            self._route([dict(CABLE, to={"part": "NoSuchPart"})])
++
++    def test_via_and_along(self):
++        model(self.doc)
++        res = self._route([dict(CABLE, via=[[60, 100, 40]], along=["Case"])])
++        c = res.report["cables"][0]
++        self.assertTrue(c["found"], c["issues"])
++        w = res.cables[0]["_wire"]
++        self.assertLess(w.distToShape(Part.Vertex(V(60, 100, 40)))[0], 1e-3)
++
++    def test_cli(self):
++        model(self.doc)
++        fc = os.path.join(self.tmp, "m.FCStd")
++        self.doc.saveAs(fc)
++        spec = os.path.join(self.tmp, "cables.json")
++        with open(spec, "w", encoding="utf-8") as f:
++            json.dump({"cables": [CABLE]}, f)
++        out = os.path.join(self.tmp, "out.FCStd")
++        rj = os.path.join(self.tmp, "r.json")
++        exe = os.path.join(App.getHomePath(), "bin", "FreeCADCmd")
++        p = subprocess.run([exe, fc, "--cables", spec, "-o", out, "--report", rj, "--design-check"],
++                           capture_output=True, text=True, timeout=300)  # fmt: skip
++        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
++        self.assertIn("配線 M1", p.stdout)
++        with open(rj, encoding="utf-8") as f:
++            rep = json.load(f)
++        self.assertTrue(rep["cables"][0]["found"])
++        d2 = App.openDocument(out)
++        try:
++            self.assertTrue([o for o in d2.Objects if o.Label == "Cable_M1"])
++        finally:
++            App.closeDocument(d2.Name)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/cable-route.md b/src/Mod/Unified/cable-route.md
+new file mode 100644
+index 000000000..08936c582
+--- /dev/null
++++ b/src/Mod/Unified/cable-route.md
+@@ -0,0 +1,144 @@
++# 配線の経路（--cables）
++
++コネクタからコネクタへ、部品をよけてケーブルの通り道を探します。長さ（余長込みも）と取れた曲げ半径を出し、
++ケーブルを管の形でモデルに足すので、設計の検査（`--design-check`）がケーブルも含めて調べます。
++各コネクタの前で、差すもの（プラグ）を引き抜く空きがあるかも調べます。
++
++```
++freecadcmd-plus model.FCStd --cables cables.json -o wired.FCStd --report route.json --design-check
++```
++
++## ケーブルのファイル（JSON か YAML）
++
++```json
++{
++  "clearance": 1,
++  "service_loop": 10,
++  "pull": 20,
++  "cables": [
++    {"name": "M1",
++     "from": {"part": "BoardConn", "direction": "+Z"},
++     "to": {"part": "MotorConn", "direction": "-X", "pull": 15},
++     "diameter": 3,
++     "min_bend_radius": 15,
++     "via": [[60, 40, 30]],
++     "along": ["Frame*"]}
++  ]
++}
++```
++
++上の段（`cables` の外）に書いた値は、全部のケーブルの既定になります。ケーブルの並びだけ（`[...]`）でもかまいません。
++
++| 項目 | 意味 |
++|---|---|
++| `name` | ケーブルの名前。モデルの部品は `Cable_<名前>` になる（既定 W1、W2 …） |
++| `from` / `to` | つなぐ所（下の「端」） |
++| `diameter` | 線の太さ、束ねたものなら束の太さ（mm）。`bundle` でも同じ |
++| `min_bend_radius` | 最小の曲げ半径（mm）。既定は太さの 5 倍（`bend_factor` で倍率を変えられる） |
++| `clearance` | 部品とのすき間（mm、線の半径の外側に）。既定 1 |
++| `via` | 通る点 `[[x, y, z], …]`（モデルの座標）。順に通る。点は曲がりの丸めの中ではなく直線の上に来る |
++| `along` | 沿わせたい部品（ラベルか名前、`*` `?` 可）。枠に沿わせるときに。近くの道を安くする |
++| `service_loop` | 余長（%）。既定 10。長さに足した値も出す |
++| `pull` | プラグを引き抜く距離（mm）。既定 20。端ごとにも書ける |
++| `insert` | コネクタの中へ入る長さ（mm）。既定は太さ。この部分だけ、設計の検査で重なってよいとする |
++| `lead` | コネクタからまっすぐ出す長さ（mm）。既定は曲げ半径＋線の半径＋すき間 |
++| `resolution` | 格子の大きさ（mm）。既定は線の半径＋すき間 |
++| `max_cells` | 格子の数の上限。既定 400000。超えるときは格子を粗くする |
++| `wall_bonus`, `along_bonus` | 壁ぎわ・沿わせる部品の近くを安くする割合（既定 0.15、0.35。0 で無し） |
++| `max_seconds` | 1 本の探索の時間の上限（秒）。既定 60 |
++
++### 端
++
++- `{"part": "BoardConn", "direction": "+Z"}` — 部品（ラベルか名前）と、線が出ていく向き。
++  `point` を省くと、部品の箱の、向きの側の面の中央から出ます。
++- `{"part": "MotorConn", "point": [0, 6, 6], "direction": "-X"}` — `point` と `direction` は**部品の座標**です
++  （部品が回っていれば一緒に回る）。
++- `direction` を省くと、6 方向のうち、まっすぐ出て行ける距離がいちばん長い側を選び、そう書きます。
++- `{"point": [120, 50, 30], "direction": "-X"}` か `[120, 50, 30]` — 部品の無い端（モデルの座標。向きは要る）。
++- `plug: [幅, 高さ, 長さ]` — 抜き差しの確認に使うプラグの大きさ（既定はコネクタ部品の、向きに直交する
++  大きさと、向きに沿った長さ）。`pull` で引き抜く距離。
++
++## 探し方
++
++1. モデルの箱を立方体の格子に分けます。大きさは線の半径＋すき間（R）で、`max_cells` を超えるときは粗くします。
++2. 部品の面を細かい点に分け、点から R＋格子の対角線の半分（0.87 × 格子）以内の格子を「通れない」にします
++   （空いている格子の中ならどこでも部品から R 離れているように）。
++   厚い部品の中は埋めませんが、面が壁になるので通り抜けません。
++3. 通れる格子を A* で探します（斜めにも進む。斜めの移動は、かすめる格子も空いているときだけ）。
++   部品のすぐ横の格子は少し安く（`wall_bonus`）、`along` の部品の近くはさらに安くして、壁や枠に沿う道を選びます。
++4. 角を落とします（まっすぐ結んでも通れる格子だけを通り、費用が増えないとき）。近すぎて曲げ半径が取れない
++   2 つの角は 1 つにまとめます。それから、各角を最小の曲げ半径の円弧で丸めます。弧が部品に近づく角は外へずらします。
++   前後の直線が短くて半径が取れない角は、取れた半径とともに警告で出します。
++5. 最後に、ケーブルの中心線と各部品の距離を形で測り（`distToShape`）、すき間の最小を出します。
++   すき間が `clearance` より小さければ警告、部品に食い込めばエラーです。
++6. 長さ = コネクタの面から面までの中心線（直線＋円弧）。余長込みの長さも出します。
++
++経路が見つからないときは、もう一度、通れない格子を高い費用で通ってよいとして探し、通れない所をたどります。
++そこが**閉じている**（部品の中）か、**狭い**（部品まで何 mm しかない。線の半径＋すき間が要る）かと、
++そこを塞いでいる部品を出します。
++
++## モデルに足すもの
++
++- グループ「配線」の中に `Cable_<名前>`（Part::Feature、円を経路に沿って掃引した管）。もう一度流すと同じ部品の
++  形を置き換えます。プロパティ `CableLength`・`CableLengthWithLoop`・`CableBendRadius`・`CableEnds` も付きます。
++- ケーブルはコネクタの中へ `insert` mm だけ入れます（線がハウジングに入る形）。この重なりは、端の小さな円柱の
++  中だけ「重なってよい」と文書に記録します（`DesignCheck.allow_overlap_in`）。それ以外の所でケーブルが部品に
++  触れれば、設計の検査は普通の重なりとして出します。
++- `-o out.FCStd` を付けないと、モデルは保存されません（結果だけ出ます）。
++
++## 抜き差しの空き
++
++各コネクタの面の前に、プラグの大きさの箱を置き、線が出る向きに `pull` mm 動かして、当たる部品と、動いた距離を
++出します（組立順の確認の `--service` と同じ調べ方。`AssemblySequence.sweep_path`）。コネクタ自身とケーブルは
++相手にしません。当たればエラーです。部品の無い端は `plug` を書いたときだけ調べます。
++
++## 出力
++
++標準出力（`--json` で JSON）:
++
++```
++配線 M1（太さ 3.0 mm）: 長さ 136.6 mm（余長 10% 込みで 150.3 mm）、最小の曲げ半径 10.0 mm（指定 10.0 mm 以上）
++  部品とのすき間の最小 4.81 mm（Wall）
++  モデルに Cable_M1 を足した（グループ「配線」）
++  抜き差し from（BoardConn）: +Z へ 20 mm 空いている
++  抜き差し to（MotorConn）: -X へ 20 mm 空いている
++  格子 2.50 mm × 306000 個（2.3 秒）、探索 0.27 秒、計 2.56 秒
++計 1 本中 1 本の経路、長さの合計 136.6 mm（余長込み 150.3 mm）、エラー 0、警告 0（2.8 秒）
++```
++
++壁のすき間を閉じたとき:
++
++```
++配線 M1（太さ 3.0 mm）: 経路が見つかりません
++  エラー: 経路がありません（from から to へ）。(99, 47, 27) 付近が閉じている: Wall
++```
++
++すき間が 4 mm しかないとき: `(99, 82, 27) 付近は部品まで 1.6 mm しかない（線の半径＋すき間 2.5 mm が要る）: Wall`
++
++`--report route.json` の JSON: ケーブルごとに `length`、`length_with_loop`、`min_bend_radius`（取れた最小）、
++`corners`（角ごとの位置・曲がる角度・半径・`ok`）、`min_clearance`、`points`（丸める前の折れ線）、`from` / `to`、
++`plug`（端ごとの `clear`・`hits`・`overlapping_now`）、`issues`（`severity`・`code`・`message`）、
++経路が無いときは `bottleneck`（`at`・`room`・`needed`・`closed`・`parts`）、`grid`、`search`、`seconds`。
++
++終了コード: 経路が無い・部品に食い込む・プラグが当たる、のどれかで 1。曲げ半径が足りない・すき間が
++指定より小さいのは警告（0）。
++
++## スクリプトから
++
++```python
++import CableRoute
++result = CableRoute.route(doc, CableRoute.load_spec("cables.json"))
++print(CableRoute.summary_text(result.report))
++result.objects        # 足した Cable_* の部品
++```
++
++`route(doc, spec, add=False)` でモデルに足さずに、`plugs=False` で抜き差しを調べずに。
++
++## 限り
++
++- 格子で探すので、格子より細いすき間は通れないと出ることがあります（「格子が粗い」と出たら `resolution` か
++  `max_cells` で細かく）。通れるには、すき間の幅が 2 ×（線の半径＋すき間）＋格子 3 つぶん ほど要ります。
++- 格子の粗さのぶん部品から離して探すので、すき間は指定より大きめ（格子の 0.87 倍ほど）になることがあります。
++- ケーブルどうしは避けません（束ねて通ることもあるので）。重なれば設計の検査が重なりとして出します。
++- 曲げ半径は角ごとの円弧で守ります。ねじれ・束の硬さ・重さで垂れることは見ません。
++- 動く部品（関節）に合わせた長さの変化は見ません。
+-- 
+2.43.0
+

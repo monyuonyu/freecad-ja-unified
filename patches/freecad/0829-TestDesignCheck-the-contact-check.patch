@@ -1,0 +1,325 @@
+From f5033525e324818031149b8ba22aa0d383289c16 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:33:57 +0900
+Subject: [PATCH 829/866] TestDesignCheck: the contact check
+
+A floating part with its gap, an island, a touching chain (and a part inside
+another), the tolerance, the ground glob, one item / hidden / non-solid, the
+exclusions, screws placed with Fastener.place in a thread or in none, the four
+cases of the trial (a lifted screw head with its shank in clearance holes, a
+missing insert, a missing tact switch, a simplified belt) and their fixes, 500
+parts under 20 s, and the command line with --help.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestDesignCheck.py | 295 +++++++++++++++++++++++++++++
+ 1 file changed, 295 insertions(+)
+
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index bc9ef50e9..5fc27876e 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1045,5 +1045,300 @@ class DesignCheckModesTest(unittest.TestCase):
+         self.assertIn("give the motion with --sweep", log)
+ 
+ 
++class DesignCheckContactTest(unittest.TestCase):
++    """--design-check contact: parts touching nothing, islands not joined to the ground, screws in no
++    thread (a trial 2026-12: a forgotten mating part, screw heads 0.3 mm above their seat)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("dccontact")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def contact(self, **options):
++        return DesignCheck.contact_check(self.doc, **options)
++
++    def test_a_floating_part_with_its_gap(self):
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        box(self.doc, "Post", 10, 10, 10)
++        box(self.doc, "Head", 50, 50, 10.3)  # 0.3 mm above the base
++        self.doc.recompute()
++        found = self.contact()
++        self.assertEqual([(i.rule, i.objects, i.severity) for i in found],
++                         [("contact_floating", ["Head"], DesignCheck.WARNING)])  # fmt: skip
++        f = found.contact["floating"]
++        self.assertEqual([(x["part"], x["nearest"]) for x in f], [("Head", "Base")])
++        self.assertAlmostEqual(f[0]["gap"], 0.3, places=4)
++        d = found[0].as_dict(self.doc)
++        self.assertAlmostEqual(d["gap"], 0.3, places=4)
++        self.assertEqual(d["bbox"], [50.0, 50.0, 10.3, 60.0, 60.0, 20.3])
++        self.assertIn("0.300 mm", d["message"])
++        # the whole check has it too
++        self.assertIn(["Head"], [i.objects for i in DesignCheck.run(self.doc) if i.rule == "contact_floating"])
++
++    def test_an_island_not_joined_to_the_ground(self):
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        box(self.doc, "Post", 10, 10, 10)
++        box(self.doc, "Lower", 60, 60, 12)   # 2 mm above the base
++        box(self.doc, "Upper", 60, 60, 22)   # on Lower
++        self.doc.recompute()
++        found = self.contact()
++        self.assertEqual([(i.rule, sorted(i.objects)) for i in found], [("contact_island", ["Lower", "Upper"])])
++        island = found.contact["islands"][0]
++        self.assertEqual(island["parts"], ["Lower", "Upper"])
++        self.assertAlmostEqual(island["gap"], 2.0, places=4)
++        self.assertEqual(island["nearest"], ["Lower", "Base"])
++        self.assertEqual(found.contact["floating"], [])
++        self.assertEqual(found.contact["ground"]["given"], [])  # the largest cluster, said
++        self.assertTrue(any("no --ground given" in line for line in DesignCheck.contact_lines(found.contact)))
++
++    def test_a_touching_chain_is_ok(self):
++        for k in range(6):  # a staircase: each box on the one before, off to the side
++            box(self.doc, "Step%d" % k, 5 * k, 0, 10 * k)
++        box(self.doc, "Rod", 0, 0, 10, l=10, w=10, h=50)  # through Step1 and Step2: overlapping, touching
++        box(self.doc, "Pin", 4, 4, 4, l=2, w=2, h=2)       # inside Step0, its faces far from Step0's: touching
++        self.doc.recompute()
++        found = self.contact()
++        self.assertEqual(list(found), [])
++        self.assertEqual(found.contact["clusters"], 1)
++
++    def test_the_tolerance(self):
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        box(self.doc, "Near", 20, 20, 10.05)  # 0.05 mm above
++        self.doc.recompute()
++        self.assertEqual(list(self.contact()), [])  # 0.1 mm by default: touching
++        found = self.contact(contact_tolerance=0.01)
++        self.assertEqual([i.objects for i in found if i.rule == "contact_floating"], [["Near"]])
++        self.assertAlmostEqual(found.contact["floating"][0]["gap"], 0.05, places=4)
++        self.assertEqual(found.contact["tolerance"], 0.01)
++
++    def test_the_ground_glob(self):
++        box(self.doc, "F1_Frame", 0, 0, 0, l=100, w=10, h=10)
++        box(self.doc, "F1_Leg", 200, 0, 0, l=10, w=10, h=10)  # apart, but ground too
++        box(self.doc, "Bracket", 0, 0, 10)                    # on the frame
++        box(self.doc, "Shelf", 300, 0, 0, l=50, w=50, h=5)
++        box(self.doc, "Book", 300, 0, 5)                      # on the shelf: the largest cluster too
++        box(self.doc, "Lamp", 310, 10, 5)
++        self.doc.recompute()
++        found = self.contact(ground=["F1_*"])
++        self.assertEqual([(i.rule, sorted(i.objects)) for i in found], [("contact_island", ["Book", "Lamp", "Shelf"])])
++        self.assertEqual(found.contact["ground"]["parts"], ["F1_Frame", "F1_Leg"])
++        self.assertAlmostEqual(found.contact["islands"][0]["gap"], 90.0, places=3)  # Shelf to F1_Leg
++        found = self.contact(ground=["F1_Frame", "Shelf"])  # several
++        self.assertEqual([(i.rule, i.objects) for i in found], [("contact_floating", ["F1_Leg"])])
++        with self.assertRaises(RuntimeError) as e:
++            self.contact(ground=["Nothing*"])
++        self.assertIn("--ground: no part matches 'Nothing*'", str(e.exception))
++
++    def test_one_item_hidden_and_not_solid_are_not_parts(self):
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        chair = self.doc.addObject("App::Part", "Chair")
++        seat = box(self.doc, "Seat", 20, 20, 10)
++        back = box(self.doc, "Back", 20, 40, 30)  # drawn apart from the seat: one item all the same
++        chair.addObject(seat)
++        chair.addObject(back)
++        DesignCheck.set_one_item(chair)
++        ghost = box(self.doc, "Ghost", 80, 80, 50)
++        ghost.Visibility = False
++        sheet = self.doc.addObject("Part::Feature", "Sheet")
++        sheet.Shape = Part.makePlane(10, 10, App.Vector(0, 80, 40))
++        self.doc.recompute()
++        found = self.contact()
++        self.assertEqual(list(found), [])
++        self.assertEqual(found.contact["parts"], 3)
++
++    def test_exclusions_are_respected_and_said(self):
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        lamp = box(self.doc, "Lamp", 50, 50, 30)
++        cable = box(self.doc, "Cable", 10, 10, 30)
++        self.doc.recompute()
++        DesignCheck.allow_overlap(self.doc.Base, lamp)  # said to overlap on purpose: holds it
++        found = self.contact()
++        self.assertEqual([i.objects for i in found], [["Cable"]])
++        self.assertEqual([(i.objects, i.excluded[0]) for i in found.excluded], [(["Lamp"], "DesignCheckOverlapOK")])
++        self.assertEqual(found.contact["hidden"]["floating"], 1)
++        # an issue excluded on its object (the list's Ignore this one)
++        DesignCheck.ignore(self.doc, found[0])
++        found = self.contact()
++        self.assertEqual(list(found), [])
++        self.assertEqual(found.contact["hidden"]["floating"], 2)
++        self.assertTrue(any("exclusions hide 2" in line for line in DesignCheck.contact_lines(found.contact)))
++        found = self.contact(no_ignore=True)
++        self.assertEqual(sorted(i.objects[0] for i in found), ["Cable", "Lamp"])
++        self.assertTrue(cable.Name)
++
++    def test_a_screw_in_a_thread_or_in_none(self):
++        import Fastener
++
++        def feat(name, shape):
++            o = self.doc.addObject("Part::Feature", name)
++            o.Shape = shape
++            return o
++
++        plate = feat("Plate", Part.makeBox(100, 30, 5, App.Vector(0, 0, 20)))  # over the block's end
++        block = feat("Block", Part.makeBox(60, 30, 20))
++        self.doc.recompute()
++        held = Fastener.place("CB", "M5", None, (15, 15, 25), (0, 0, -1), through=[plate], tapped=[block])
++        # through the plate where nothing is under it, no nut: the thread holds nothing
++        loose = Fastener.place("CB", "M5", 8, (72, 15, 25), (0, 0, -1), through=[plate], washer=None)
++        nut = Fastener.place("六角ボルト", "M5", None, (90, 15, 25), (0, 0, -1), through=[plate], nut="hex",
++                             washer=None)  # fmt: skip
++        self.doc.recompute()
++        found = self.contact()
++        screws = {s["name"]: s for s in found.contact["screws"]}
++        self.assertTrue(screws[held.screw.Name]["ok"])
++        self.assertEqual(screws[held.screw.Name]["with"], "Block")
++        self.assertGreaterEqual(screws[held.screw.Name]["engaged"], 5.0)
++        self.assertTrue(screws[nut.screw.Name]["ok"], screws[nut.screw.Name])
++        self.assertEqual(screws[nut.screw.Name]["with"], nut.nut.Label)
++        self.assertFalse(screws[loose.screw.Name]["ok"])
++        self.assertEqual(screws[loose.screw.Name]["engaged"], 0.0)
++        missing = [i for i in found if i.rule == "thread_missing"]
++        self.assertEqual([i.objects for i in missing], [[loose.screw.Name]])
++        self.assertIn("engages nothing", missing[0].message)
++        # the screw is held by its head on the plate: it touches, it is not floating
++        self.assertEqual([i for i in found if i.rule.startswith("contact_")], [])
++
++    def test_the_cases_of_the_trial(self):
++        # The four kinds a trial found (16 floating parts with 0.1 mm and the ground F1_*, 0 after its
++        # fixes): a screw head 0.3 mm above its seat with the shank in clearance holes (the shank in
++        # a hole is not contact unless it comes within the tolerance), a screw whose threaded
++        # insert is missing, a push pin with its tact switch missing, a simplified belt
++        import Fastener
++
++        V = App.Vector
++
++        def feat(name, shape):
++            o = self.doc.addObject("Part::Feature", name)
++            o.Shape = shape
++            return o
++
++        frame = feat("F1_Frame", Part.makeBox(200, 60, 10))
++        plate = feat("Plate", Part.makeBox(60, 60, 5, V(0, 0, 10)))
++        self.doc.recompute()
++        lifted = Fastener.place("CB", "M5", 20, (15, 15, 15), (0, 0, -1), through=[plate, frame], washer=None)
++        lifted.screw.Placement.Base.z += 0.3
++        # a boss with the hole of an insert (6.4 mm for M5), the insert forgotten
++        boss = feat("Boss", Part.makeCylinder(6, 10, V(45, 45, 15)).cut(Part.makeCylinder(3.2, 10, V(45, 45, 15))))
++        cover = feat("Cover", Part.makeBox(30, 30, 2, V(100, 0, 20)).cut(Part.makeCylinder(2, 2, V(115, 15, 20))))
++        feat("CoverPost", Part.makeBox(5, 5, 10, V(100, 0, 10)))
++        # the push pin: a stem of 3.6 mm in the 4 mm hole, its collar 0.5 mm above the cover
++        pin = feat("PushPin", Part.makeCylinder(1.8, 6, V(115, 15, 16.5)).fuse(Part.makeCylinder(3, 1, V(115, 15, 22.5))))
++        pulley = feat("Pulley", Part.makeCylinder(10, 8, V(170, 30, 10)))
++        belt = feat("Belt", Part.makeCylinder(12, 6, V(170, 30, 11)).cut(Part.makeCylinder(10.2, 6, V(170, 30, 11))))
++        self.doc.recompute()
++        insert_screw = Fastener.place("CB", "M5", 10, (45, 45, 25), (0, 0, -1), through=[boss], washer=None, holes=False)
++        self.doc.recompute()
++        found = self.contact(ground=["F1_*"])
++        floating = {f["names"][0]: f for f in found.contact["floating"]}
++        self.assertEqual(sorted(floating), sorted([lifted.screw.Name, pin.Name, belt.Name]), found.contact["floating"])
++        self.assertTrue(0.1 < floating[lifted.screw.Name]["gap"] <= 0.3 + 1e-6, floating[lifted.screw.Name])
++        self.assertAlmostEqual(floating[belt.Name]["gap"], 0.2, places=4)
++        self.assertEqual(floating[belt.Name]["nearest"], "Pulley")
++        self.assertAlmostEqual(floating[pin.Name]["gap"], 0.2, places=4)  # the stem in its hole
++        self.assertEqual(found.contact["islands"], [])
++        missing = sorted(i.objects[0] for i in found if i.rule == "thread_missing")
++        self.assertEqual(missing, sorted([lifted.screw.Name, insert_screw.screw.Name]))
++        # the fixes: the head on its seat, the switch under the pin, the belt on its pulley, the
++        # insert in its boss and a nut on the lifted screw: nothing left
++        lifted.screw.Placement.Base.z -= 0.3
++        feat("TactSwitch", Part.makeBox(6, 6, 6.5, V(112, 12, 10)))
++        belt.Shape = Part.makeCylinder(12, 6, V(170, 30, 11)).cut(Part.makeCylinder(10, 6, V(170, 30, 11)))
++        feat("Insert", Part.makeCylinder(3.2, 8, V(45, 45, 17)).cut(Part.makeCylinder(2.1, 8, V(45, 45, 17))))
++        feat("Nut", Part.makeCylinder(4, 4, V(15, 15, -4)).cut(Part.makeCylinder(2.1, 4, V(15, 15, -4))))
++        self.doc.recompute()
++        found = self.contact(ground=["F1_*"])
++        self.assertEqual((found.contact["floating"], found.contact["islands"]), ([], []))
++        self.assertEqual([i for i in found if i.rule == "thread_missing"], [])
++
++    def test_500_parts_in_well_under_a_minute(self):
++        import time
++
++        base = self.doc.addObject("Part::Feature", "Base")
++        base.Shape = Part.makeBox(1000, 1000, 10)
++        n, k = 1, 0
++        while n < 500:
++            x, y = 20 + 60 * (k % 16), 20 + 60 * (k // 16)
++            post = self.doc.addObject("Part::Feature", "Post%03d" % k)
++            post.Shape = Part.makeCylinder(8, 30, App.Vector(x, y, 10))
++            cap = self.doc.addObject("Part::Feature", "Cap%03d" % k)
++            lift = 0.3 if k % 50 == 7 else 0.0  # five caps 0.3 mm above their post
++            cap.Shape = Part.makeBox(20, 20, 3, App.Vector(x - 10, y - 10, 40 + lift))
++            n, k = n + 2, k + 1
++        self.doc.recompute()
++        self.assertGreaterEqual(len(DesignCheck.parts(self.doc)), 500)
++        start = time.perf_counter()
++        found = self.contact()
++        seconds = time.perf_counter() - start
++        App.Console.PrintMessage("contact check of %d parts: %.2f s\n" % (len(DesignCheck.parts(self.doc)), seconds))
++        self.assertEqual(sorted(i.objects[0] for i in found), ["Cap007", "Cap057", "Cap107", "Cap157", "Cap207"])
++        self.assertLess(seconds, 20)
++
++
++class DesignCheckContactCommandLineTest(unittest.TestCase):
++    """--design-check contact, --ground, --contact-tolerance on the command line"""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.mkdtemp()
++        doc = App.newDocument("dccontactcli")
++        try:
++            box(doc, "F1_Base", 0, 0, 0, l=100, w=100, h=10)
++            box(doc, "Head", 50, 50, 10.3)
++            box(doc, "Lower", 10, 10, 12)
++            box(doc, "Upper", 10, 10, 22)
++            doc.recompute()
++            cls.path = os.path.join(cls.tmp, "m.FCStd")
++            doc.saveAs(cls.path)
++        finally:
++            App.closeDocument(doc.Name)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.tmp)
++
++    def test_contact(self):
++        code, data, log = design_check(self.path, "contact", "--ground", "F1_*")
++        self.assertEqual(code, 0, log)  # warnings: not a failure without --strict
++        self.assertEqual([c["check"] for c in data["checks"]], ["contact"])
++        self.assertEqual([(f["part"], f["nearest"]) for f in data["contact"]["floating"]], [("Head", "F1_Base")])
++        self.assertEqual([i["parts"] for i in data["contact"]["islands"]], [["Lower", "Upper"]])
++        self.assertEqual(sorted(i["rule"] for i in data["issues"]), ["contact_floating", "contact_island"])
++        self.assertIn("1 touching nothing, 1 islands", log)
++        self.assertIn("touches nothing: Head, 0.300 mm from F1_Base", log)
++        code, data, log = design_check(self.path, "contact", "--ground", "F1_*", "--strict")
++        self.assertEqual(code, 1, log)
++        code, data, log = design_check(self.path, "contact", "--contact-tolerance", "0.5", "--ground", "F1_*",
++                                       "--ground", "Lower")  # fmt: skip
++        self.assertEqual(code, 0, log)
++        self.assertEqual(data["contact"]["floating"], [])
++        self.assertEqual(data["contact"]["islands"], [])
++        code, data, log = design_check(self.path, "contact", "--ground", "Nope")
++        self.assertEqual(code, 1, log)
++        self.assertIn("--ground: no part matches 'Nope'", log)
++        self.assertNotIn("Traceback", log)
++        code, data, log = design_check(self.path, "contact", "--contact-tolerance", "abc")
++        self.assertEqual(code, 1, log)
++        self.assertIn("--contact-tolerance:", log)
++
++    def test_all_has_contact_and_says_the_ground(self):
++        code, data, log = design_check(self.path)
++        self.assertEqual(code, 0, log)
++        self.assertEqual(data["checks"][-1]["check"], "contact")
++        self.assertIn("contact_floating", [i["rule"] for i in data["issues"]])
++        self.assertIn("no --ground given", log)
++        self.assertEqual(data["contact"]["ground"]["given"], [])
++
++    def test_help(self):
++        import DrawingPdf
++
++        for lang, words in (("C", ("--design-check contact --ground", "--contact-tolerance")),
++                            ("ja_JP.UTF-8", ("土台にする部品", "ねじがかかっていない"))):  # fmt: skip
++            proc = subprocess.run([DrawingPdf._freecadcmd(), "--help"], capture_output=True, timeout=120,
++                                  stdin=subprocess.DEVNULL, env=dict(os.environ, LANG=lang, LC_ALL="", LC_MESSAGES=""))
++            out = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
++            for w in words:
++                self.assertIn(w, out)
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

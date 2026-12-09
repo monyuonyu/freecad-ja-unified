@@ -1,0 +1,160 @@
+From d8e4af81a27f4146c4690df710448f6d7486975b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:57:23 +0900
+Subject: [PATCH 842/866] -o: an IGES of faces sewn into its solid, the FCStd's
+ colours shown by the GUI
+
+- An IGES read as faces (the faces mode most writers use) was written to
+  STEP, BREP and IGES as faces without a solid; the faces that close are
+  sewn into a solid, as the pieces of a glTF are.
+- GuiDocument.xml written for the colours of an imported file had
+  HasExpansion: the GUI then read a tree state that is not there and
+  dropped the whole view data ("Reading failed from embedded file").
+- A mesh format written empty from lines only says why (no faces to make
+  triangles from), as the others do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliExport.py     | 42 +++++++++++++++++++++++++-------
+ src/Mod/Unified/CliWriters.py    |  2 +-
+ src/Mod/Unified/TestCliExport.py | 15 +++++++++++-
+ 3 files changed, 48 insertions(+), 11 deletions(-)
+
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index eae9e074d..6868e39a6 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -24,7 +24,8 @@ objects(doc, path) gives the objects to write to path:
+ - IGES: by Import (as STEP: colours, the parts of an assembly) with the solids as solids.
+ - SVG: a 3D model as the hidden-line view of --export-svg, a drawing by importSVG; .FCStd and
+   .pdf: CliWriters.py (the document as read; the drawing pages, or a drawing made for the model).
+-- Read from a glTF: the pieces of a node (one shell of triangles per mesh) joined into one solid.
++- Read from a glTF: the pieces of a node (one shell of triangles per mesh) joined into one solid;
++  read from an IGES: faces that close sewn into a solid.
+ - A 2D drawing to a mesh: the lines cannot be triangles; one line says how many are not written.
+ 
+ From a drawing (DWG, DXF, Jw_cad) with 3D solids to STEP/IGES/BREP: the solids only, the 2D objects
+@@ -422,10 +423,19 @@ def join_gltf_nodes(doc, path, notice=True):
+                 "%s: the glTF meshes of '%s' (%d pieces, %d triangles) joined into %s of %d faces\n"
+                 % (os.path.basename(path), name, len(kids), triangles,
+                    "one solid" if closed else "one shell (they do not close)", len(joined.Faces)))  # fmt: skip
+-    # a mesh read without a node of its own: its shell made a solid where it is
++    joined_n += sew_free_faces(doc, path, "the glTF mesh", notice)
++    if joined_n:
++        doc.recompute()
++    return joined_n
++
++
++def sew_free_faces(doc, path, what, notice=True):
++    """Each object at the top of the tree whose shape is faces without a solid, made a solid where
++    the faces close (sewn, flat neighbours merged); returns the number made"""
++    n = 0
+     for o in [o for o in doc.Objects if o.TypeId == "Part::Feature" and not _in_container(o)]:
+         sh = o.Shape
+-        if sh.isNull() or sh.Solids or not sh.Faces or not sh.Shells:
++        if sh.isNull() or sh.Solids or not sh.Faces:
+             continue
+         cols = _imported_colors.get((doc.Name, o.Name))
+         local = sh.copy()
+@@ -440,13 +450,23 @@ def join_gltf_nodes(doc, path, notice=True):
+             _imported_colors[(doc.Name, o.Name)] = cols
+         else:
+             _imported_colors.pop((doc.Name, o.Name), None)
+-        joined_n += 1
++        n += 1
+         if notice:
+-            App.Console.PrintMessage("%s: the glTF mesh '%s' (%d triangles) joined into one solid of %d faces\n"
+-                                     % (os.path.basename(path), o.Label, len(sh.Faces), len(joined.Faces)))  # fmt: skip
+-    if joined_n:
++            App.Console.PrintMessage("%s: %s '%s' (%d faces, no solid) sewn into one solid of %d faces\n"
++                                     % (os.path.basename(path), what, o.Label, len(sh.Faces), len(joined.Faces)))  # fmt: skip
++    if n:
+         doc.recompute()
+-    return joined_n
++    return n
++
++
++# IGES read: the faces of a solid without the solid (an IGES written in the faces mode, the default
++# of most writers and of FreeCAD's preference): sewn into the solid they close
++IGES_SOURCES = {"iges", "igs"}
++
++
++def from_iges():
++    """Whether an input file of the command line is an IGES"""
++    return any(os.path.splitext(f)[1].lower().lstrip(".") in IGES_SOURCES for f in _sources())
+ 
+ 
+ def _say_lines_left_out(objs, path):
+@@ -479,6 +499,8 @@ def prepare(path):
+     doc = App.ActiveDocument
+     if doc is not None and from_gltf():
+         join_gltf_nodes(doc, path)
++    elif doc is not None and from_iges():
++        sew_free_faces(doc, path, "the IGES shape")
+     selected = objects(doc, path) if doc is not None else []
+     if kind(path) == "mesh" and doc is not None:
+         _say_lines_left_out(selected, path)
+@@ -646,11 +668,13 @@ def _gltf_triangles(path):
+ def check(path, given):
+     """What the file written at path lost of the objects given (a sentence), or None"""
+     ext = os.path.splitext(path)[1].lower().lstrip(".")
++    solids, faces, edges, tris = _counts(given)
+     if os.path.getsize(path) == 0:
++        if kind(path) == "mesh" and not (faces or tris):
++            return "it was written without triangles: the objects have no faces (lines, texts) to make them from"
+         return "it was written empty"
+     if os.path.getsize(path) > READ_BACK_LIMIT:
+         return None  # reading it again would take as long as writing it: only the size is checked
+-    solids, faces, edges, tris = _counts(given)
+     if ext in ("step", "stp", "iges", "igs", "brep", "brp"):
+         import Part
+ 
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index c6d2e7773..600eb986a 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -69,7 +69,7 @@ def gui_document(colored):
+     from xml.sax.saxutils import quoteattr
+ 
+     files = {}
+-    lines = ["<?xml version='1.0' encoding='utf-8'?>", '<Document SchemaVersion="1" HasExpansion="0">',
++    lines = ["<?xml version='1.0' encoding='utf-8'?>", '<Document SchemaVersion="1">',
+              '    <ViewProviderData Count="%d">' % len(colored)]  # fmt: skip
+     for i, (obj, cols) in enumerate(colored):
+         name = "ShapeAppearance" + (str(i) if i else "")
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 949025111..562d6e256 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -540,6 +540,19 @@ class NewOutputsTest(unittest.TestCase):
+         self.assertEqual(len(shape.Solids), 1)
+         self.assertAlmostEqual(shape.Volume, 60 * 40 * 20 - 3.141592653589793 * 25 * 20, delta=1)
+ 
++    def test_an_iges_of_faces_is_a_solid_again(self):
++        # an IGES written in the faces mode (the default) was a STEP of 6 faces and no solid
++        src = os.path.join(self.tmp, "faces.iges")
++        Part.makeBox(10, 20, 30).exportIges(src)
++        self.assertEqual(len(Part.read(src).Solids), 0)
++        out = os.path.join(self.tmp, "faces.step")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("sewn into one solid", log)
++        shape = Part.read(out)
++        self.assertEqual(len(shape.Solids), 1)
++        self.assertAlmostEqual(shape.Volume, 6000, delta=1e-3)
++
+     def test_svg_of_a_model(self):
+         src = self.save(make_body)
+         out = os.path.join(self.tmp, "m.svg")
+@@ -644,7 +657,7 @@ class NewOutputsTest(unittest.TestCase):
+         out = os.path.join(self.tmp, "out.step")
+         code, log = convert(src, out)
+         self.assertEqual(code, 0, log)
+-        self.assertIn("joined into one solid", log)
++        self.assertRegex(log, "(joined|sewn) into one solid")
+         shape = Part.read(out)
+         self.assertEqual(len(shape.Solids), 1)
+         self.assertAlmostEqual(shape.Volume, 1000, delta=0.1)
+-- 
+2.43.0
+

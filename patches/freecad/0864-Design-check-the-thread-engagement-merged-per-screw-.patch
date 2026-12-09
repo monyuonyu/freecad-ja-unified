@@ -1,0 +1,872 @@
+From 0aa36e01df7db595ea00f5c91d84276fe5d22162 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 22:55:28 +0900
+Subject: [PATCH 864/866] Design check: the thread engagement merged per screw,
+ nuts and T-nuts judged as such
+
+A field report (v0.10.0, about 550 parts): some 40 thread_short warnings
+"4.0 mm wanted" for M5 bolts in stainless T-nuts 4.1 thick that could not be
+cleared. Measured, the M5x18 bolts end 0.45 mm before the far end of the
+T-nut: 3.65 mm engaged, compared with 0.8 d.
+
+- The engagement of a screw is measured as a whole (_engagement): the round
+  faces of its shank on one axis and the coaxial hole faces of one radius
+  are put together first. A shank or a hole in two faces gave two short
+  pieces, each taken for the whole.
+- A nut-like part (a hole through it, at most 1.0 d long): a screw through
+  it holds by all of it (a note "through the nut" if thinner than 0.8 d, a
+  warning if thinner than 0.5 d); a tip stopping inside within a pitch of
+  its end is a note with what is left; less is still a warning (M5x16:
+  1.65 mm; the 0.8 mm case of the report).
+- ThreadLength / FastenerThreadLength on the female part (or the original
+  of a link) is its thread's length; the hex nuts of the fastener tool and
+  the parts shelf carry their height. The shelf has no T-nuts.
+- The warning and the note say how far the next part is beyond the tip (a
+  T-slot's bottom) and the longest standard length that fits there, or that
+  none does; never a longer bolt blindly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py                | 381 ++++++++++++++++--
+ src/Mod/Unified/Fastener.py                   |   3 +
+ .../Gui/Resources/translations/Unified_ja.ts  |  44 ++
+ src/Mod/Unified/PartsShelf.py                 |   5 +
+ src/Mod/Unified/TestDesignCheck.py            | 222 ++++++++++
+ src/Mod/Unified/design-check.md               |  16 +
+ 6 files changed, 640 insertions(+), 31 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 52eee0599..bd432292d 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -82,6 +82,7 @@ RULES = {
+     "floating": QT_TRANSLATE_NOOP("DesignCheck", "Part touches no other part"),
+     "thread_fit": QT_TRANSLATE_NOOP("DesignCheck", "Screws in threaded holes"),
+     "thread_short": QT_TRANSLATE_NOOP("DesignCheck", "Thread engagement too short"),
++    "thread_nut": QT_TRANSLATE_NOOP("DesignCheck", "Screw through or in a nut"),
+     "drawing_dim": QT_TRANSLATE_NOOP("DesignCheck", "Drawing dimension lost its geometry"),
+     "drawing_view": QT_TRANSLATE_NOOP("DesignCheck", "Drawing view shows nothing"),
+     "empty_body": QT_TRANSLATE_NOOP("DesignCheck", "Part has no shape"),
+@@ -105,7 +106,8 @@ CHECK_RULES = {
+     "sketches": ["sketch_conflict", "sketch_redundant", "sketch_malformed", "sketch_free"],
+     "drawings": ["drawing_dim", "drawing_view"],
+     "assemblies": ["joint_broken"],
+-    "interference": ["interference", "interference_unchecked", "thread_fit", "thread_short", "thread_engagement",
++    "interference": ["interference", "interference_unchecked", "thread_fit", "thread_short", "thread_nut",
++                     "thread_engagement",
+                      "overlap_allowed", "floating"],
+     "contact": ["contact_floating", "contact_island", "thread_missing"],
+ }
+@@ -137,6 +139,8 @@ class Issue:
+         # the move that fixes it, a suggestion (suggest_fix): {"kind", "names", "parts", "vector",
+         # "distance", "direction", "other", "text", ...}; "fix" in the JSON
+         self.move = None
++        # the worst value for rule_groups: (a key, the smallest is the worst; a text). None: by the volume
++        self.worst = None
+ 
+     def as_dict(self, doc=None):
+         def label(n):
+@@ -728,10 +732,111 @@ def _thread_fit(x, y, volume, faces):
+                     if info is None or length > info["engaged"]:
+                         info = {"d": 2 * big, "engaged": length, "hole": hole}
+         if ring > 0 and volume <= ring * 1.05 + 1e-3:
++            # the engagement of the whole screw, its faces put together (_engagement)
++            merged = _engagement(screw, nut, faces, d=info["d"])
++            if merged is not None:
++                info = merged
++            info["screw_first"] = screw is x
+             return info
+     return None
+ 
+ 
++def _merge_spans(spans, gap=1e-3):
++    """[(lo, hi)] put together where they touch or overlap: [[lo, hi]], in order"""
++    out = []
++    for lo, hi in sorted(spans):
++        if out and lo <= out[-1][1] + gap:
++            out[-1][1] = max(out[-1][1], hi)
++        else:
++            out.append([lo, hi])
++    return out
++
++
++def _span_overlap(spans, lo, hi):
++    return sum(max(0.0, min(b, hi) - max(a, lo)) for a, b in spans)
++
++
++def _engagement(screw, nut, faces, d=None, axis=None, known=None):
++    """The thread of one screw (solid) in one part (solid), merged along the axis: the round faces
++    of the shank on one axis and the coaxial hole faces of one radius are put together before
++    their lengths are compared (a shank or a hole drawn in two faces gave two short pieces, each
++    taken for the whole engagement). d, axis: only the shank of that diameter and direction;
++    known: the shank from the fastener's data (start, axis head to tip, length, d).
++    Returns None or {"d", "engaged" (the length of the shank inside the hole), "hole" (the hole's
++    length), "through" (the shank goes out of the far end of the hole), "open" (the hole goes
++    through the part: a nut), "left" (from the tip to the far end of the hole; < 0 beyond it),
++    "tip", "dir" (from the head toward the tip), "center"}"""
++    holes = [(f, s) for f, s, shaft in _round_faces_cached(nut, faces) if not shaft]
++    if not holes:
++        return None
++    groups = []  # [radius, axis, a point on it, [spans], head toward +axis (None: not known)]
++    if known is not None:
++        start, kaxis, length, kd = known
++        start, kaxis = App.Vector(*start), App.Vector(*kaxis)
++        kaxis.normalize()
++        t0 = kaxis.dot(start)
++        groups.append([kd / 2.0, kaxis, start, [(t0, t0 + length)], True])
++    else:
++        for f, s, shaft in _round_faces_cached(screw, faces):
++            if not shaft or (d and abs(2 * s.Radius - d) > 0.05 * d + 0.05):
++                continue
++            a = App.Vector(s.Axis)
++            a.normalize()
++            if axis is not None and abs(abs(a.dot(axis)) - 1) > 1e-6:
++                continue
++            for g in groups:
++                off = s.Center - g[2]
++                if abs(g[0] - s.Radius) <= 1e-3 and abs(abs(g[1].dot(a)) - 1) <= 1e-6 \
++                        and (off - g[1] * off.dot(g[1])).Length <= 1e-3:
++                    g[3].append(_axial_range(f, g[1]))
++                    break
++            else:
++                groups.append([s.Radius, a, App.Vector(s.Center), [_axial_range(f, a)], None])
++    best = None
++    for r, a, p, spans, head_low in groups:
++        shank = _merge_spans(spans)
++        by_radius = {}
++        for fb, sb in holes:
++            if not 0 < r - sb.Radius <= 0.2 * r or abs(abs(a.dot(sb.Axis)) - 1) > 1e-6:
++                continue
++            off = sb.Center - p
++            if (off - a * off.dot(a)).Length > 1e-3:
++                continue
++            key = round(sb.Radius, 3)
++            by_radius.setdefault(key, []).append(_axial_range(fb, a))
++        for hole_spans in by_radius.values():
++            for h0, h1 in _merge_spans(hole_spans):
++                engaged = _span_overlap(shank, h0, h1)
++                if engaged <= 1e-6 or (best is not None and engaged <= best["engaged"]):
++                    continue
++                s0, s1 = max(shank, key=lambda s: _span_overlap([s], h0, h1))
++                low = head_low
++                if low is None:
++                    # the head is on the side where the solid goes further beyond the shank (or,
++                    # for a plain pin, beyond the hole)
++                    ts = [a.dot(v.Point) for v in screw.Vertexes] or [s0, s1]
++                    lo_out, hi_out = s0 - min(ts), max(ts) - s1
++                    if abs(lo_out - hi_out) > 1e-3:
++                        low = lo_out > hi_out
++                    else:
++                        low = h0 - min(ts) >= max(ts) - h1
++                tip_t, left = (s1, h1 - s1) if low else (s0, s0 - h0)
++
++                def at(t):
++                    return p + a * (t - a.dot(p))
++
++                try:
++                    opened = not nut.isInside(at(h0 - 0.05), 1e-6, True) and not nut.isInside(at(h1 + 0.05), 1e-6, True)
++                except Exception:
++                    opened = False
++                direction = a if low else a * -1
++                best = {"d": 2 * r, "engaged": engaged, "hole": h1 - h0,
++                        "through": left < -0.01 and engaged >= h1 - h0 - 0.01, "open": opened, "left": left,
++                        "tip": tuple(at(tip_t)), "dir": tuple(direction),
++                        "center": tuple(at((max(h0, s0) + min(h1, s1)) / 2))}  # fmt: skip
++    return best
++
++
+ def _common_volume(a, b):
+     """(重なりの体積, 重なりの中心)。立体が何個もまとまった形（ブラケット 68 個の部品）どうしの common は
+     失敗したり 0 を返したりする: 立体の組ごとに外形の箱で絞って測り、足す。測れなければ (None, None)
+@@ -915,12 +1020,11 @@ def _measure_overlaps(items, wanted, opt):
+         if fit:
+             fits[pair] = fits.get(pair, 0) + 1  # a screw in its threaded hole: not an overlap
+             opt.setdefault("thread_lengths", {}).setdefault(pair, []).append(fit["engaged"])
+-            # the thread holds by its length in the hole: at least engagement_d × the diameter
+-            # (a nut's height), or all of a shorter hole
+-            need = min(opt.get("engagement_d", 0.8) * fit["d"], fit["hole"])
+-            if fit["engaged"] < need - 0.05:
+-                opt.setdefault("thread_short", {}).setdefault(pair, []).append(
+-                    (fit["d"], fit["engaged"], need, solids[i].BoundBox.intersected(solids[j].BoundBox).Center))
++            # judged by _thread_issues, with the female part's ThreadLength and the parts around
++            fit["screw"] = owner[i] if fit.get("screw_first", True) else owner[j]
++            if "center" not in fit:
++                fit["center"] = tuple(solids[i].BoundBox.intersected(solids[j].BoundBox).Center)
++            opt.setdefault("thread_evals", {}).setdefault(pair, []).append(fit)
+             continue
+         out[pair][0] += volume
+         # Where they overlap: the centre of mass of the common part, weighted by the volume over
+@@ -1116,7 +1220,7 @@ def iter_interference(doc, issues, opt, shapes):
+             if detail is not None and detail["allowed"]:
+                 t = True
+                 v, center = detail["volume"], detail["center"] or center
+-                _said_allowed(doc, issues, opt, na, nb, detail)
++                _said_allowed(doc, issues, opt, na, nb, detail, shapes)
+         if v > opt["interference_mm3"]:
+             la, lb = doc.getObject(na).Label, doc.getObject(nb).Label
+             if detail is not None and detail["allowed"]:
+@@ -1135,20 +1239,14 @@ def iter_interference(doc, issues, opt, shapes):
+                 issue.allowed_volume = sum(x["volume"] for x in detail["allowed"])
+             issues.append(issue)
+         fitted = opt.get("thread_fits", {}).get((na, nb)) or opt.get("thread_fits", {}).get((nb, na))
+-        short = opt.get("thread_short", {}).get((na, nb)) or opt.get("thread_short", {}).get((nb, na))
++        evals = opt.get("thread_evals", {}).get((na, nb)) or opt.get("thread_evals", {}).get((nb, na)) or []
+         lengths = opt.get("thread_lengths", {}).get((na, nb)) or opt.get("thread_lengths", {}).get((nb, na)) or []
+         if fitted:
+-            _FIT_CACHE[k_ab] = (fitted, short, lengths)
++            _FIT_CACHE[k_ab] = (fitted, evals, lengths)
+         elif k_ab in _FIT_CACHE:
+-            fitted, short, lengths = _FIT_CACHE[k_ab]  # measured in an earlier check of the same shapes
+-        if short:
+-            d, engaged, need, where = min(short, key=lambda s: s[1] - s[2])
+-            issues.append(Issue(WARNING, "thread_short",
+-                                translate("DesignCheck", "{0} and {1}: {2} screws hold by too short a thread (M{3:g}: "
+-                                          "{4:.1f} mm in the hole, {5:.1f} mm wanted)").format(
+-                                    doc.getObject(na).Label, doc.getObject(nb).Label, len(short), round(d, 1),
+-                                    engaged, need),
+-                                [na, nb], where))  # fmt: skip
++            fitted, evals, lengths = _FIT_CACHE[k_ab]  # measured in an earlier check of the same shapes
++        if evals:
++            _thread_issues(doc, issues, opt, na, nb, evals, shapes)
+         if fitted:
+             t = True
+             issues.append(Issue(INFO, "thread_fit",
+@@ -1171,6 +1269,221 @@ def iter_interference(doc, issues, opt, shapes):
+                                     fix="snap" if _movable(doc.getObject(n)) else None))
+ 
+ 
++def female_thread_length(obj):
++    """The length of the thread of a nut or a tapped part, said by its ThreadLength or
++    FastenerThreadLength (on the part, or on the original of a link), or None. A T-nut drawn with
++    one bore through its neck and its body has less thread than its bore"""
++    if obj is None:
++        return None
++    try:
++        target = obj.getLinkedObject(True)
++    except Exception:
++        target = obj
++    for o in (obj, target):
++        for name in ("ThreadLength", "FastenerThreadLength"):
++            v = getattr(o, name, None)
++            try:
++                v = float(getattr(v, "Value", v))
++            except (TypeError, ValueError):
++                continue
++            if v > 0:
++                return v
++    return None
++
++
++def _thread_verdict(e, thread_length, opt):
++    """How a screw holds in a nut or a tapped part (e: _engagement). None when it holds, else
++    (kind, values): "short" (engaged, wanted, the nut's thread or None): too little thread, a WARNING; "thin" (thread,
++    wanted): through a nut too thin, a WARNING; "through" (thread): through a nut thinner than
++    engagement_d x d, a note; "inside" (engaged, thread, left): the tip stops inside a nut within
++    nut_end_pitches pitches of its far end, a note.
++    A nut: the hole goes through the part and is at most nut_like_d x d long"""
++    d, hole = e["d"], e["hole"]
++    L = min(hole, thread_length) if thread_length else hole
++    engaged = min(e["engaged"], L)
++    size = _metric_size(d)
++    pitch = COARSE_PITCH[size] if size is not None else 0.15 * d
++    want = opt.get("engagement_d", 0.8) * d
++    need = min(want, L)
++    least = opt.get("min_nut_engagement_d", 0.5) * d
++    thin = L < least - 0.05
++    nut = bool(e.get("open")) and L <= opt.get("nut_like_d", 1.0) * d + 0.05
++    if e.get("through"):
++        if thin:
++            return "thin", (L, least)
++        if L < want - 0.05:
++            return "through", (L,)
++        return None
++    if engaged >= need - 0.05:
++        return None
++    if nut and not thin:
++        enough = L - opt.get("nut_end_pitches", 1.0) * pitch
++        if engaged >= enough - 0.05:
++            return "inside", (engaged, L, max(0.0, e.get("left", L - engaged)))
++        return "short", (engaged, min(need, enough), L)
++    return "short", (engaged, need, None)
++
++
++def _screw_lengths(obj):
++    """(length, the standard lengths, size name) of a screw of the fastener tool or the parts
++    shelf, or None"""
++    try:
++        target = obj.getLinkedObject(True)
++    except Exception:
++        target = obj
++    try:
++        kind = str(getattr(target, "FastenerKind", "") or "")
++        if kind:
++            import Fastener
++
++            size = str(target.FastenerSize)
++            length = float(getattr(target.FastenerLength, "Value", target.FastenerLength))
++            return (length, Fastener.standard_lengths(kind, size), size) if length > 0 else None
++        key = str(getattr(target, "ShelfKey", "") or "")
++        if key.startswith("fastener:"):
++            import PartsShelf
++
++            _, kind, size, length = key.split(":")[:4]
++            if length:
++                return float(length), PartsShelf.standard_lengths(kind, size), size
++    except Exception:
++        pass
++    return None
++
++
++def _tip_gap(shapes, screw, tip, direction, d, reach):
++    """From the tip of a screw along its axis to the next part (on the axis and at 0.35 d around
++    it): (distance, name), or (None, None) when there is nothing within reach. A T-slot's bottom
++    is often there: a longer bolt hits it"""
++    import Part
++
++    tip, direction = App.Vector(*tip), App.Vector(*direction)
++    side = direction.cross(App.Vector(0, 0, 1))
++    if side.Length < 1e-6:
++        side = direction.cross(App.Vector(1, 0, 0))
++    side.normalize()
++    other = direction.cross(side)
++    starts = [tip] + [tip + v * (0.35 * d) for v in (side, side * -1, other, other * -1)]
++    lines = [Part.makeLine(p, p + direction * reach) for p in starts]
++    box = App.BoundBox()
++    for line in lines:
++        box.add(line.BoundBox)
++    best = (None, None)
++    for n, shape in (shapes or {}).items():
++        if n == screw or not shape.BoundBox.intersect(box):
++            continue
++        for solid in shape.Solids or [shape]:
++            if not solid.BoundBox.intersect(box):
++                continue
++            for p, line in zip(starts, lines):
++                try:
++                    hit = solid.common(line)
++                except Exception:
++                    continue
++                for v in hit.Vertexes:
++                    t = (v.Point - p).dot(direction)
++                    if t >= -1e-6 and (best[0] is None or t < best[0]):
++                        best = (max(0.0, t), n)
++    return best
++
++
++def _tip_text(doc, shapes, e, opt, nut):
++    """What is beyond the tip of a screw that holds too little, and the standard length that
++    fits there (never a longer bolt into the bottom of a T-slot): a text, or "" """
++    d = e["d"]
++    if shapes is None or "tip" not in e:
++        return ""
++    reach = max(10.0, 3 * d)
++    gap, hit = _tip_gap(shapes, e["screw"], e["tip"], e["dir"], d, reach)
++    said = []
++    lengths = _screw_lengths(doc.getObject(e["screw"]))
++    size = _metric_size(d)
++    pitch = COARSE_PITCH[size] if size is not None else 0.15 * d
++    if hit is not None:
++        said.append(translate("DesignCheck", "from the tip to the next part ({0}): {1:.1f} mm").format(
++            doc.getObject(hit).Label, gap))
++        if lengths:
++            length, standard, name = lengths
++            room = gap - opt.get("tip_clearance_mm", 0.5)
++            fits = [x for x in standard if length + 1e-6 < x <= length + room + 1e-6]
++            if fits:
++                said.append(translate("DesignCheck", "{0}×{1:g} fits there").format(name, max(fits)))
++            else:
++                said.append(translate("DesignCheck", "no longer standard length fits there"))
++    elif nut:
++        said.append(translate("DesignCheck", "nothing within {0:g} mm beyond the tip; a bolt usually comes out "
++                              "of a nut by 1-2 threads").format(reach))  # fmt: skip
++        if lengths:
++            length, standard, name = lengths
++            want = length + max(0.0, e.get("left", 0.0)) + pitch
++            longer = [x for x in standard if x >= want - 1e-6]
++            if longer:
++                said.append(translate("DesignCheck", "{0}×{1:g} comes out of it").format(name, min(longer)))
++    return "; ".join(said)
++
++
++def _thread_issues(doc, issues, opt, na, nb, evals, shapes=None):
++    """The screws of a pair of parts judged as wholes (_engagement, _thread_verdict): a warning
++    for those that hold by too little thread, a note for those through a thin nut or stopping just
++    inside it, with what is beyond the tip"""
++    la, lb = doc.getObject(na).Label, doc.getObject(nb).Label
++    found = {}
++    for e in evals:
++        nut_name = nb if e.get("screw", na) == na else na
++        e = dict(e, screw=e.get("screw", na))
++        v = _thread_verdict(e, female_thread_length(doc.getObject(nut_name)), opt)
++        if v is not None:
++            found.setdefault(v[0], []).append((e, v[1]))
++
++    def where(e):
++        c = e.get("center")
++        return App.Vector(*c) if c is not None else None
++
++    def with_tip(text, e, nut):
++        tip = _tip_text(doc, shapes, e, opt, nut)
++        return text + ("; " + tip if tip else "")
++
++    if "short" in found:
++        e, (engaged, need, nut_thread) = min(found["short"], key=lambda x: x[1][0] - x[1][1])
++        nut = nut_thread is not None
++        if nut:
++            text = translate("DesignCheck", "{0} and {1}: {2} screws hold by too short a thread in a nut (M{3:g}: "
++                             "{4:.1f} mm in it, {5:.1f} mm wanted: its {6:.1f} mm less a pitch)").format(
++                la, lb, len(found["short"]), round(e["d"], 1), engaged, need, nut_thread)  # fmt: skip
++        else:
++            text = translate("DesignCheck", "{0} and {1}: {2} screws hold by too short a thread (M{3:g}: "
++                             "{4:.1f} mm in the hole, {5:.1f} mm wanted)").format(
++                la, lb, len(found["short"]), round(e["d"], 1), engaged, need)  # fmt: skip
++        issue = Issue(WARNING, "thread_short", with_tip(text, e, nut), [na, nb], where(e))
++        issue.worst = (engaged - need, "%.1f / %.1f mm" % (engaged, need))
++        issues.append(issue)
++    if "thin" in found:
++        e, (L, least) = min(found["thin"], key=lambda x: x[1][0])
++        issue = Issue(WARNING, "thread_short",
++                      translate("DesignCheck", "{0} and {1}: {2} screws through a nut too thin to hold (M{3:g}: its "
++                                "thread {4:.1f} mm, at least {5:.1f} mm wanted)").format(
++                          la, lb, len(found["thin"]), round(e["d"], 1), L, least),
++                      [na, nb], where(e))  # fmt: skip
++        issue.worst = (L - least, "%.1f / %.1f mm" % (L, least))
++        issues.append(issue)
++    if "through" in found:
++        e, (L,) = min(found["through"], key=lambda x: x[1][0])
++        issues.append(Issue(INFO, "thread_nut",
++                            translate("DesignCheck", "{0} and {1}: {2} screws through the nut (M{3:g}: the engagement "
++                                      "is the nut's thickness, {4:.1f} mm)").format(
++                                la, lb, len(found["through"]), round(e["d"], 1), L),
++                            [na, nb], where(e)))  # fmt: skip
++    if "inside" in found:
++        e, (engaged, L, left) = max(found["inside"], key=lambda x: x[1][2])
++        text = translate("DesignCheck", "{0} and {1}: {2} screws end inside the nut (M{3:g}: {4:.1f} of its "
++                         "{5:.1f} mm, {6:.2f} mm left to its end); enough").format(
++            la, lb, len(found["inside"]), round(e["d"], 1), engaged, L, left)  # fmt: skip
++        issue = Issue(INFO, "thread_nut", with_tip(text, e, True), [na, nb], where(e))
++        issue.extra["left"] = round(left, 3)
++        issue.worst = (-left, translate("DesignCheck", "{0:.2f} mm left").format(left))
++        issues.append(issue)
++
++
+ def _lengths_text(lengths):
+     """8.0, or 6.0-8.0 for several screws"""
+     if not lengths:
+@@ -1179,7 +1492,7 @@ def _lengths_text(lengths):
+     return "%.1f" % lo if hi - lo < 0.05 else "%.1f-%.1f" % (lo, hi)
+ 
+ 
+-def _said_allowed(doc, issues, opt, na, nb, detail):
++def _said_allowed(doc, issues, opt, na, nb, detail, shapes=None):
+     """What was allowed in the overlap of na and nb, in the result: the thread engagement of the
+     screws (「ねじのかかり」, with its length; a short one warned of) and the overlap inside the
+     regions allowed for the pair. Kept in opt["allowed"] for the JSON"""
+@@ -1199,15 +1512,12 @@ def _said_allowed(doc, issues, opt, na, nb, detail):
+             log.append({"kind": "thread", "a": la, "b": lb, "names": [na, nb], "volume": round(x["volume"], 3),
+                         "length": round(x["length"], 3), "d": round(x["d"], 3),
+                         "center": [round(c, 3) for c in x["center"]]})  # fmt: skip
+-        shorts = [x for x in threads if x["length"] < min(opt.get("engagement_d", 0.8) * x["d"], x["hole"]) - 0.05]
+-        if shorts:
+-            x = min(shorts, key=lambda s: s["length"])
+-            need = min(opt.get("engagement_d", 0.8) * x["d"], x["hole"])
+-            issues.append(Issue(WARNING, "thread_short",
+-                                translate("DesignCheck", "{0} and {1}: {2} screws hold by too short a thread (M{3:g}: "
+-                                          "{4:.1f} mm in the hole, {5:.1f} mm wanted)").format(
+-                                    la, lb, len(shorts), round(x["d"], 1), x["length"], need),
+-                                [na, nb], x["center"]))  # fmt: skip
++        # the engagement of each screw, its pieces put together (_engagement), judged as a whole
++        evals = []
++        for e in detail.get("threads") or []:
++            e = dict(e, screw=na if e.get("screw_in_a") else nb)
++            evals.append(e)
++        _thread_issues(doc, issues, opt, na, nb, evals, shapes)
+     by_entry = {}
+     for x in detail["allowed"]:
+         if x["kind"] == "region":
+@@ -3072,7 +3382,7 @@ def _overlap_detail(a, b, regions, hints):
+     "count", "allowed": [{"kind": "thread"|"region", "volume", ...}]}, or None when a boolean
+     failed"""
+     shapes = [(w, e, region_shape(e["region"])) for w, e in regions]
+-    pieces, allowed = [], []
++    pieces, allowed, threads = [], [], []
+     # the solids kept alive while the cache of their round faces (by id) is in use
+     faces = {}
+     solids_a, solids_b = a.Solids or [a], b.Solids or [b]
+@@ -3092,6 +3402,7 @@ def _overlap_detail(a, b, regions, hints):
+                 continue
+             try:
+                 for screw, other, hint in ((x, y, hints[0]), (y, x, hints[1])):
++                    engaged = None
+                     for t in _thread_regions(screw, other, hint, faces):
+                         rs = region_shape(t["region"])
+                         inside = c.common(rs)
+@@ -3101,6 +3412,14 @@ def _overlap_detail(a, b, regions, hints):
+                                             "length": _extent_along(inside, t["axis"]),
+                                             "center": inside.BoundBox.Center})  # fmt: skip
+                             c = c.cut(rs)
++                            engaged = engaged or t
++                    if engaged is not None:
++                        # the screw's engagement as a whole, for the check of its length
++                        known = hint[1] if isinstance(hint, tuple) else None
++                        e = _engagement(screw, other, faces, d=engaged["d"], axis=engaged["axis"], known=known)
++                        if e is not None:
++                            e["screw_in_a"] = screw is x
++                            threads.append(e)
+                 for w, e, rs in shapes:
+                     inside = c.common(rs)
+                     vin = inside.Volume
+@@ -3114,7 +3433,7 @@ def _overlap_detail(a, b, regions, hints):
+             if v > 1e-9:
+                 pieces.append(c)
+     total = sum(p.Volume for p in pieces)
+-    out = {"pieces": pieces, "volume": total, "allowed": allowed, "center": None, "bbox": None,
++    out = {"pieces": pieces, "volume": total, "allowed": allowed, "threads": threads, "center": None, "bbox": None,
+            "count": sum(max(1, len(p.Solids)) for p in pieces)}  # fmt: skip
+     if pieces:
+         bb = App.BoundBox()
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+index f973836bf..9acd009de 100644
+--- a/src/Mod/Unified/Fastener.py
++++ b/src/Mod/Unified/Fastener.py
+@@ -331,6 +331,9 @@ def fastener_original(doc, kind, size, length=None):
+     _set(obj, "FastenerTapDrill", "App::PropertyLength", float(info["tap_drill"]), "Tap drill of the thread")
+     _set(obj, "FastenerThreadPitch", "App::PropertyFloat", float(info["pitch"]), "Pitch of the thread (coarse)")
+     _set(obj, "FastenerThreadDiameter", "App::PropertyLength", d, "Nominal diameter of the thread")
++    if key == "hex_nut":
++        _set(obj, "FastenerThreadLength", "App::PropertyLength", float(dims(key, s)["m"]),
++             "Length of the nut's thread (its height): the design check's thread engagement")
+     if key in SCREWS:
+         start = -dims(key, s)["k"] if key == "countersunk" else 0.0
+         _set(obj, "FastenerShankDiameter", "App::PropertyLength", d,
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index f749a0000..9af948886 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -951,6 +951,50 @@
+         <source>where (the box of the overlaps)</source>
+         <translation>場所（重なりの箱）</translation>
+     </message>
++    <message>
++        <source>Screw through or in a nut</source>
++        <translation>ナットを貫通・ナットの中で止まる</translation>
++    </message>
++    <message>
++        <source>{0} and {1}: {2} screws through the nut (M{3:g}: the engagement is the nut's thickness, {4:.1f} mm)</source>
++        <translation>{0} と {1}: ねじ {2} 本がナットを貫通（M{3:g}: かかりはナットの厚さ {4:.1f} mm）</translation>
++    </message>
++    <message>
++        <source>{0} and {1}: {2} screws end inside the nut (M{3:g}: {4:.1f} of its {5:.1f} mm, {6:.2f} mm left to its end); enough</source>
++        <translation>{0} と {1}: ねじ {2} 本の先端がナットの中で止まっている（M{3:g}: {5:.1f} mm のうち {4:.1f} mm、残り {6:.2f} mm）。かかりは足りる</translation>
++    </message>
++    <message>
++        <source>{0} and {1}: {2} screws through a nut too thin to hold (M{3:g}: its thread {4:.1f} mm, at least {5:.1f} mm wanted)</source>
++        <translation>{0} と {1}: ねじ {2} 本が薄すぎるナットを貫通（M{3:g}: ナットのねじ {4:.1f} mm、{5:.1f} mm は欲しい）</translation>
++    </message>
++    <message>
++        <source>{0} and {1}: {2} screws hold by too short a thread in a nut (M{3:g}: {4:.1f} mm in it, {5:.1f} mm wanted: its {6:.1f} mm less a pitch)</source>
++        <translation>{0} と {1}: ねじ {2} 本のナットへのかかりが短い（M{3:g}: ナットに入っているのは {4:.1f} mm、ナットの {6:.1f} mm から 1 ピッチ引いた {5:.1f} mm は欲しい）</translation>
++    </message>
++    <message>
++        <source>from the tip to the next part ({0}): {1:.1f} mm</source>
++        <translation>先端〜次の部品（{0}）まで {1:.1f} mm</translation>
++    </message>
++    <message>
++        <source>{0}×{1:g} fits there</source>
++        <translation>{0}×{1:g} なら収まる</translation>
++    </message>
++    <message>
++        <source>no longer standard length fits there</source>
++        <translation>それより長い規格の長さは収まらない（長いねじは勧めない）</translation>
++    </message>
++    <message>
++        <source>nothing within {0:g} mm beyond the tip; a bolt usually comes out of a nut by 1-2 threads</source>
++        <translation>先端の先 {0:g} mm に部品なし。ふつうはナットから 1〜2 山出す</translation>
++    </message>
++    <message>
++        <source>{0}×{1:g} comes out of it</source>
++        <translation>{0}×{1:g} ならナットから出る</translation>
++    </message>
++    <message>
++        <source>{0:.2f} mm left</source>
++        <translation>残り {0:.2f} mm</translation>
++    </message>
+     <message>
+         <source>... and {0} more pairs ("groups" in the JSON)</source>
+         <translation>…ほか {0} 組（JSON の "groups"）</translation>
+diff --git a/src/Mod/Unified/PartsShelf.py b/src/Mod/Unified/PartsShelf.py
+index 94a4a4dd6..6319f6531 100644
+--- a/src/Mod/Unified/PartsShelf.py
++++ b/src/Mod/Unified/PartsShelf.py
+@@ -1026,6 +1026,11 @@ def fastener_original(doc, kind_key, size, length=None):
+     obj.ThreadDiameter = m.d
+     obj.TapDrill = m.tap
+     obj.ScrewLength = length or 0.0
++    if kind_key == "hex_nut":
++        # the nut's thread is its height (the design check: a bolt through it holds by this much)
++        if not hasattr(obj, "ThreadLength"):
++            obj.addProperty("App::PropertyLength", "ThreadLength", "Shelf", "Length of the nut's thread (its height)")
++        obj.ThreadLength = m.nut_m
+     obj.Label2 = obj.Standard
+     return obj
+ 
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 4790e8b0f..884338ee6 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1606,3 +1606,225 @@ class DesignCheckLinearSweepTest(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++def _feat(doc, name, shape, label=None):
++    o = doc.addObject("Part::Feature", name)
++    o.Shape = shape
++    if label:
++        o.Label = label
++    return o
++
++
++def _bolt(x, length, top=13.0, split=None):
++    """An M5 bolt drawn at 5 mm: the underside of its head at z = top, the shank down. split: the
++    shank drawn in two faces, cut at that z"""
++    V = App.Vector
++    head = Part.makeCylinder(4.25, 5, V(x, 0, top))
++    if split is None:
++        return Part.makeCylinder(2.5, length, V(x, 0, top - length)).fuse(head).removeSplitter()
++    lower = Part.makeCylinder(2.5, split - (top - length), V(x, 0, top - length))
++    upper = Part.makeCylinder(2.5, top - split, V(x, 0, split))
++    return lower.fuse(upper).fuse(head)  # not refined: the shank stays in two faces
++
++
++def tslot_case(doc, x, n, bolt_length=None, bolt=None):
++    """The field report of 2026-12-09, its numbers: an SF-20 frame (the outer surface on z = 0, the
++    lip 2.0 thick, the slot's bottom 6.2 below), a stainless T-nut M5 (its neck's top 1.35 below the
++    surface, 0.8 thick, 0.15 under the lip, 4.10 thick in all, one 4.2 bore through), a plate 12
++    and a washer 1 on the frame, an M5 bolt through them into the T-nut"""
++    V = App.Vector
++    frame = Part.makeBox(30, 30, 20, V(x - 15, -15, -20))
++    frame = frame.cut(Part.makeBox(6, 30, 2, V(x - 3, -15, -2))).cut(Part.makeBox(12, 30, 4.2, V(x - 6, -15, -6.2)))
++    nut = Part.makeBox(5.8, 10, 0.8, V(x - 2.9, -5, -2.15)).fuse(Part.makeBox(10, 10, 3.3, V(x - 5, -5, -5.45)))
++    nut = nut.removeSplitter().cut(Part.makeCylinder(2.1, 4.1, V(x, 0, -5.45)))
++    plate = Part.makeBox(20, 20, 12, V(x - 10, -10, 0)).cut(Part.makeCylinder(2.75, 12, V(x, 0, 0)))
++    washer = Part.makeCylinder(5, 1, V(x, 0, 12)).cut(Part.makeCylinder(2.65, 1, V(x, 0, 12)))
++    _feat(doc, "Frame%d" % n, frame, "Frame_%d" % n)
++    _feat(doc, "TNut%d" % n, nut, "TNut_%d" % n)
++    _feat(doc, "Plate%d" % n, plate, "Plate_%d" % n)
++    _feat(doc, "Washer%d" % n, washer, "Washer_%d" % n)
++    if bolt is None:
++        bolt = _feat(doc, "Bolt%d" % n, _bolt(x, bolt_length), "Bolt_%d" % n)
++    return bolt
++
++
++class DesignCheckNutEngagementTest(unittest.TestCase):
++    """thread_short in nuts and T-nuts (field report 2026-12-09, a model of about 550 parts: 40
++    warnings "4.0 mm wanted" for M5 bolts in stainless T-nuts 4.1 thick that could not be cleared)"""
++
++    def setUp(self):
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._FIT_CACHE.clear()
++        DesignCheck._DETAIL_CACHE.clear()
++        self.doc = App.newDocument("dcnut")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def issues(self, rule, *names):
++        found = DesignCheck.run(self.doc)
++        return [i for i in found if i.rule == rule and (not names or sorted(i.objects) == sorted(names))], found
++
++    def test_m5x18_ends_inside_the_tnut_is_a_note(self):
++        # 3.65 of the 4.10 engaged, the tip 0.45 before the nut's end: enough (a pitch is 0.8)
++        tslot_case(self.doc, 0, 1, 18)
++        self.doc.recompute()
++        shorts, found = self.issues("thread_short")
++        self.assertEqual(shorts, [])
++        notes = [i for i in found if i.rule == "thread_nut"]
++        self.assertEqual([sorted(i.objects) for i in notes], [["Bolt1", "TNut1"]])
++        self.assertAlmostEqual(notes[0].extra["left"], 0.45, places=3)
++        self.assertEqual(notes[0].severity, DesignCheck.INFO)
++        self.assertIn("Frame_1", notes[0].message)  # the slot's bottom beyond the tip
++        self.assertIn("1.2 mm", notes[0].message)
++        self.assertNotIn("1-2 threads", notes[0].message)  # no room for that in a T-slot
++
++    def test_m5x16_into_the_tnut_warns(self):
++        # 16 through 12 + 1: 1.65 mm into the T-nut; must still be found
++        tslot_case(self.doc, 0, 1, 16)
++        self.doc.recompute()
++        shorts, found = self.issues("thread_short", "Bolt1", "TNut1")
++        self.assertEqual(len(shorts), 1, [i.message for i in found])
++        self.assertEqual(shorts[0].severity, DesignCheck.WARNING)
++        self.assertAlmostEqual(shorts[0].worst[0], 1.65 - 3.3, places=3)  # 4.1 less a pitch
++        self.assertIn("3.2 mm", shorts[0].message)  # from the tip to the slot's bottom
++
++    def test_reached_only_0_8_mm_warns(self):
++        # the real problem the rule found: 0.8 mm into the T-nut (the T-nut's neck 1.35 below)
++        tslot_case(self.doc, 0, 1, 13 + 1.35 + 0.8)
++        self.doc.recompute()
++        shorts, _ = self.issues("thread_short", "Bolt1", "TNut1")
++        self.assertEqual(len(shorts), 1)
++        self.assertAlmostEqual(shorts[0].worst[0], 0.8 - 3.3, places=3)
++
++    def test_the_slot_bottom_decides_the_length_suggested(self):
++        # a bolt of the fastener tool: a standard length is suggested only if it fits before the
++        # slot's bottom (6.2 below the surface: M5x20 would reach 7 and hit it)
++        import Fastener
++
++        original = Fastener.fastener_original(self.doc, "CB", "M5", 16)
++        link = self.doc.addObject("App::Link", "Bolt1")
++        link.LinkedObject = original
++        link.Placement.Base = App.Vector(0, 0, 13)
++        tslot_case(self.doc, 0, 1, bolt=link)
++        original12 = Fastener.fastener_original(self.doc, "CB", "M5", 12)
++        link12 = self.doc.addObject("App::Link", "Bolt2")
++        link12.LinkedObject = original12
++        link12.Placement.Base = App.Vector(100, 0, 9)  # a plate 8 + washer 1 under its head
++        tslot_case(self.doc, 100, 2, bolt=link12)
++        self.doc.getObject("Plate2").Shape = Part.makeBox(20, 20, 8, App.Vector(90, -10, 0)).cut(
++            Part.makeCylinder(2.75, 8, App.Vector(100, 0, 0)))
++        self.doc.getObject("Washer2").Placement.Base = App.Vector(0, 0, -4)
++        self.doc.recompute()
++        found = DesignCheck.run(self.doc)
++        by = {tuple(sorted(i.objects)): i for i in found if i.rule == "thread_short"}
++        m16 = by[("Bolt1", "TNut1")]
++        self.assertIn("3.2 mm", m16.message)
++        self.assertIn("no longer standard length fits", m16.message)
++        m12 = by[("Bolt2", "TNut2")]  # 12 through 8 + 1: 1.65 in, 3.2 to the bottom: 16 would fit? no: 2.7 room
++        self.assertIn("no longer standard length fits", m12.message)
++
++    def test_a_longer_standard_length_that_fits(self):
++        # a deep slot (bottom 12 below): from the tip 9.2 to it, M5x20 fits (8.7 of room), M5x25 not
++        import Fastener
++
++        original = Fastener.fastener_original(self.doc, "CB", "M5", 16)
++        link = self.doc.addObject("App::Link", "Bolt1")
++        link.LinkedObject = original
++        link.Placement.Base = App.Vector(0, 0, 13)
++        tslot_case(self.doc, 0, 1, bolt=link)
++        frame = Part.makeBox(30, 30, 20, App.Vector(-15, -15, -20))
++        frame = frame.cut(Part.makeBox(6, 30, 2, App.Vector(-3, -15, -2))).cut(
++            Part.makeBox(12, 30, 10, App.Vector(-6, -15, -12.2)))
++        self.doc.getObject("Frame1").Shape = frame
++        self.doc.recompute()
++        shorts, found = self.issues("thread_short", "Bolt1", "TNut1")
++        self.assertEqual(len(shorts), 1, [i.message for i in found])
++        self.assertIn("9.2 mm", shorts[0].message)
++        self.assertIn("M5×20 fits there", shorts[0].message)
++
++    def test_through_a_thin_tnut_is_a_note(self):
++        # a T-nut 3.3 thick, the bolt through it: it holds by all of the nut's thread
++        V = App.Vector
++        _feat(self.doc, "Plate", Part.makeBox(20, 20, 12, V(-10, -10, 0)).cut(Part.makeCylinder(2.75, 12, V(0, 0, 0))))
++        _feat(self.doc, "TNut", Part.makeBox(10, 10, 3.3, V(-5, -5, -3.3)).cut(Part.makeCylinder(2.1, 3.3, V(0, 0, -3.3))))
++        _feat(self.doc, "Bolt", _bolt(0, 20, top=12))
++        self.doc.recompute()
++        shorts, found = self.issues("thread_short")
++        self.assertEqual(shorts, [])
++        notes = [i for i in found if i.rule == "thread_nut"]
++        self.assertEqual(len(notes), 1)
++        self.assertEqual(notes[0].severity, DesignCheck.INFO)
++        self.assertIn("3.3", notes[0].message)
++
++    def test_through_a_nut_too_thin_warns(self):
++        V = App.Vector
++        _feat(self.doc, "Plate", Part.makeBox(20, 20, 12, V(-10, -10, 0)).cut(Part.makeCylinder(2.75, 12, V(0, 0, 0))))
++        _feat(self.doc, "Nut", Part.makeBox(10, 10, 2, V(-5, -5, -2)).cut(Part.makeCylinder(2.1, 2, V(0, 0, -2))))
++        _feat(self.doc, "Bolt", _bolt(0, 20, top=12))
++        self.doc.recompute()
++        shorts, found = self.issues("thread_short")
++        self.assertEqual(len(shorts), 1, [i.message for i in found])  # 2.0 < 0.5 x 5
++
++    def test_a_bore_longer_than_the_thread(self):
++        # the T-nut drawn with a 6 mm bore, its ThreadLength 3.3 (on the original of a link): 3.5
++        # in is all of its thread; and through it, a note with 3.3
++        V = App.Vector
++        for n, x, length in ((1, 0, 15.5), (2, 50, 25)):
++            _feat(self.doc, "Plate%d" % n, Part.makeBox(20, 20, 12, V(x - 10, -10, 0)).cut(
++                Part.makeCylinder(2.75, 12, V(x, 0, 0))))
++            original = _feat(self.doc, "TNutOriginal%d" % n, Part.makeBox(10, 10, 6, V(-5, -5, -6)).cut(
++                Part.makeCylinder(2.1, 6, V(0, 0, -6))))
++            original.addProperty("App::PropertyLength", "ThreadLength")
++            original.ThreadLength = 3.3
++            original.Visibility = False
++            link = self.doc.addObject("App::Link", "TNut%d" % n)
++            link.LinkedObject = original
++            link.Placement.Base = V(x, 0, 0)
++            _feat(self.doc, "Bolt%d" % n, _bolt(x, length, top=12))
++        self.doc.recompute()
++        self.assertEqual(DesignCheck.female_thread_length(self.doc.getObject("TNut1")), 3.3)
++        # the nuts of the fastener tool and of the parts shelf say theirs (the nut's height)
++        import Fastener
++        import PartsShelf
++
++        self.assertEqual(DesignCheck.female_thread_length(Fastener.fastener_original(self.doc, "nut", "M5")),
++                         float(Fastener.dims("hex_nut", "M5")["m"]))
++        shelf_nut = PartsShelf.fastener_original(self.doc, "hex_nut", "M5")
++        self.assertEqual(DesignCheck.female_thread_length(shelf_nut), PartsShelf.SIZE["M5"].nut_m)
++        found = DesignCheck.run(self.doc)
++        self.assertEqual([i.message for i in found if i.rule == "thread_short"], [])
++        notes = [i for i in found if i.rule == "thread_nut"]
++        self.assertEqual([sorted(i.objects) for i in notes], [["Bolt2", "TNut2"]])
++        self.assertIn("3.3", notes[0].message)
++
++    def test_a_shank_and_a_hole_in_two_faces_are_merged(self):
++        # 6 mm in a block's tapped hole, the shank cut at 3 mm and the hole drawn in two faces:
++        # two pieces of 3 mm were each taken for the whole (4.0 wanted)
++        V = App.Vector
++        _feat(self.doc, "Plate", Part.makeBox(20, 20, 5, V(-10, -10, 0)).cut(Part.makeCylinder(2.75, 5, V(0, 0, 0))))
++        block = Part.makeBox(20, 20, 10, V(-10, -10, -10))
++        block = block.cut(Part.makeCylinder(2.1, 4, V(0, 0, -4))).cut(Part.makeCylinder(2.1, 6, V(0, 0, -10)))
++        _feat(self.doc, "Block", block)
++        bolt = _bolt(0, 11, top=5, split=-3)
++        self.assertEqual(len([f for f in bolt.Faces if abs(getattr(f.Surface, "Radius", 0) - 2.5) < 1e-6]), 2)
++        holes = [f for f in block.Faces if abs(getattr(f.Surface, "Radius", 0) - 2.1) < 1e-6]
++        _feat(self.doc, "Bolt", bolt)
++        self.doc.recompute()
++        shorts, found = self.issues("thread_short")
++        self.assertEqual([i.message for i in shorts], [])
++        e = DesignCheck._engagement(bolt.Solids[0], block.Solids[0], {})
++        self.assertAlmostEqual(e["engaged"], 6.0, places=3)
++        self.assertAlmostEqual(e["hole"], 10.0, places=3)
++        self.assertGreaterEqual(len(holes), 1)
++
++    def test_a_thick_part_with_a_short_engagement_warns(self):
++        V = App.Vector
++        _feat(self.doc, "Plate", Part.makeBox(20, 20, 5, V(-10, -10, 0)).cut(Part.makeCylinder(2.75, 5, V(0, 0, 0))))
++        _feat(self.doc, "Block", Part.makeBox(20, 20, 20, V(-10, -10, -20)).cut(Part.makeCylinder(2.1, 20, V(0, 0, -20))))
++        _feat(self.doc, "Bolt", _bolt(0, 7, top=5))  # 2 mm into a hole tapped 20 through
++        self.doc.recompute()
++        shorts, found = self.issues("thread_short", "Block", "Bolt")
++        self.assertEqual(len(shorts), 1, [i.message for i in found])
++        self.assertAlmostEqual(shorts[0].worst[0], 2.0 - 4.0, places=3)
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 07ade8132..e82e3260e 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -85,6 +85,22 @@ Belt, Pulley  | box 0 0 0 40 20 10                   # 最小の角 x y z、最
+ - 許すのは「軸の円柱（呼び径）× 穴と軸が重なる長さ」の中だけです。**頭や座面が相手に食い込んだ分は干渉**です。
+ - 穴が無い（開け忘れた）、穴が細すぎる、ねじと判断できない — どれも干渉として出します。
+ 
++### かかりの長さとナット・T ナット
++
++かかりは、ねじ 1 本ごとに軸方向でまとめて測ります（軸や穴が 2 つの面に分かれて描かれていても 1 本として）。
++欲しい長さは呼び径の 0.8 倍、穴がそれより短ければ穴の長さです。
++相手が**ナットのような部品**（穴が貫通していて長さが呼び径以下）なら、次のように扱います。
++
++- ねじが貫通: かかりはナットの厚さ全部。呼び径の 0.8 倍より薄ければ情報「ナットを貫通」、0.5 倍より薄ければ警告
++- 先端がナットの中で止まる: ナットの長さから 1 ピッチ引いた長さに届いていれば情報（残りの長さ付き）、届かなければ警告
++- 警告と「中で止まる」の情報には、先端から次の部品（T 溝の底など）までの距離を添えます。
++  「ねじを置く」・部品棚のねじなら、そこに収まる一番長い規格の長さを示し、収まる長さが無ければそう書きます
++
++穴がねじ部より長く描かれた部品（首まで同じ径で抜いた T ナットなど）には、その部品（リンクなら元の部品）に
++`ThreadLength` か `FastenerThreadLength`（mm）を足すと、それをねじ部の長さとして使います。
++「ねじを置く」・部品棚の六角ナットには高さが入っています。値は `run(doc, engagement_d=0.8, min_nut_engagement_d=0.5,
++nut_like_d=1.0, nut_end_pitches=1.0, tip_clearance_mm=0.5)` で変えられます。
++
+ ## 触れているか（contact）: 浮いた部品・島・ねじのかかり
+ 
+ 重なりの検査は「重なっているもの」しか見つけません。**どこにも触れていないもの**は見つかりません。
+-- 
+2.43.0
+

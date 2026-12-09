@@ -1,0 +1,1679 @@
+From f5392a5b383b6a3e6ff92e86dde3d134bf86c1ef Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:49:29 +0900
+Subject: [PATCH 839/866] Rough estimates: temperature rise in an enclosure,
+ beams, screw pull-out, loosening, print fit
+
+ThermalEstimate: convection, radiation and the vents' stack effect solved for the rise inside;
+vents found as holes through the walls; the contact area and resistance to a heat-sink plate.
+QuickStrength: a beam's deflection, stress and safety factor (section from the geometry, a shelf
+profile or sizes), a screw pulled out of a printed wall, the screws of vibrating parts without
+a spring washer or threadlocker. PrintFit: fits as it is, turned, on the principal box or
+diagonally; else the cut planes and the pieces. Each says its formulas and assumptions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/EstimateTools.py   | 146 +++++++
+ src/Mod/Unified/PrintFit.py        | 433 +++++++++++++++++++++
+ src/Mod/Unified/QuickStrength.py   | 603 +++++++++++++++++++++++++++++
+ src/Mod/Unified/ThermalEstimate.py | 445 +++++++++++++++++++++
+ 4 files changed, 1627 insertions(+)
+ create mode 100644 src/Mod/Unified/EstimateTools.py
+ create mode 100644 src/Mod/Unified/PrintFit.py
+ create mode 100644 src/Mod/Unified/QuickStrength.py
+ create mode 100644 src/Mod/Unified/ThermalEstimate.py
+
+diff --git a/src/Mod/Unified/EstimateTools.py b/src/Mod/Unified/EstimateTools.py
+new file mode 100644
+index 000000000..7b24b61ca
+--- /dev/null
++++ b/src/Mod/Unified/EstimateTools.py
+@@ -0,0 +1,146 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What the rough estimates share (ThermalEstimate, QuickStrength, PrintFit): reading a spec (a
++JSON file or the JSON itself), finding parts by a glob on their label or name or on a group they
++are in, the rays through the solids, and writing the result as text or JSON."""
++
++import fnmatch
++import json
++import os
++
++import FreeCAD as App
++
++V = App.Vector
++
++
++def load_spec(value, option):
++    """A spec: the JSON itself ('{"a": 1}') or the path of a JSON file"""
++    text = (value or "").strip()
++    if not text:
++        raise ValueError("%s: JSON のファイルか JSON を指定してください" % option)
++    if text.startswith("{") or text.startswith("["):
++        try:
++            return json.loads(text)
++        except ValueError as e:
++            raise ValueError("%s: JSON として読めません: %s" % (option, e)) from None
++    try:
++        with open(text, encoding="utf-8-sig") as f:
++            return json.load(f)
++    except OSError as e:
++        raise ValueError("%s: %s を読めません: %s" % (option, text, e.strerror or e)) from None
++    except ValueError as e:
++        raise ValueError("%s: %s は JSON として読めません: %s" % (option, text, e)) from None
++
++
++def _ancestors(obj):
++    """The groups and App::Parts obj is in (innermost first)"""
++    out, seen, o = [], set(), obj
++    while o is not None and o.Name not in seen:
++        seen.add(o.Name)
++        up = None
++        for get in ("getParentGeoFeatureGroup", "getParentGroup"):
++            try:
++                up = getattr(o, get)()
++            except Exception:  # noqa: BLE001
++                up = None
++            if up is not None:
++                break
++        if up is not None:
++            out.append(up)
++        o = up
++    return out
++
++
++def matches(obj, patterns):
++    """True if a pattern (glob, * and ?) matches the label or name of obj or of a group it is in"""
++    if isinstance(patterns, str):
++        patterns = [patterns]
++    names = []
++    for o in [obj] + _ancestors(obj):
++        names += [o.Label, o.Name]
++    return any(fnmatch.fnmatchcase(n, p) for p in patterns for n in names)
++
++
++def parts(doc):
++    """{name: (obj, global shape)} of the parts the design check sees (visible bodies, shapes,
++    links) that have solids"""
++    import DesignCheck
++
++    return {n: (doc.getObject(n), s) for n, s in DesignCheck.parts(doc).items() if s.Solids}
++
++
++def find_parts(doc, patterns, what):
++    """[(obj, shape)] of the parts matching; ValueError naming `what` if none"""
++    found = [(o, s) for o, s in parts(doc).values() if matches(o, patterns)]
++    if not found:
++        raise ValueError("%s: %s に当たる部品がありません（ラベルか名前、* と ? が使えます）" % (what, patterns))
++    return found
++
++
++def material_runs(solids, origin, direction, length):
++    """The stretches of material along a ray: sorted [(s_in, s_out)] (mm from origin)"""
++    import Part
++
++    d = V(direction)
++    d.normalize()
++    line = Part.makeLine(origin, origin + d * length)
++    runs = []
++    for s in solids:
++        if not s.BoundBox.intersect(line.BoundBox):
++            continue
++        try:
++            common = s.common(line)
++        except Exception:  # noqa: BLE001
++            continue
++        for e in common.Edges:
++            a = (e.Vertexes[0].Point - origin).dot(d)
++            b = (e.Vertexes[-1].Point - origin).dot(d)
++            if abs(b - a) > 1e-7:
++                runs.append((min(a, b), max(a, b)))
++    return sorted(runs)
++
++
++def point_on_face(face):
++    """A point inside a face (its centre of mass may be in a hole)"""
++    u0, u1, v0, v1 = face.ParameterRange
++    for fu, fv in ((0.5, 0.5), (0.25, 0.25), (0.75, 0.75), (0.25, 0.75), (0.75, 0.25), (0.1, 0.5), (0.9, 0.5),
++                   (0.5, 0.1), (0.5, 0.9), (0.05, 0.05), (0.95, 0.95)):  # fmt: skip
++        u, v = u0 + fu * (u1 - u0), v0 + fv * (v1 - v0)
++        p = face.Surface.value(u, v)
++        if face.isInside(p, 1e-6, True):
++            return p, (u, v)
++    return None, None
++
++
++def outward_normal(face, p, uv, solids):
++    """The normal of a face at p pointing away from the material"""
++    n = face.normalAt(*uv)
++    if n.Length < 1e-12:
++        return None
++    n.normalize()
++    eps = 1e-3
++    inside_plus = any(s.isInside(p + n * eps, 1e-7, False) for s in solids)
++    inside_minus = any(s.isInside(p - n * eps, 1e-7, False) for s in solids)
++    if inside_plus and not inside_minus:
++        return -n
++    return n
++
++
++def output(rep, text, out=None):
++    """The result: JSON in a file (out), JSON on stdout with --json, else the text"""
++    if out:
++        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++        with open(out, "w", encoding="utf-8") as f:
++            json.dump(rep, f, ensure_ascii=False, indent=1)
++    if App.ConfigGet("CliJson") == "1":
++        print(json.dumps(rep, ensure_ascii=False, indent=1))
++    else:
++        print(text)
++        if out:
++            print("Wrote %s" % out)
++
++
++def r(x, n=3):
++    """Rounded for the report (a rough estimate is not more precise than this)"""
++    if x is None:
++        return None
++    return round(float(x), n) + 0.0
+diff --git a/src/Mod/Unified/PrintFit.py b/src/Mod/Unified/PrintFit.py
+new file mode 100644
+index 000000000..7e20f53ac
+--- /dev/null
++++ b/src/Mod/Unified/PrintFit.py
+@@ -0,0 +1,433 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""3D プリンタの造形範囲に部品が入るか（PrintFit）。目安: 範囲はプリンタの公称値で、縁・ブリム・
++サポートの余裕は見ていない。
++
++    FreeCADCmd model.FCStd --print-fit "Bambu X1"              印刷する部品が入るか、入る向き
++    FreeCADCmd model.FCStd --print-fit 220,220,250 --print-parts "P_*"
++    FreeCADCmd model.FCStd --print-fit "Ender-3" --split        入らない部品を切って <名前>_split.FCStd に
++
++印刷する部品: --print-parts のラベル・名前（* と ?、カンマで複数）。無ければ、プロパティ
++Process="3DP" の部品と、材質（MassReport: MaterialName など）が PLA・PETG・ABS などの部品。
++
++調べ方: 部品の形の点（頂点と細かい三角形の点）を回して外形を測る。
++  1. そのまま、2. 軸に沿った 24 の向き、3. 慣性の主軸に合わせた箱（体積の小さい外接箱の近似）と
++  その 24 の向き、4. 高さが入る向きで、台の上で 1° ずつ回す（斜めに置く）。
++入らなければ、切る面の数がいちばん少ない向きで、各軸を等分する切り方（位置は文書の座標）を出す。
++
++    PrintFit.check(doc, volume, patterns=None) -> dict;  PrintFit.split(obj, shape, plan) -> [objects]
++"""
++
++import math
++import os
++
++import FreeCAD as App
++
++import EstimateTools as ET
++
++V = App.Vector
++
++# Nominal build volumes (mm), from the makers' pages; approximate, and the usable volume can be
++# smaller (a purge area, a clip). Give "x,y,z" for one's own printer.
++PRESETS = {
++    "Bambu X1": (256, 256, 256),
++    "Bambu P1": (256, 256, 256),
++    "Prusa MK4": (250, 210, 220),
++    "Ender-3": (220, 220, 250),
++}
++ALIASES = {"bambux1": "Bambu X1", "bambux1c": "Bambu X1", "x1": "Bambu X1", "x1c": "Bambu X1",
++           "bambup1": "Bambu P1", "bambup1s": "Bambu P1", "bambup1p": "Bambu P1", "p1s": "Bambu P1",
++           "p1p": "Bambu P1", "p1": "Bambu P1", "prusamk4": "Prusa MK4", "mk4": "Prusa MK4", "mk4s": "Prusa MK4",
++           "prusamk4s": "Prusa MK4", "ender3": "Ender-3", "creality ender3": "Ender-3"}  # fmt: skip
++PRINT_MATERIALS = ("PLA", "PETG", "ABS", "ASA", "TPU", "PA", "PA6", "PC", "PLA-CF", "PETG-CF", "PA-CF", "HIPS", "PVA")
++ASSUMPTIONS = [
++    "造形範囲はプリンタの公称値（目安）。パージの場所・クリップなどで実際に使える範囲は小さいことがある",
++    "縁・ブリム・ラフト・サポートの余裕は見ていない（余裕がほしければ小さめの x,y,z を指定）",
++    "外形は形の点（頂点と三角形の点）から測るので、曲面では ±0.1 mm 程度の誤差がある",
++    "向きは入るかどうかだけで選ぶ。サポートの量・強さの向き（層の向き）・見た目は考えていない",
++    "切る位置は等分。切った面の合わせ方（ピン・ねじ・接着）や、切る面が穴や薄い所に当たるかは見ていない",
++]
++
++
++def parse_volume(value):
++    """(x, y, z, name): "x,y,z" or the name of a preset"""
++    text = (value or "").strip()
++    if not text:
++        raise ValueError("--print-fit: 造形範囲 x,y,z（mm）かプリンタの名前（%s）を指定してください" % "・".join(PRESETS))
++    if "," in text:
++        try:
++            x, y, z = (float(t) for t in text.split(","))
++        except ValueError:
++            raise ValueError("--print-fit: x,y,z の 3 つの数: %r" % text) from None
++        if min(x, y, z) <= 0:
++            raise ValueError("--print-fit: 造形範囲は正の数: %r" % text)
++        return x, y, z, "%g×%g×%g" % (x, y, z)
++    key = text.lower().replace(" ", "").replace("-", "").replace("_", "")
++    for name in PRESETS:
++        if key == name.lower().replace(" ", "").replace("-", ""):
++            return PRESETS[name] + ("%s（公称、目安）" % name,)
++    if key in ALIASES:
++        name = ALIASES[key]
++        return PRESETS[name] + ("%s（公称、目安）" % name,)
++    raise ValueError("--print-fit: 知らないプリンタ %r（%s、または x,y,z）" % (text, "・".join(PRESETS)))
++
++
++# ------------------------------------------------------------------ which parts
++def _prop(obj, name):
++    objs = [obj]
++    if hasattr(obj, "getLinkedObject"):
++        objs.append(obj.getLinkedObject(True))
++    for o in objs:
++        if name in o.PropertiesList:
++            return getattr(o, name)
++    return None
++
++
++def is_printed(obj):
++    """Process="3DP", or a material of 3D printing (MaterialName, Material, the material MassReport finds)"""
++    proc = _prop(obj, "Process")
++    if isinstance(proc, str) and proc.strip().upper() in ("3DP", "3D", "3DPRINT", "FDM", "3D印刷"):
++        return True
++    for name in ("MaterialName", "Material"):
++        v = _prop(obj, name)
++        if isinstance(v, str) and v.strip().upper() in PRINT_MATERIALS:
++            return True
++    try:
++        import MassReport
++
++        d = MassReport.density_of(obj)
++        return not d["from"].startswith("仮定") and str(d.get("material", "")).upper() in PRINT_MATERIALS
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def printed_parts(doc, patterns=None):
++    if patterns:
++        pats = [p.strip() for p in str(patterns).split(",") if p.strip()]
++        return ET.find_parts(doc, pats, "--print-parts")
++    found = [(o, s) for o, s in ET.parts(doc).values() if is_printed(o)]
++    if not found:
++        raise ValueError("--print-fit: 印刷する部品が分かりません（--print-parts \"P_*\" か、部品のプロパティ "
++                         "Process=\"3DP\"・材質 PLA など）")  # fmt: skip
++    return found
++
++
++# ------------------------------------------------------------------ orientations
++def points(shape):
++    """Points of the shape for its extents: the vertices and the points of a fine tessellation"""
++    tol = max(0.02, shape.BoundBox.DiagonalLength / 4000)
++    pts = [v.Point for v in shape.Vertexes]
++    try:
++        pts += list(shape.tessellate(tol)[0])
++    except Exception:  # noqa: BLE001
++        pass
++    for e in shape.Edges:
++        try:
++            pts += e.discretize(Deflection=tol)
++        except Exception:  # noqa: BLE001
++            pass
++    return pts
++
++
++def frame(a1, a2):
++    """The rotation whose rows are the print axes a1, a2, a1×a2 (model → print)"""
++    a3 = a1.cross(a2)
++    m = App.Matrix(a1.x, a1.y, a1.z, 0, a2.x, a2.y, a2.z, 0, a3.x, a3.y, a3.z, 0, 0, 0, 0, 1)
++    return m
++
++
++def axis_frames():
++    """The 24 rotations that keep the axes on the axes"""
++    axes = [V(1, 0, 0), V(-1, 0, 0), V(0, 1, 0), V(0, -1, 0), V(0, 0, 1), V(0, 0, -1)]
++    out = []
++    for a1 in axes:
++        for a2 in axes:
++            if abs(a1.dot(a2)) < 0.5:
++                out.append(frame(a1, a2))
++    return out
++
++
++def _mul(m1, m2):
++    return m1.multiply(m2)
++
++
++def extents(pts, m):
++    lo = [float("inf")] * 3
++    hi = [float("-inf")] * 3
++    for p in pts:
++        q = m.multVec(p)
++        for i, c in enumerate((q.x, q.y, q.z)):
++            if c < lo[i]:
++                lo[i] = c
++            if c > hi[i]:
++                hi[i] = c
++    return [hi[i] - lo[i] for i in range(3)], lo
++
++
++def principal_frame(shape):
++    """The rotation onto the principal axes of inertia (their box approximates the smallest)"""
++    solid = shape.Solids[0] if len(shape.Solids) == 1 else shape
++    try:
++        pp = solid.PrincipalProperties
++        a1 = V(pp["FirstAxisOfInertia"])
++        a2 = V(pp["SecondAxisOfInertia"])
++    except Exception:  # noqa: BLE001
++        return None
++    a1.normalize()
++    a2 = a2 - a1 * a2.dot(a1)
++    if a2.Length < 1e-9:
++        return None
++    a2.normalize()
++    return frame(a1, a2)
++
++
++def _rot_z(deg):
++    m = App.Matrix()
++    m.rotateZ(math.radians(deg))
++    return m
++
++
++def _describe(m):
++    """The rotation (model → print) as an axis and an angle, and where the part's axes go"""
++    rot = App.Rotation(m)
++    ax = rot.Axis
++    deg = math.degrees(rot.Angle)
++    names = ("X", "Y", "Z")
++    maps = []
++    for i, a in enumerate((V(1, 0, 0), V(0, 1, 0), V(0, 0, 1))):
++        q = m.multVec(a)
++        k = max(range(3), key=lambda j: abs((q.x, q.y, q.z)[j]))
++        if abs(abs((q.x, q.y, q.z)[k]) - 1) < 1e-9:
++            maps.append("%s→%s%s" % (names[i], "-" if (q.x, q.y, q.z)[k] < 0 else "+", names[k]))
++    return {"axis": [ET.r(c, 4) for c in ax], "angle_deg": ET.r(deg, 2),
++            "map": "、".join(maps) if len(maps) == 3 else None}  # fmt: skip
++
++
++def _fit(ext, vol, clearance):
++    margins = [vol[i] - clearance - ext[i] for i in range(3)]
++    return min(margins) >= -1e-6, margins
++
++
++def candidates(shape, pts):
++    """[(kind, matrix)]: as it is, the 24 axis turns, the principal box and its 24 turns"""
++    out = [("そのまま", App.Matrix())]
++    frames = axis_frames()
++    out += [("軸に沿って回す", f) for f in frames]
++    pf = principal_frame(shape)
++    if pf is not None:
++        out += [("主軸の箱に合わせる", _mul(f, pf)) for f in frames]
++    return out
++
++
++def fit_part(shape, vol, clearance=0.0):
++    pts = points(shape)
++    cands = candidates(shape, pts)
++    rows = []
++    for kind, m in cands:
++        ext, lo = extents(pts, m)
++        ok, margins = _fit(ext, vol, clearance)
++        rows.append({"kind": kind, "m": m, "ext": ext, "lo": lo, "fits": ok, "margins": margins})
++    as_is = rows[0]
++    best = None
++    order = {"そのまま": 0, "軸に沿って回す": 1, "主軸の箱に合わせる": 2, "台の上で斜めに": 3}
++    fitting = [r for r in rows if r["fits"]]
++    if not fitting:
++        # on the bed, turned about Z: those whose height fits
++        for r in rows:
++            if r["ext"][2] > vol[2] - clearance + 1e-6:
++                continue
++            for deg in range(1, 90):
++                m = _mul(_rot_z(deg), r["m"])
++                ext, lo = extents(pts, m)
++                ok, margins = _fit(ext, vol, clearance)
++                if ok:
++                    fitting.append({"kind": "台の上で斜めに", "m": m, "ext": ext, "lo": lo, "fits": True,
++                                    "margins": margins, "z_deg": deg, "base": r["m"]})  # fmt: skip
++                    break
++    if fitting:
++        best = max(fitting, key=lambda r: (-order[r["kind"]], min(r["margins"])))
++    return pts, rows, as_is, best
++
++
++def split_plan(rows, vol, clearance=0.0):
++    """The fewest pieces: for each orientation, the cuts of each axis that make the pieces fit;
++    {"m", "cuts": [n_x, n_y, n_z], "pieces", "planes": [{"normal", "at", "axis"}]}"""
++    best = None
++    for r in rows:
++        cuts = []
++        for i in range(3):
++            room = vol[i] - clearance
++            if room <= 0:
++                return None
++            cuts.append(max(0, math.ceil(r["ext"][i] / room - 1e-9) - 1))
++        pieces = (cuts[0] + 1) * (cuts[1] + 1) * (cuts[2] + 1)
++        margin = min(vol[i] - clearance - r["ext"][i] / (cuts[i] + 1) for i in range(3))
++        key = (pieces, -margin)  # the fewest pieces, then the most room
++        if best is None or key < best[0]:
++            best = (key, r, cuts)
++    if best is None:
++        return None
++    (_k, r, cuts) = best
++    m = r["m"]
++    inv = App.Matrix(m)
++    inv = inv.inverse()
++    planes = []
++    for i in range(3):
++        n = inv.multVec(V(*[1.0 if j == i else 0.0 for j in range(3)]))  # the print axis in the model
++        step = r["ext"][i] / (cuts[i] + 1)
++        for k in range(1, cuts[i] + 1):
++            at = r["lo"][i] + k * step
++            name = None
++            for j, a in enumerate(("x", "y", "z")):
++                c = (n.x, n.y, n.z)[j]
++                if abs(abs(c) - 1) < 1e-9:
++                    name = "%s = %.1f" % (a, at * c)
++            planes.append({"print_axis": "XYZ"[i], "normal": [ET.r(c, 4) for c in n], "at": ET.r(at, 2),
++                           "text": name or "法線 (%.3f, %.3f, %.3f) の面、原点から %.1f mm" % (n.x, n.y, n.z, at)})  # fmt: skip
++    piece = [r["ext"][i] / (cuts[i] + 1) for i in range(3)]
++    return {"m": m, "kind": r["kind"], "cuts": cuts, "pieces": (cuts[0] + 1) * (cuts[1] + 1) * (cuts[2] + 1),
++            "piece_extents": [ET.r(x, 1) for x in piece],
++            "piece_margins": [ET.r(vol[i] - clearance - piece[i], 1) for i in range(3)],
++            "rotation": _describe(m), "planes": planes, "lo": r["lo"], "ext": r["ext"]}  # fmt: skip
++
++
++def split_shapes(shape, plan):
++    """The pieces of a shape cut as the plan says (in model coordinates)"""
++    import Part
++
++    m = plan["m"]
++    inv = App.Matrix(m).inverse()
++    cuts, lo, ext = plan["cuts"], plan["lo"], plan["ext"]
++    big = max(ext) + 10
++    pieces = []
++    for i in range(cuts[0] + 1):
++        for j in range(cuts[1] + 1):
++            for k in range(cuts[2] + 1):
++                corner, size = [], []
++                for axis, idx in enumerate((i, j, k)):
++                    step = ext[axis] / (cuts[axis] + 1)
++                    a = lo[axis] + idx * step if idx > 0 else lo[axis] - big
++                    b = lo[axis] + (idx + 1) * step if idx < cuts[axis] else lo[axis] + ext[axis] + big
++                    corner.append(a)
++                    size.append(b - a)
++                box = Part.makeBox(size[0], size[1], size[2], V(*corner))
++                box.transformShape(inv)  # a rotation: the box from the print's axes into the model
++                piece = shape.common(box)
++                if piece.Volume > 1e-6:
++                    pieces.append(piece)
++    return pieces
++
++
++# ------------------------------------------------------------------ the report
++def check(doc, volume, patterns=None, clearance=0.0, keep_plans=False):
++    x, y, z, name = volume if len(volume) == 4 else tuple(volume) + ("%g×%g×%g" % tuple(volume),)
++    vol = (float(x), float(y), float(z))
++    out = []
++    for obj, shape in printed_parts(doc, patterns):
++        _pts, rows, as_is, best = fit_part(shape, vol, clearance)
++        row = {"part": obj.Label, "name": obj.Name, "extents": [ET.r(v, 1) for v in as_is["ext"]],
++               "fits_as_is": as_is["fits"], "fits": best is not None,
++               "volume_mm3": ET.r(shape.Volume, 1)}  # fmt: skip
++        if best is not None:
++            rot = _describe(best["m"])
++            if "z_deg" in best:
++                base = _describe(best["base"])
++                turned = base["map"] and base["angle_deg"] > 1e-6
++                rot["map"] = "%s Z のまわりに %d°" % (base["map"] + "、そのあと" if turned else "", best["z_deg"])
++            row["best"] = {"how": best["kind"] + (" %d°" % best["z_deg"] if "z_deg" in best else ""),
++                           "rotation": rot, "extents": [ET.r(v, 1) for v in best["ext"]],
++                           "margins": [ET.r(v, 1) for v in best["margins"]]}  # fmt: skip
++        else:
++            plan = split_plan(rows, vol, clearance)
++            if plan is not None:
++                row["split"] = {k: v for k, v in plan.items() if k not in ("m", "lo", "ext")}
++                if keep_plans:
++                    row["_plan"] = plan
++                    row["_shape"] = shape
++                    row["_obj"] = obj
++        out.append(row)
++    return {"kind": "print_fit", "note": "目安", "printer": name, "build_volume_mm": list(vol),
++            "clearance_mm": clearance, "parts": out, "fits": sum(1 for r in out if r["fits"]),
++            "not_fit": sum(1 for r in out if not r["fits"]), "assumptions": ASSUMPTIONS}  # fmt: skip
++
++
++def text(rep):
++    v = rep["build_volume_mm"]
++    lines = ["3D プリンタの造形範囲に入るか（目安）: %s = %g × %g × %g mm" % (rep["printer"], v[0], v[1], v[2])]
++    for r in rep["parts"]:
++        e = r["extents"]
++        if r["fits_as_is"]:
++            b = r["best"]
++            lines.append("  入る     %s（%g×%g×%g mm）そのまま。余り x %g・y %g・z %g mm" % (
++                r["part"], e[0], e[1], e[2], *b["margins"]))
++        elif r["fits"]:
++            b = r["best"]
++            rot = b["rotation"]
++            lines.append("  回せば入る %s（そのまま %g×%g×%g mm）: %s%s → %g×%g×%g mm、余り x %g・y %g・z %g mm" % (
++                r["part"], e[0], e[1], e[2], b["how"], "（%s）" % rot["map"] if rot["map"] else
++                "（軸 %s のまわりに %g°）" % (rot["axis"], rot["angle_deg"]), *b["extents"], *b["margins"]))
++        else:
++            lines.append("  入らない %s（%g×%g×%g mm）" % (r["part"], e[0], e[1], e[2]))
++            s = r.get("split")
++            if s:
++                rot = s["rotation"]
++                lines.append("    切ると入る: %d 個（切る面 x %d・y %d・z %d、印刷の向き %s）、1 個 %g×%g×%g mm" % (
++                    s["pieces"], s["cuts"][0], s["cuts"][1], s["cuts"][2],
++                    rot["map"] or "軸 %s のまわりに %g°" % (rot["axis"], rot["angle_deg"]), *s["piece_extents"]))
++                for p in s["planes"]:
++                    lines.append("      切る面: %s（文書の座標）" % p["text"])
++    lines.append("  → 入る %d 個、入らない %d 個" % (rep["fits"], rep["not_fit"]))
++    lines.append("  仮定:")
++    lines += ["    " + a for a in rep["assumptions"]]
++    return "\n".join(lines)  # fmt: skip
++
++
++def make_pieces(doc, row):
++    """The pieces of a part that does not fit as new objects <label>_分割1..."""
++    pieces = split_shapes(row["_shape"], row["_plan"])
++    objs = []
++    for i, p in enumerate(pieces, 1):
++        o = doc.addObject("Part::Feature", "PrintPiece")
++        o.Shape = p
++        o.Label = "%s_分割%d" % (row["part"], i)
++        objs.append(o)
++    try:
++        row["_obj"].Visibility = False
++    except Exception:  # noqa: BLE001
++        pass
++    return objs
++
++
++def cli_main():
++    """--print-fit preset|x,y,z [--print-parts glob] [--split] [--json]"""
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--print-fit: 文書（.FCStd など）を開いてください")
++    doc.recompute()
++    vol = parse_volume(App.ConfigGet("PrintFit"))
++    split = App.ConfigGet("PrintSplit") == "1"
++    rep = check(doc, vol, App.ConfigGet("PrintParts") or None, keep_plans=split)
++    made = []
++    if split:
++        for row in rep["parts"]:
++            if "_plan" in row:
++                objs = make_pieces(doc, row)
++                row["split"]["objects"] = [o.Label for o in objs]
++                row["split"]["volume_sum_mm3"] = ET.r(sum(o.Shape.Volume for o in objs), 1)
++                made += objs
++        for row in rep["parts"]:
++            for k in ("_plan", "_shape", "_obj"):
++                row.pop(k, None)
++        if made:
++            doc.recompute()
++            base = doc.FileName or os.path.join(os.getcwd(), doc.Name + ".FCStd")
++            stem = os.path.splitext(base)[0]
++            path = stem + "_split.FCStd"
++            folder = stem + "_split"
++            os.makedirs(folder, exist_ok=True)
++            for o in made:
++                o.Shape.exportStl(os.path.join(folder, o.Label + ".stl"))
++            doc.saveAs(path)
++            rep["split_file"] = path
++            rep["split_stl_folder"] = folder
++    ET.output(rep, text(rep) + ("\n切った部品: %s（STL は %s）" % (rep["split_file"], rep["split_stl_folder"])
++                                if rep.get("split_file") else ""))  # fmt: skip
+diff --git a/src/Mod/Unified/QuickStrength.py b/src/Mod/Unified/QuickStrength.py
+new file mode 100644
+index 000000000..75081ca33
+--- /dev/null
++++ b/src/Mod/Unified/QuickStrength.py
+@@ -0,0 +1,603 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""強度とゆるみの目安（QuickStrength）。FEM ではない。式と仮定を結果に必ず書く。
++
++    FreeCADCmd frame.FCStd --beam beam.json           はりのたわみ・応力・安全率
++    FreeCADCmd --beam '{"profile": "20-6", "span": 400, "support": "simple", "load": {"force": 100}}'
++    FreeCADCmd --pullout '{"size": "M3", "engagement": 6, "material": "PLA", "method": "insert"}'
++    FreeCADCmd robot.FCStd --loosening --vibrating "Motor_*"   振動する部品のねじにゆるみ止めがあるか
++
++--beam の spec:
++    {"part": "Frame_1"            まっすぐで断面が一定の部品（断面は形から: 長手に垂直な面で切る）
++     | "profile": "20-6"          部品の棚のアルミフレーム（20-6・30-6・30-8・40-8）
++     | "section": {"rect": [b, h]} | {"round": d} | {"tube": [D, t]} | {"rect_tube": [b, h, t]},
++     "span": 400,                 支点の間（片持ちは固定端から先まで）mm。部品なら既定はその長さ
++     "support": "simple" | "cantilever" | "fixed",   両端単純支持・片持ち・両端固定
++     "load": {"force": 100, "at": 200} | {"kg": 5} | {"uniform": 300} | {"per_mm": 0.5},
++                                   集中荷重 N（at は左の支点・固定端から mm、既定は中央・先端）、
++                                   等分布の合計 N か N/mm。"loads": [...] で複数（最大値を足す）
++     "self_weight": false,        自重を等分布で足す
++     "load_dir": [0, 0, -1],      荷重の向き（部品のとき。既定は下向き）
++     "material": "A6063",         無ければ部品の材質、フレームは A6063。"E": GPa, "yield": MPa で上書き
++     "out": "beam.json"}
++
++--pullout の spec:
++    {"size": "M3", "engagement": 6 (mm), "material": "PLA" | "PETG" | "ABS" ...,
++     "method": "insert" (熱圧入インサート) | "self_tap" (タッピンねじ), "insert_od": 4.6,
++     "safety": 4, "print_factor": 0.5}
++
++ゆるみ: 「ねじを置く」のねじ（FastenerKind）のうち、振動する部品（--vibrating のラベル、または
++プロパティ Vibrates=True）を通る・ねじ込むものについて、ばね座金（同じ軸の spring_washer）か
++ねじロック剤（ねじのプロパティ ThreadLocker）の記録があるかを出す。
++"""
++
++import math
++
++import FreeCAD as App
++
++import EstimateTools as ET
++import MassReport
++
++V = App.Vector
++G = 9.80665
++
++BEAM_FORMULAS = {
++    ("simple", "point"): "単純支持・集中: M = P·a·b/L、δmax = P·b·(L² − b²)^1.5/(9√3·L·E·I)（b は近い方の支点まで）",
++    ("simple", "uniform"): "単純支持・等分布: M = w·L²/8、δ = 5·w·L⁴/(384·E·I)",
++    ("cantilever", "point"): "片持ち・集中: M = P·a、δ先端 = P·a²·(3L − a)/(6·E·I)（a は固定端から）",
++    ("cantilever", "uniform"): "片持ち・等分布: M = w·L²/2、δ = w·L⁴/(8·E·I)",
++    ("fixed", "point"): "両端固定・集中: M = max(P·a·b²/L², P·a²·b/L², 2P·a²·b²/L³)、δmax = 2P·a³·b²/(3·E·I·(3a + b)²)（a ≥ b）",
++    ("fixed", "uniform"): "両端固定・等分布: M = w·L²/12、δ = w·L⁴/(384·E·I)",
++}  # fmt: skip
++BEAM_COMMON = ["σ = M/Z、Z = I/c（c は中立軸からいちばん遠い点まで）、安全率 = 降伏点（耐力）/σ",
++               "I は断面の面の二次モーメント（Part の面の慣性の行列から、荷重に垂直な中立軸のまわり）"]
++BEAM_ASSUMPTIONS = [
++    "細長いまっすぐなはり（オイラー・ベルヌーイ）、弾性の範囲。せん断によるたわみは無視",
++    "支点は理想（実際の固定は完全ではなく、たわみは単純支持と固定の間になる。迷ったら単純支持で見る）",
++    "ねじれ・横倒れ座屈・局部の座屈、穴や切り欠きの応力集中、接合部のたわみ・すべりは入っていない",
++    "荷重が複数のときは、それぞれの最大値を足す（安全側）",
++    "目安。安全率は 2〜3 以上（繰り返し荷重・衝撃ならもっと）を見る",
++]
++PULLOUT_ASSUMPTIONS = [
++    "抜けは樹脂のせん断で起きるとし、せん断強さ τ = 0.577 × 降伏強さ（ミーゼス）× 印刷の係数",
++    "3D 印刷の部品は成形品より弱いので、印刷の係数（既定 0.5）を掛ける。層の向き・充填率・壁の数で大きく変わる",
++    "インサート: せん断の面は外径 × かかりの長さの円筒（ローレットが樹脂をつかんでいるとして）",
++    "タッピンねじ: せん断の面はねじの外径 × かかりの長さ × ねじ山がかかる割合 0.75 の円筒",
++    "クリープ（樹脂が時間で伸びる）・熱・繰り返しの荷重は入っていない。荷重はねじの軸の向きに静かにかかる",
++    "おおざっぱな目安で、実際は半分〜2 倍に外れうる。だから大きな安全率（既定 4）で割った値を使う",
++]
++PRINTED = ("PLA", "PETG", "ABS", "ASA", "PA6", "PC")
++
++
++# ------------------------------------------------------------------ sections
++class Section:
++    """A cross-section: area A mm², I mm⁴ about the neutral axis across the load, c mm, Z mm³"""
++
++    def __init__(self, area, inertia, c, how):
++        self.area, self.I, self.c, self.how = float(area), float(inertia), float(c), how
++
++    @property
++    def Z(self):  # noqa: N802
++        return self.I / self.c if self.c > 0 else 0.0
++
++    def as_dict(self):
++        return {"area_mm2": ET.r(self.area, 2), "I_mm4": ET.r(self.I, 1), "c_mm": ET.r(self.c, 3),
++                "Z_mm3": ET.r(self.Z, 2), "how": self.how}  # fmt: skip
++
++
++def analytic_section(sec):
++    """{"rect": [b, h]} (h along the load), {"round": d}, {"tube": [D, t]}, {"rect_tube": [b, h, t]}"""
++    if "rect" in sec:
++        b, h = (float(x) for x in sec["rect"])
++        return Section(b * h, b * h**3 / 12, h / 2, "長方形 b=%g h=%g: I = b·h³/12" % (b, h))
++    if "round" in sec:
++        d = float(sec["round"])
++        return Section(math.pi * d**2 / 4, math.pi * d**4 / 64, d / 2, "丸 d=%g: I = π·d⁴/64" % d)
++    if "tube" in sec:
++        D, t = (float(x) for x in sec["tube"])
++        di = D - 2 * t
++        if di < 0:
++            raise ValueError("--beam: tube の厚さが外径の半分より大きい")
++        return Section(math.pi * (D**2 - di**2) / 4, math.pi * (D**4 - di**4) / 64, D / 2,
++                       "丸パイプ D=%g t=%g: I = π·(D⁴ − d⁴)/64" % (D, t))  # fmt: skip
++    if "rect_tube" in sec:
++        b, h, t = (float(x) for x in sec["rect_tube"])
++        bi, hi = b - 2 * t, h - 2 * t
++        if bi < 0 or hi < 0:
++            raise ValueError("--beam: rect_tube の厚さが大きすぎる")
++        return Section(b * h - bi * hi, (b * h**3 - bi * hi**3) / 12, h / 2,
++                       "角パイプ b=%g h=%g t=%g: I = (b·h³ − b'·h'³)/12" % (b, h, t))  # fmt: skip
++    raise ValueError("--beam: section は rect・round・tube・rect_tube のどれか: %r" % sec)
++
++
++def face_section(faces, load_dir, how):
++    """The section of flat faces (in one plane): I about the axis through the centroid across
++    load_dir, from Part's area moments (MatrixOfInertia of each face, moved to the centroid)"""
++    area = sum(f.Area for f in faces)
++    if area <= 0:
++        raise ValueError("--beam: 断面の面積が 0")
++    c = V()
++    for f in faces:
++        c += f.CenterOfMass * f.Area
++    c = c * (1.0 / area)
++    n = faces[0].Surface.Axis if hasattr(faces[0].Surface, "Axis") else faces[0].normalAt(0, 0)
++    v = V(load_dir)
++    v = v - n * v.dot(n)
++    if v.Length < 1e-9:
++        raise ValueError("--beam: 荷重の向きがはりの長手と平行です（load_dir を長手に垂直に）")
++    v.normalize()
++    u = n.cross(v)  # the neutral axis
++    inertia = 0.0
++    for f in faces:
++        m = f.MatrixOfInertia
++        d = f.CenterOfMass - c
++        # parallel axis: I_u = uᵀ·M·u + A·(|d|² − (u·d)²)
++        inertia += m.multVec(u).dot(u) + f.Area * (d.dot(d) - d.dot(u) ** 2)
++    far = 0.0
++    for f in faces:
++        for e in f.Edges:
++            for p in e.discretize(Deflection=0.001) if e.Length > 0 else []:
++                far = max(far, abs((p - c).dot(v)))
++    return Section(area, inertia, far, how), c
++
++
++def _plane_face(point, normal, size):
++    import Part
++
++    f = Part.makePlane(2 * size, 2 * size, V(-size, -size, 0))
++    f.Placement = App.Placement(point, App.Rotation(V(0, 0, 1), normal))
++    return f
++
++
++def long_axis(shape):
++    """(axis, start point, length) of a straight part: the principal axis along which it is
++    longest (snapped to the model's axes when within 0.01°)"""
++    solid = shape.Solids[0] if len(shape.Solids) == 1 else shape
++    pp = solid.PrincipalProperties
++    pts = [v.Point for v in shape.Vertexes] + [p for e in shape.Edges for p in e.discretize(16)]
++    best = None
++    ext = []
++    for key in ("FirstAxisOfInertia", "SecondAxisOfInertia", "ThirdAxisOfInertia"):
++        a = V(pp[key])
++        a.normalize()
++        for m in (V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)):
++            if abs(abs(a.dot(m)) - 1) < 1.5e-8:
++                a = m * (1 if a.dot(m) > 0 else -1)
++        s = [p.dot(a) for p in pts]
++        ext.append((max(s) - min(s), a, min(s)))
++    ext.sort(key=lambda t: -t[0])
++    length, a, s0 = ext[0]
++    if length < 2 * ext[1][0]:
++        raise ValueError("--beam: 部品が長細くありません（いちばん長い向き %.1f mm、次 %.1f mm）。まっすぐなはりの部品を選んでください"
++                         % (length, ext[1][0]))
++    if a.dot(V(1, 1, 1)) < 0:
++        a = -a
++        s0 = -(s0 + length)
++    c = shape.BoundBox.Center
++    start = c + a * (s0 - c.dot(a))
++    best = (a, start, length)
++    return best
++
++
++def part_section(shape, load_dir, label):
++    """The section of a straight prismatic part, sliced across its long axis at the middle; the
++    area at 1/4 and 3/4 says whether it is the same along it"""
++    axis, start, length = long_axis(shape)
++    size = shape.BoundBox.DiagonalLength
++    areas = []
++    faces_mid = None
++    for f in (0.25, 0.5, 0.75):
++        cut = shape.common(_plane_face(start + axis * (length * f), axis, size))
++        areas.append(sum(x.Area for x in cut.Faces))
++        if f == 0.5:
++            faces_mid = cut.Faces
++    if not faces_mid:
++        raise ValueError("--beam: %s を長手に垂直に切った断面が得られません" % label)
++    notes = []
++    if max(areas) - min(areas) > 0.01 * max(areas):
++        notes.append("断面が長さに沿って一定でない（1/4・1/2・3/4 で %s mm²）: 中央の断面で計算した" %
++                     "・".join("%.1f" % a for a in areas))  # fmt: skip
++    sec, _c = face_section(faces_mid, load_dir, "%s の中央の断面（形から）" % label)
++    return sec, axis, length, notes
++
++
++# ------------------------------------------------------------------ beam formulas
++def point_load(support, P, L, a, EI):
++    """(max deflection mm, max moment N·mm) of a point load P at a from the left support (the
++    fixed end of a cantilever)"""
++    if not 0 <= a <= L:
++        raise ValueError("--beam: 荷重の位置 at = %g がはりの外（0〜%g）" % (a, L))
++    if support == "simple":
++        b = L - a
++        bb = min(a, b)
++        return P * bb * (L**2 - bb**2) ** 1.5 / (9 * math.sqrt(3) * L * EI), P * a * b / L
++    if support == "cantilever":
++        return P * a**2 * (3 * L - a) / (6 * EI), P * a
++    if support == "fixed":
++        a, b = max(a, L - a), min(a, L - a)
++        m = max(P * a * b**2 / L**2, P * a**2 * b / L**2, 2 * P * a**2 * b**2 / L**3)
++        return 2 * P * a**3 * b**2 / (3 * EI * (3 * a + b) ** 2), m
++    raise ValueError("--beam: support は simple・cantilever・fixed のどれか: %r" % support)
++
++
++def uniform_load(support, w, L, EI):
++    """(max deflection, max moment) of w N/mm over the span"""
++    if support == "simple":
++        return 5 * w * L**4 / (384 * EI), w * L**2 / 8
++    if support == "cantilever":
++        return w * L**4 / (8 * EI), w * L**2 / 2
++    if support == "fixed":
++        return w * L**4 / (384 * EI), w * L**2 / 12
++    raise ValueError("--beam: support は simple・cantilever・fixed のどれか: %r" % support)
++
++
++def _support(spec):
++    s = str(spec.get("support", "simple")).lower()
++    names = {"simple": "simple", "simply": "simple", "単純支持": "simple", "両端支持": "simple",
++             "cantilever": "cantilever", "片持ち": "cantilever", "fixed": "fixed", "fixed-fixed": "fixed",
++             "両端固定": "fixed"}  # fmt: skip
++    if s not in names:
++        raise ValueError("--beam: support は simple・cantilever・fixed のどれか: %r" % s)
++    return names[s]
++
++
++def _material(spec, obj, default):
++    name = spec.get("material")
++    if not name and obj is not None:
++        d = MassReport.density_of(obj)
++        if not d.get("from", "").startswith("仮定"):
++            name = d.get("material")
++    name = name or default
++    mech = MassReport.mechanical(name) if name else None
++    if mech is None:
++        mech = {"material": name or "?", "E": None, "yield": None, "source": "表に無い材質"}
++    if "E" in spec:
++        mech["E"], mech["source"] = float(spec["E"]), "指定（E）。" + mech["source"]
++    if "yield" in spec:
++        mech["yield"], mech["source"] = float(spec["yield"]), "指定（yield）。" + mech["source"]
++    if not mech["E"]:
++        raise ValueError("--beam: 材質 %r のヤング率が分かりません（\"material\": \"A6063\" か \"E\": GPa）" % name)
++    return mech
++
++
++def beam(spec, doc=None):
++    if not isinstance(spec, dict):
++        raise ValueError("--beam: spec は JSON のオブジェクト {...} です")
++    support = _support(spec)
++    notes = []
++    obj = None
++    load_dir = V(*spec.get("load_dir", [0, 0, -1]))
++    if spec.get("part"):
++        if doc is None:
++            raise ValueError("--beam: 部品を使うには文書（.FCStd）を開いてください")
++        found = ET.find_parts(doc, spec["part"], "--beam part")
++        if len(found) > 1:
++            raise ValueError("--beam: %s に当たる部品が %d 個あります（1 本を指定）: %s" % (
++                spec["part"], len(found), ", ".join(o.Label for o, _s in found[:8])))
++        obj, shape = found[0]
++        sec, axis, length, n2 = part_section(shape, load_dir, obj.Label)
++        notes += n2
++        default_mat = None
++        what = obj.Label
++    elif spec.get("profile"):
++        import PartsShelf
++
++        key = str(spec["profile"])
++        try:
++            face = PartsShelf.profile_section(key)
++        except KeyError:
++            raise ValueError("--beam: フレーム %r は棚にありません（%s）" % (
++                key, "・".join(p.key for p in PartsShelf.PROFILES))) from None
++        d = V(*spec.get("load_dir", [0, -1, 0]))
++        sec, _c = face_section([face], d, "棚のアルミフレーム %s の断面（形から。棚の汎用の寸法で、メーカーの品の I はカタログの値で確かめる）" % key)
++        length, default_mat, what = None, "A6063", "フレーム " + key
++    elif spec.get("section"):
++        sec = analytic_section(spec["section"])
++        length, default_mat, what = None, None, "断面の指定"
++    else:
++        raise ValueError("--beam: \"part\"・\"profile\"・\"section\" のどれかが要ります")
++    span = float(spec.get("span", length or 0))
++    if span <= 0:
++        raise ValueError("--beam: \"span\"（支点の間 mm）が要ります")
++    mech = _material(spec, obj, default_mat)
++    E = mech["E"] * 1000.0  # MPa = N/mm²
++    EI = E * sec.I
++    loads = list(spec.get("loads") or ([spec["load"]] if spec.get("load") else []))
++    if spec.get("self_weight"):
++        rho = MassReport.material_density(mech["material"])
++        if rho is None:
++            raise ValueError("--beam: self_weight: 材質 %s の密度が分かりません" % mech["material"])
++        loads.append({"per_mm": rho[1] * sec.area * 1e-9 * G, "_name": "自重"})
++    if not loads:
++        raise ValueError("--beam: \"load\"（{\"force\": N} など）が要ります")
++    rows, dmax, mmax, used = [], 0.0, 0.0, set()
++    for ld in loads:
++        if "force" in ld or "kg" in ld:
++            P = float(ld["force"]) if "force" in ld else float(ld["kg"]) * G
++            a = float(ld.get("at", span if support == "cantilever" else span / 2))
++            dl, m = point_load(support, P, span, a, EI)
++            used.add((support, "point"))
++            rows.append({"load": "集中 %.1f N（%g mm）" % (P, a), "deflection_mm": ET.r(dl, 4), "moment_nmm": ET.r(m, 1)})
++        elif "uniform" in ld or "per_mm" in ld:
++            w = float(ld["per_mm"]) if "per_mm" in ld else float(ld["uniform"]) / span
++            dl, m = uniform_load(support, w, span, EI)
++            used.add((support, "uniform"))
++            rows.append({"load": "%s 等分布 %.4g N/mm（合計 %.1f N）" % (ld.get("_name", ""), w, w * span),
++                         "deflection_mm": ET.r(dl, 4), "moment_nmm": ET.r(m, 1)})  # fmt: skip
++        else:
++            raise ValueError("--beam: load は {\"force\": N}・{\"kg\": kg}・{\"uniform\": N}・{\"per_mm\": N/mm}: %r" % ld)
++        dmax += dl
++        mmax += m
++    sigma = mmax / sec.Z if sec.Z > 0 else float("inf")
++    sf = mech["yield"] / sigma if mech["yield"] and sigma > 0 else None
++    if mech["yield"] is None:
++        notes.append("材質 %s の降伏点（耐力）が表に無いので安全率は出せません（\"yield\": MPa で指定）" % mech["material"])
++    if length and abs(span - length) > 1e-6:
++        notes.append("部品の長さ %.1f mm、支点の間 %.1f mm で計算" % (length, span))
++    support_ja = {"simple": "両端単純支持", "cantilever": "片持ち", "fixed": "両端固定"}[support]
++    return {
++        "kind": "beam", "note": "目安（FEM ではない）", "what": what, "support": support, "support_ja": support_ja,
++        "span_mm": ET.r(span, 2), "section": sec.as_dict(),
++        "material": {"name": mech["material"], "E_GPa": mech["E"], "yield_MPa": mech["yield"], "source": mech["source"]},
++        "loads": rows,
++        "result": {"max_deflection_mm": ET.r(dmax, 4), "span_over_deflection": ET.r(span / dmax, 0) if dmax > 0 else None,
++                   "max_moment_nmm": ET.r(mmax, 1), "max_stress_MPa": ET.r(sigma, 3),
++                   "safety_factor": ET.r(sf, 2) if sf is not None else None},
++        "formulas": [BEAM_FORMULAS[k] for k in sorted(used)] + BEAM_COMMON,
++        "assumptions": BEAM_ASSUMPTIONS + notes,
++    }  # fmt: skip
++
++
++def beam_text(rep):
++    s, m, res = rep["section"], rep["material"], rep["result"]
++    lines = ["はりのたわみと応力（目安。FEM ではありません）: %s、%s、支点の間 %g mm" % (rep["what"], rep["support_ja"], rep["span_mm"]),
++             "  断面: %s" % s["how"],
++             "    A = %.2f mm²、I = %.1f mm⁴、c = %.3f mm、Z = %.2f mm³" % (s["area_mm2"], s["I_mm4"], s["c_mm"], s["Z_mm3"]),
++             "  材質: %s、E = %g GPa、降伏点（耐力）%s（%s）" % (
++                 m["name"], m["E_GPa"], "%g MPa" % m["yield_MPa"] if m["yield_MPa"] else "なし", m["source"])]  # fmt: skip
++    for row in rep["loads"]:
++        lines.append("  荷重 %s: たわみ %.4f mm、曲げモーメント %.1f N·mm" % (row["load"], row["deflection_mm"], row["moment_nmm"]))
++    lines.append("  → 最大たわみ ≈ %.3f mm（支点の間の 1/%s）、最大応力 ≈ %.2f MPa、安全率 %s" % (
++        res["max_deflection_mm"], "%g" % res["span_over_deflection"] if res["span_over_deflection"] else "∞",
++        res["max_stress_MPa"], "≈ %.1f" % res["safety_factor"] if res["safety_factor"] is not None else "（出せない）"))  # fmt: skip
++    lines.append("  式:")
++    lines += ["    " + f for f in rep["formulas"]]
++    lines.append("  仮定:")
++    lines += ["    " + a for a in rep["assumptions"]]
++    return "\n".join(lines)
++
++
++# ------------------------------------------------------------------ pull-out
++def pullout(spec):
++    if not isinstance(spec, dict):
++        raise ValueError("--pullout: spec は JSON のオブジェクト {...} です")
++    import Fastener
++
++    try:
++        size = Fastener.size_name(spec.get("size", ""))
++        d = float(Fastener.size_info(size)["d"])
++    except ValueError as e:
++        raise ValueError("--pullout: %s" % e) from None
++    L = float(spec.get("engagement", 0))
++    if L <= 0:
++        raise ValueError("--pullout: \"engagement\"（ねじ・インサートがかかる長さ mm）が要ります")
++    mat = spec.get("material", "PLA")
++    mech = MassReport.mechanical(mat)
++    if mech is None or not mech["yield"]:
++        raise ValueError("--pullout: 材質 %r の強さが表にありません（PLA・PETG・ABS など、または \"yield\": MPa）" % mat)
++    sy = float(spec.get("yield", mech["yield"]))
++    method = str(spec.get("method", "insert")).lower()
++    printed = spec.get("printed", True)
++    factor = float(spec.get("print_factor", 0.5 if printed else 1.0))
++    safety = float(spec.get("safety", 4.0))
++    notes = []
++    if method in ("insert", "heat_set", "インサート"):
++        od = spec.get("insert_od")
++        if od is None:
++            od = 1.5 * d
++            notes.append("インサートの外径が無いので 1.5d = %.2f mm とした（製品の値を \"insert_od\" で）" % od)
++        od = float(od)
++        dia, k, how = od, 1.0, "熱圧入インサート（外径 %.2f mm）" % od
++    elif method in ("self_tap", "self-tap", "tapping", "タッピン"):
++        dia, k, how = d, 0.75, "タッピンねじ（外径 %g mm、山がかかる割合 0.75）" % d
++    else:
++        raise ValueError("--pullout: method は insert か self_tap: %r" % method)
++    area = math.pi * dia * L * k
++    tau = 0.577 * sy * factor
++    fail = tau * area
++    allow = fail / safety
++    return {
++        "kind": "pullout", "note": "おおざっぱな目安（試験の値ではない）", "size": size, "engagement_mm": L,
++        "material": mech["material"], "yield_MPa": sy, "material_source": mech["source"], "method": how,
++        "print_factor": factor, "safety": safety,
++        "result": {"shear_area_mm2": ET.r(area, 1), "shear_strength_MPa": ET.r(tau, 2),
++                   "pullout_estimate_N": ET.r(fail, 0), "allowable_N": ET.r(allow, 0),
++                   "allowable_kgf": ET.r(allow / G, 1)},
++        "formulas": ["A = π·D·L·k（D: インサートの外径かねじの外径、L: かかりの長さ、k: 山がかかる割合）",
++                     "τ = 0.577·σy·印刷の係数、F抜け ≈ τ·A、使ってよい荷重 = F抜け / 安全率"],
++        "assumptions": PULLOUT_ASSUMPTIONS + notes,
++    }  # fmt: skip
++
++
++def _sig(x, digits=2):
++    """x to `digits` significant digits, as text (a rough estimate says no more)"""
++    if not x:
++        return "0"
++    return "%g" % float("%.*g" % (digits, x))
++
++
++def pullout_text(rep):
++    res = rep["result"]
++    lines = ["ねじの抜け（3D 印刷の壁。おおざっぱな目安）: %s %s、かかり %g mm、%s（降伏 %g MPa、%s）" % (
++                 rep["size"], rep["method"], rep["engagement_mm"], rep["material"], rep["yield_MPa"], rep["material_source"]),
++             "  せん断の面積 %.1f mm²、せん断強さ %.2f MPa（印刷の係数 %g）" % (
++                 res["shear_area_mm2"], res["shear_strength_MPa"], rep["print_factor"]),
++             "  → 抜ける力 ≈ %s N、安全率 %g で使ってよいのは ≈ %s N（約 %s kgf）まで（有効数字 2 桁）" % (
++                 _sig(res["pullout_estimate_N"]), rep["safety"], _sig(res["allowable_N"]), _sig(res["allowable_kgf"])),
++             "  式:"]  # fmt: skip
++    lines += ["    " + f for f in rep["formulas"]]
++    lines.append("  仮定:")
++    lines += ["    " + a for a in rep["assumptions"]]
++    return "\n".join(lines)
++
++
++# ------------------------------------------------------------------ loosening
++def _truthy(v):
++    if isinstance(v, str):
++        return v.strip().lower() not in ("", "0", "false", "no", "none", "いいえ", "なし")
++    return bool(v)
++
++
++def _prop(obj, name):
++    for o in (obj, obj.getLinkedObject(True) if hasattr(obj, "getLinkedObject") else obj):
++        if name in o.PropertiesList:
++            return getattr(o, name)
++    return None
++
++
++def _placement(o):
++    import DesignCheck
++
++    return DesignCheck._global_placement(o)
++
++
++def screws(doc):
++    """[{obj, kind, size, length, d, start, axis, shank}] of the screws placed (links to an
++    original with FastenerKind), in model coordinates"""
++    import Fastener
++
++    out = []
++    for o in doc.Objects:
++        if not o.isDerivedFrom("App::Link"):
++            continue
++        t = o.getLinkedObject(True)
++        kind = getattr(t, "FastenerKind", "") if "FastenerKind" in t.PropertiesList else ""
++        if kind not in Fastener.SCREWS:
++            continue
++        pl = _placement(o)
++        start = pl.multVec(V(t.FastenerShankStart))
++        axis = pl.Rotation.multVec(V(t.FastenerShankAxis))
++        axis.normalize()
++        out.append({"obj": o, "kind": kind, "size": t.FastenerSize, "length": float(t.FastenerLength),
++                    "d": float(t.FastenerShankDiameter), "start": start, "axis": axis,
++                    "shank": float(t.FastenerShankLength)})  # fmt: skip
++    return out
++
++
++def _washers(doc):
++    out = []
++    for o in doc.Objects:
++        if not o.isDerivedFrom("App::Link"):
++            continue
++        t = o.getLinkedObject(True)
++        if "FastenerKind" in t.PropertiesList and t.FastenerKind == "spring_washer":
++            pl = _placement(o)
++            out.append((o, pl.Base, pl.Rotation.multVec(V(0, 0, 1))))
++    return out
++
++
++def _on_axis(sc, point, direction=None):
++    d = point - sc["start"]
++    along = d.dot(sc["axis"])
++    off = (d - sc["axis"] * along).Length
++    if direction is not None and abs(abs(direction.dot(sc["axis"])) - 1) > 1e-3:
++        return False
++    return off < 0.2 * sc["d"] and -(2 * sc["d"] + 10) <= along <= sc["shank"] + 2 * sc["d"] + 10
++
++
++def _through(sc, shape):
++    """Does the screw go through or into the part: a cylinder of radius d on its shank overlaps it"""
++    import Part
++
++    cyl = Part.makeCylinder(sc["d"], sc["shank"], sc["start"], sc["axis"])
++    if not cyl.BoundBox.intersect(shape.BoundBox):
++        return False
++    try:
++        return shape.common(cyl).Volume > 1e-6
++    except Exception:  # noqa: BLE001
++        return False
++
++
++def loosening(doc, vibrating=None):
++    """The screws in the parts that vibrate and whether a lock is recorded"""
++    if doc is None:
++        raise ValueError("--loosening: 文書（.FCStd）を開いてください")
++    all_parts = ET.parts(doc)
++    vib = []
++    how = ""
++    if vibrating:
++        pats = [p.strip() for p in str(vibrating).split(",") if p.strip()]
++        vib = [(o, s) for o, s in all_parts.values() if ET.matches(o, pats)]
++        how = "--vibrating %s" % vibrating
++        if not vib:
++            raise ValueError("--loosening: --vibrating %s に当たる部品がありません" % vibrating)
++    else:
++        vib = [(o, s) for o, s in all_parts.values() if _truthy(_prop(o, "Vibrates") or False)]
++        how = "プロパティ Vibrates=True"
++    list_all = not vib
++    scs = screws(doc)
++    washers = _washers(doc)
++    rows = []
++    for sc in scs:
++        o = sc["obj"]
++        in_parts = [p.Label for p, s in vib if p.Name != o.Name and _through(sc, s)]
++        if _truthy(_prop(o, "Vibrates") or False) and o.Label not in in_parts:
++            in_parts.append("（ねじ自身に Vibrates）")
++        if not in_parts and not list_all:
++            continue
++        locks = []
++        for w, base, wdir in washers:
++            if _on_axis(sc, base, wdir):
++                locks.append("ばね座金（%s）" % w.Label)
++        tl = _prop(o, "ThreadLocker")
++        if tl is not None and _truthy(tl):
++            locks.append("ねじロック剤（ThreadLocker: %s）" % (tl if isinstance(tl, str) else "あり"))
++        rows.append({"screw": o.Label, "name": o.Name, "kind": sc["kind"], "size": sc["size"],
++                     "length": sc["length"], "parts": in_parts, "locks": locks, "locked": bool(locks)})  # fmt: skip
++    notes = ["ゆるみ止めとして数えるもの: 同じ軸にあるばね座金（JIS B 1251）、ねじ・リンクのプロパティ ThreadLocker"
++             "（例: \"Loctite 243\"）。ナイロンナット・ダブルナットなどは記録の形が無く、数えていない",
++             "ばね座金の効き目には異論もある（強い振動では効かないとの試験もある）。大事な所はねじロック剤・"
++             "締め付けトルクの管理も考える"]  # fmt: skip
++    if list_all:
++        notes.insert(0, "振動する部品の印がありません（--vibrating \"Motor_*\" か、部品のプロパティ Vibrates=True）: "
++                        "すべてのねじを出しました")  # fmt: skip
++    return {"kind": "loosening", "vibrating": how if not list_all else None,
++            "vibrating_parts": [o.Label for o, _s in vib], "screws": rows,
++            "unlocked": sum(1 for r in rows if not r["locked"]), "notes": notes}  # fmt: skip
++
++
++def loosening_text(rep):
++    lines = ["ゆるみ止めの確認（振動する部品: %s）" % ("、".join(rep["vibrating_parts"]) or "指定なし")]
++    if not rep["screws"]:
++        lines.append("  ねじ（「ねじを置く」で置いたもの）がありません")
++    for r in rep["screws"]:
++        lines.append("  %s %s: %s%s" % ("OK  " if r["locked"] else "なし", r["screw"],
++                                         "、".join(r["locks"]) if r["locks"] else "ゆるみ止めの記録なし",
++                                         "（%s）" % "、".join(r["parts"]) if r["parts"] else ""))  # fmt: skip
++    lines.append("  → ゆるみ止めの記録が無いねじ: %d 本 / %d 本" % (rep["unlocked"], len(rep["screws"])))
++    lines += ["  " + n for n in rep["notes"]]
++    return "\n".join(lines)
++
++
++# ------------------------------------------------------------------ command line
++def cli_main():
++    """--beam spec, --pullout spec, --loosening [--vibrating glob] (whichever were given)"""
++    doc = App.ActiveDocument
++    if doc is not None:
++        doc.recompute()
++    done = False
++    if App.ConfigGet("BeamSpec"):
++        spec = ET.load_spec(App.ConfigGet("BeamSpec"), "--beam")
++        rep = beam(spec, doc)
++        ET.output(rep, beam_text(rep), spec.get("out"))
++        done = True
++    if App.ConfigGet("PulloutSpec"):
++        spec = ET.load_spec(App.ConfigGet("PulloutSpec"), "--pullout")
++        rep = pullout(spec)
++        ET.output(rep, pullout_text(rep), spec.get("out"))
++        done = True
++    if App.ConfigGet("Loosening"):
++        rep = loosening(doc, App.ConfigGet("Vibrating") or None)
++        ET.output(rep, loosening_text(rep))
++        done = True
++    if not done:
++        raise ValueError("QuickStrength: --beam・--pullout・--loosening のどれかを指定してください")
+diff --git a/src/Mod/Unified/ThermalEstimate.py b/src/Mod/Unified/ThermalEstimate.py
+new file mode 100644
+index 000000000..38bfe3bec
+--- /dev/null
++++ b/src/Mod/Unified/ThermalEstimate.py
+@@ -0,0 +1,445 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""筐体の中の温度上昇の目安（ThermalEstimate）。精密な熱解析ではない。式と仮定を結果に必ず書く。
++
++    FreeCADCmd box.FCStd --thermal spec.json          文で（--json で JSON を標準出力に）
++    FreeCADCmd --thermal '{"enclosure": {"box": [120, 80, 40]}, "sources": [{"watts": 5}]}'
++
++spec（JSON）:
++    {"enclosure": "Case*" | ["Base", "Lid"] | {"box": [w, d, h]},   筐体（部品か入れ物のラベル・名前）
++     "sources": [{"part": "PSU*", "watts": 8}, {"name": "MCU", "watts": 1.5}],
++     "ambient": 25,                    周囲の温度 ℃
++     "h": 7,                           外面の自然対流の熱伝達率 W/m²K（目安 5〜10）
++     "emissivity": 0.85,               外面の放射率（塗装・樹脂 0.8〜0.95、むきのアルミ 0.05〜0.1）
++     "vents": "auto" | "none" | {"area": 400, "height": 30} | [{"area": 200, "z": 5}, ...],
++                                       開口（mm²）。auto は筐体の壁を貫く穴を探す
++     "cd": 0.6,                        開口の流量係数
++     "plate": "Base_Al", "contact_tolerance": 0.1, "interface_conductance": 2000,
++                                       熱を逃がす板と、発熱部品との接触（別の行に出す）
++     "out": "thermal.json"}
++
++    ThermalEstimate.estimate(spec, doc) -> dict;  ThermalEstimate.text(rep) -> str
++
++モデル（内部の空気・筐体の壁・外面を一つの温度 T とみなす）:
++    P = h·A·ΔT + ε·σ·A·(T⁴ − Ta⁴) + ρ·cp·Q·ΔT
++    煙突効果の換気: Q = Cd·A_eff·√(2·g·H·ΔT / T)、A_eff = 1/√(1/A_in² + 1/A_out²)
++    （下の開口から入り上の開口から出る。H は入口と出口の中心の高さの差）
++    同じ高さの開口だけのとき: Q = Cd·(A/3)·√(g·h·ΔT / T)（一つの開口での出入り、h は開口の高さ）
++    ΔT は二分法で解く。板への伝導は別の行: R = 1/(hc·A_c)、ΔT_c = P·R。
++"""
++
++import math
++
++import FreeCAD as App
++
++import EstimateTools as ET
++
++V = App.Vector
++SIGMA = 5.670374419e-8  # W/m²K⁴
++G = 9.80665
++CP_AIR = 1006.0  # J/kgK
++R_AIR = 287.05  # J/kgK
++P_ATM = 101325.0
++DEFAULTS = {"ambient": 25.0, "h": 7.0, "emissivity": 0.85, "cd": 0.6, "contact_tolerance": 0.1,
++            "interface_conductance": 2000.0}  # fmt: skip
++
++FORMULAS = [
++    "P = h·A·ΔT + ε·σ·A·(T⁴ − Ta⁴) + ρ·cp·Q·ΔT（対流 + 放射 + 開口の換気）",
++    "Q = Cd·A_eff·√(2·g·H·ΔT/T)、A_eff = 1/√(1/A_in² + 1/A_out²)（煙突効果。下から入り上から出る）",
++    "同じ高さの開口だけ: Q = Cd·(A/3)·√(g·h·ΔT/T)（一つの開口での出入り）",
++    "ρ = p/(R·Ta)、cp = 1006 J/kgK、σ = 5.67e-8 W/m²K⁴、ΔT は二分法で解く",
++    "板への伝導（別の行）: R = 1/(hc·A_c)、ΔT_c = P·R",
++]
++ASSUMPTIONS = [
++    "内部の空気・壁・外面を一つの温度とみなす（壁の内側の熱の伝わりと部品ごとの温度差は無視。部品の表面は ΔT より熱い）",
++    "外面の熱伝達率 h は一定（実際は ΔT・向き・形で 5〜10 W/m²K ほど変わる）。底面も放熱に数える",
++    "周囲は静かな空気で、周りの物からの放射の照り返しは無い。日射は無い",
++    "開口の空気は筐体の中で混ざり、内部の温度で出ていく。ファンは無い",
++    "目安であり、±30〜50 % は外れうる。設計の余裕は試作の実測で確かめる",
++]
++
++
++def _num(spec, key):
++    v = spec.get(key, DEFAULTS[key])
++    try:
++        return float(v)
++    except (TypeError, ValueError):
++        raise ValueError("--thermal: %s は数で指定してください（%r）" % (key, v)) from None
++
++
++# ------------------------------------------------------------------ the enclosure
++def _enclosure(spec, doc):
++    """(solids, outer area mm², how, description)"""
++    enc = spec.get("enclosure")
++    if enc is None:
++        raise ValueError("--thermal: \"enclosure\"（筐体の部品のラベル、または {\"box\": [w, d, h]}）がありません")
++    if isinstance(enc, dict):
++        if "box" in enc:
++            w, d, h = (float(x) for x in enc["box"])
++            return [], 2 * (w * d + d * h + h * w), "箱 %g×%g×%g mm の表面" % (w, d, h), [w, d, h]
++        if "area" in enc:
++            return [], float(enc["area"]) * 1.0, "指定の面積", None
++        raise ValueError("--thermal: enclosure は {\"box\": [w, d, h]} か {\"area\": mm²}")
++    if doc is None:
++        raise ValueError("--thermal: 筐体を部品で指定するには文書（.FCStd）を開いてください")
++    found = ET.find_parts(doc, enc, "--thermal enclosure")
++    solids = [so for _o, s in found for so in s.Solids]
++    area = 0.0
++    for face, _p, _n in _outer_faces(solids):
++        area += face.Area
++    labels = ", ".join(o.Label for o, _s in found)
++    return solids, area, "外から見える面（%s）" % labels, None
++
++
++def _outer_faces(solids):
++    """The faces of the solids that look outside: the ray along the outward normal from a point
++    of the face hits none of the solids (the faces of the cavity look at the opposite wall)"""
++    bb = App.BoundBox()
++    for s in solids:
++        bb.add(s.BoundBox)
++    reach = bb.DiagonalLength * 2 + 10
++    out = []
++    for s in solids:
++        for face in s.Faces:
++            p, uv = ET.point_on_face(face)
++            if p is None:
++                continue
++            n = ET.outward_normal(face, p, uv, solids)
++            if n is None:
++                continue
++            if not ET.material_runs(solids, p + n * 1e-3, n, reach):
++                out.append((face, p, n))
++    return out
++
++
++def find_vents(solids):
++    """The openings through the enclosure's walls: [{"area" mm², "center", "normal", "z"}].
++
++    A hole of an outward flat face (an inner wire) is an opening when the air along it goes on
++    past the wall into the inside: from the hole's centre inward there is no material for longer
++    than the wall is thick, and there the space is closed on the sides (a mounting hole in a
++    flange opens to the outside air, a pocket ends in material)."""
++    import Part
++
++    bb = App.BoundBox()
++    for s in solids:
++        bb.add(s.BoundBox)
++    reach = bb.DiagonalLength * 2 + 10
++    vents = []
++    for face, _p, n in _outer_faces(solids):
++        if face.Surface.TypeId != "Part::GeomPlane" or len(face.Wires) < 2:
++            continue
++        for w in face.Wires:
++            if w.isSame(face.OuterWire):
++                continue
++            try:
++                hole = Part.Face(w)
++            except Exception:  # noqa: BLE001
++                continue
++            c = hole.CenterOfMass
++            wall = _wall_thickness(face, w, c, n, solids, reach)
++            if wall is None:
++                continue
++            runs = ET.material_runs(solids, c, -n, reach)
++            first = runs[0][0] if runs else float("inf")
++            if first <= wall + 0.2:
++                continue  # a pocket, or something right behind the hole
++            q = c - n * (wall + min(0.5 * (first - wall), 2.0))
++            if not _closed_sideways(q, n, solids, reach):
++                continue  # opens to the outside air (a hole of a flange or an ear)
++            if any((v["center_v"] - c).Length < 1e-3 for v in vents):
++                continue
++            vents.append({"area": hole.Area, "center_v": c, "normal": [ET.r(x) for x in n], "z": c.z,
++                          "z_extent": hole.BoundBox.ZLength})  # fmt: skip
++    for v in vents:
++        v["center"] = [ET.r(x) for x in v.pop("center_v")]
++    return vents
++
++
++def _wall_thickness(face, wire, c, n, solids, reach):
++    """How thick the wall is beside a hole: the material along the inward normal from a point of
++    the face just outside the hole's edge"""
++    for e in wire.Edges:
++        for t in (0.5, 0.25, 0.75):
++            pe = e.valueAt(e.FirstParameter + t * (e.LastParameter - e.FirstParameter))
++            u = pe - c
++            u = u - n * u.dot(n)
++            if u.Length < 1e-9:
++                continue
++            u.normalize()
++            m = pe + u * 0.3
++            if not face.isInside(m, 1e-6, True):
++                continue
++            runs = ET.material_runs(solids, m + n * 1e-3, -n, reach)
++            if runs and runs[0][0] < 0.01:
++                return runs[0][1] - 1e-3
++    return None
++
++
++def _closed_sideways(q, n, solids, reach):
++    """Material on four sides of q across n (q is inside the enclosure, not in the open)"""
++    a = V(1, 0, 0) if abs(n.x) < 0.9 else V(0, 1, 0)
++    u = n.cross(a)
++    u.normalize()
++    w = n.cross(u)
++    for d in (u, -u, w, -w):
++        if not ET.material_runs(solids, q, d, reach):
++            return False
++    return True
++
++
++# ------------------------------------------------------------------ the vents' airflow
++def _vents(spec, solids):
++    """([{"area", "z", ...}], how)"""
++    v = spec.get("vents", "auto" if solids else "none")
++    if v in (None, "none", False, 0):
++        return [], "なし（閉じた箱）"
++    if v == "auto":
++        if not solids:
++            return [], "なし（筐体の形が無いので探せない）"
++        found = find_vents(solids)
++        return found, "筐体の壁を貫く穴を探した（%d 個）" % len(found)
++    if isinstance(v, dict):
++        v = [v]
++    out = []
++    for item in v:
++        a = float(item["area"])
++        if a < 0:
++            raise ValueError("--thermal: vents の area が負です")
++        out.append({"area": a, "z": item.get("z"), "height": item.get("height")})
++    return out, "指定"
++
++
++def flow_model(vents):
++    """How the vents ventilate: {"kind": "stack" | "single" | "none", "a_eff" m², "h" m, ...}"""
++    total = sum(v["area"] for v in vents)
++    if total <= 0:
++        return {"kind": "none", "a_total_mm2": 0.0}
++    if all(v.get("z") is None for v in vents):
++        height = max((float(v.get("height") or 0) for v in vents), default=0.0)
++        if height > 0:
++            a_in = a_out = total / 2
++            a_eff = 1 / math.sqrt(1 / a_in**2 + 1 / a_out**2)
++            return {"kind": "stack", "a_total_mm2": total, "a_in_mm2": a_in, "a_out_mm2": a_out,
++                    "a_eff_m2": a_eff * 1e-6, "h_m": height / 1000,
++                    "note": "開口の半分が下、半分が上（高さの差 %g mm）とした" % height}  # fmt: skip
++        size = math.sqrt(total)
++        return {"kind": "single", "a_total_mm2": total, "a_m2": total * 1e-6, "h_m": size / 1000,
++                "note": "高さの指定が無いので一つの開口とし、その高さを √A = %.1f mm とした" % size}  # fmt: skip
++    zs = [float(v["z"]) for v in vents]
++    zmean = sum(float(v["z"]) * v["area"] for v in vents) / total
++    low = [v for v in vents if float(v["z"]) < zmean - 0.5]
++    high = [v for v in vents if float(v["z"]) > zmean + 0.5]
++    if max(zs) - min(zs) < 1.0 or not low or not high:
++        ext = max((float(v.get("z_extent") or 0) for v in vents), default=0.0)
++        h = ext if ext > 0.5 else math.sqrt(total)
++        return {"kind": "single", "a_total_mm2": total, "a_m2": total * 1e-6, "h_m": h / 1000,
++                "note": "開口が同じ高さにだけある: 一つの開口での出入りとし、開口の高さ %.1f mm%s" % (
++                    h, "" if ext > 0.5 else "（水平な面の開口は √A）")}  # fmt: skip
++    mid = [v for v in vents if v not in low and v not in high]
++    a_in = sum(v["area"] for v in low) + sum(v["area"] for v in mid) / 2
++    a_out = sum(v["area"] for v in high) + sum(v["area"] for v in mid) / 2
++    z_in = (sum(float(v["z"]) * v["area"] for v in low) + sum(float(v["z"]) * v["area"] / 2 for v in mid)) / a_in
++    z_out = (sum(float(v["z"]) * v["area"] for v in high) + sum(float(v["z"]) * v["area"] / 2 for v in mid)) / a_out
++    a_eff = 1 / math.sqrt(1 / a_in**2 + 1 / a_out**2)
++    return {"kind": "stack", "a_total_mm2": total, "a_in_mm2": a_in, "a_out_mm2": a_out, "a_eff_m2": a_eff * 1e-6,
++            "h_m": (z_out - z_in) / 1000,
++            "note": "下の開口 %.0f mm²（中心 z %.1f）から入り、上の開口 %.0f mm²（中心 z %.1f）から出る" % (
++                a_in, z_in, a_out, z_out)}  # fmt: skip
++
++
++def airflow(model, dt, t_in, cd):
++    """Q m³/s through the vents at an inside temperature t_in K, dt K above the ambient"""
++    if model["kind"] == "none" or dt <= 0:
++        return 0.0
++    if model["kind"] == "stack":
++        return cd * model["a_eff_m2"] * math.sqrt(2 * G * model["h_m"] * dt / t_in)
++    return cd * model["a_m2"] / 3 * math.sqrt(G * model["h_m"] * dt / t_in)
++
++
++# ------------------------------------------------------------------ the heat sink plate
++def plate_contacts(plate_shapes, source_shapes, tol):
++    """The area (mm²) where a source's flat faces lie on the plate's, within tol (mm)"""
++    total = 0.0
++    for ss in source_shapes:
++        for fs in ss.Faces:
++            if fs.Surface.TypeId != "Part::GeomPlane":
++                continue
++            ns = fs.Surface.Axis
++            ps = fs.Surface.Position
++            for pl in plate_shapes:
++                if not fs.BoundBox.intersect(_grown(pl.BoundBox, tol)):
++                    continue
++                for fp in pl.Faces:
++                    if fp.Surface.TypeId != "Part::GeomPlane":
++                        continue
++                    npl = fp.Surface.Axis
++                    if abs(abs(ns.dot(npl)) - 1) > 1e-3:
++                        continue
++                    gap = (fp.Surface.Position - ps).dot(npl)
++                    if abs(gap) > tol:
++                        continue
++                    moved = fs.copy()
++                    moved.translate(npl * gap)
++                    try:
++                        total += moved.common(fp).Area
++                    except Exception:  # noqa: BLE001
++                        pass
++    return total
++
++
++def _grown(bb, d):
++    bb = App.BoundBox(bb)
++    bb.enlarge(d)
++    return bb
++
++
++# ------------------------------------------------------------------ the estimate
++def solve(power, area_m2, ta, h, eps, model, cd):
++    """ΔT (K) where convection, radiation and the vents carry the power away"""
++    rho = P_ATM / (R_AIR * ta)
++
++    def out(dt):
++        t = ta + dt
++        conv = h * area_m2 * dt
++        rad = eps * SIGMA * area_m2 * (t**4 - ta**4)
++        vent = rho * CP_AIR * airflow(model, dt, t, cd) * dt
++        return conv, rad, vent
++
++    if power <= 0:
++        return 0.0, (0.0, 0.0, 0.0), rho
++    lo, hi = 0.0, 1.0
++    while sum(out(hi)) < power:
++        hi *= 2
++        if hi > 1e5:
++            raise ValueError("--thermal: 熱を逃がす面も開口もありません（面積 0）")
++    for _ in range(200):
++        mid = (lo + hi) / 2
++        if sum(out(mid)) < power:
++            lo = mid
++        else:
++            hi = mid
++        if hi - lo < 1e-9:
++            break
++    dt = (lo + hi) / 2
++    return dt, out(dt), rho
++
++
++def estimate(spec, doc=None):
++    if not isinstance(spec, dict):
++        raise ValueError("--thermal: spec は JSON のオブジェクト {...} です")
++    ta_c = _num(spec, "ambient")
++    ta = ta_c + 273.15
++    h = _num(spec, "h")
++    eps = _num(spec, "emissivity")
++    cd = _num(spec, "cd")
++    if not 0 <= eps <= 1:
++        raise ValueError("--thermal: emissivity は 0〜1")
++    solids, area, how, _box = _enclosure(spec, doc)
++    sources = []
++    for s in spec.get("sources") or []:
++        if "watts" not in s:
++            raise ValueError("--thermal: sources の各項目に watts が要ります: %r" % s)
++        row = {"name": s.get("name") or s.get("part") or "発熱", "watts": float(s["watts"])}
++        if s.get("part"):
++            if doc is None:
++                raise ValueError("--thermal: 発熱の部品 %s を探すには文書を開いてください" % s["part"])
++            row["_shapes"] = [sh for _o, sh in ET.find_parts(doc, s["part"], "--thermal sources")]
++        sources.append(row)
++    if not sources:
++        raise ValueError("--thermal: \"sources\"（[{\"part\": \"PSU*\", \"watts\": 8}]）がありません")
++    power = sum(s["watts"] for s in sources)
++    vents, vent_how = _vents(spec, solids)
++    model = flow_model(vents)
++    dt, (conv, rad, vent), rho = solve(power, area * 1e-6, ta, h, eps, model, cd)
++    q = airflow(model, dt, ta + dt, cd)
++    rep = {
++        "kind": "thermal",
++        "note": "目安（精密な熱解析ではない）",
++        "formulas": FORMULAS,
++        "assumptions": ASSUMPTIONS + ([model["note"]] if model.get("note") else []),
++        "inputs": {"ambient_c": ta_c, "h_w_m2k": h, "emissivity": eps, "cd": cd, "power_w": power,
++                   "sources": [{"name": s["name"], "watts": s["watts"]} for s in sources]},  # fmt: skip
++        "surface": {"area_mm2": ET.r(area, 1), "how": how},
++        "vents": {"how": vent_how, "total_area_mm2": ET.r(model.get("a_total_mm2", 0.0), 1), "model": model["kind"],
++                  "list": [{k: (ET.r(v[k], 2) if isinstance(v[k], float) else v[k]) for k in v if v[k] is not None}
++                           for v in vents]},  # fmt: skip
++        "result": {"delta_t_k": ET.r(dt, 1), "t_inside_c": ET.r(ta_c + dt, 1),
++                   "breakdown_w": {"convection": ET.r(conv, 2), "radiation": ET.r(rad, 2), "vents": ET.r(vent, 2)},
++                   "airflow_m3_per_h": ET.r(q * 3600, 3), "air_density": ET.r(rho, 3)},  # fmt: skip
++    }
++    if model["kind"] == "stack":
++        rep["vents"]["a_eff_mm2"] = ET.r(model["a_eff_m2"] * 1e6, 1)
++        rep["vents"]["stack_height_mm"] = ET.r(model["h_m"] * 1000, 1)
++    if spec.get("plate"):
++        rep["plate"] = _plate(spec, doc, sources)
++    return rep
++
++
++def _plate(spec, doc, sources):
++    if doc is None:
++        raise ValueError("--thermal: plate を使うには文書を開いてください")
++    tol = _num(spec, "contact_tolerance")
++    hc = _num(spec, "interface_conductance")
++    plate = [sh for _o, sh in ET.find_parts(doc, spec["plate"], "--thermal plate")]
++    rows = []
++    for s in sources:
++        if "_shapes" not in s:
++            rows.append({"source": s["name"], "contact_area_mm2": None, "note": "部品の指定が無いので接触を測れない"})
++            continue
++        a = plate_contacts(plate, s["_shapes"], tol)
++        row = {"source": s["name"], "watts": s["watts"], "contact_area_mm2": ET.r(a, 1)}
++        if a > 0:
++            res = 1 / (hc * a * 1e-6)
++            row.update({"r_contact_k_per_w": ET.r(res, 3), "delta_t_contact_k": ET.r(s["watts"] * res, 2)})
++        else:
++            row["note"] = "板と %g mm 以内で向かい合う平らな面が無い（接触していない）" % tol
++        rows.append(row)
++    return {"part": spec["plate"], "contact_tolerance_mm": tol, "interface_conductance_w_m2k": hc,
++            "note": "板までの接触の熱抵抗だけ（板から外への放熱は上の計算に入っていない）。hc は押し付けた金属どうし・"
++                    "薄いサーマルパッドの目安で、圧力・面の粗さ・材料で 500〜10000 W/m²K ほど変わる",
++            "contacts": rows}  # fmt: skip
++
++
++def text(rep):
++    res = rep["result"]
++    b = res["breakdown_w"]
++    lines = ["筐体の中の温度上昇（目安。精密な熱解析ではありません）",
++             "  発熱の合計 %g W（%s）" % (rep["inputs"]["power_w"],
++                                     "、".join("%s %g W" % (s["name"], s["watts"]) for s in rep["inputs"]["sources"])),
++             "  外面 %.0f mm²（%s）、周囲 %g ℃、h %g W/m²K、放射率 %g" % (
++                 rep["surface"]["area_mm2"], rep["surface"]["how"], rep["inputs"]["ambient_c"],
++                 rep["inputs"]["h_w_m2k"], rep["inputs"]["emissivity"]),
++             "  開口: %s、合計 %.0f mm²%s" % (rep["vents"]["how"], rep["vents"]["total_area_mm2"],
++                                         "（A_eff %.0f mm²、高さの差 %.0f mm）" % (rep["vents"]["a_eff_mm2"], rep["vents"]["stack_height_mm"])
++                                         if "a_eff_mm2" in rep["vents"] else ""),
++             "  → 内部の温度上昇 ΔT ≈ %.1f K（内部 ≈ %.1f ℃）" % (res["delta_t_k"], res["t_inside_c"]),
++             "    内訳: 対流 %.2f W、放射 %.2f W、開口の換気 %.2f W（風量 %.3f m³/h）" % (
++                 b["convection"], b["radiation"], b["vents"], res["airflow_m3_per_h"])]  # fmt: skip
++    for v in rep["vents"]["list"][:20]:
++        lines.append("    開口 %.1f mm² 中心 %s" % (v["area"], v.get("center", "z=%s" % v.get("z"))))
++    if "plate" in rep:
++        p = rep["plate"]
++        lines.append("  板への伝導（%s、hc = %g W/m²K、許容 %g mm）: 別の経路として" % (
++            p["part"], p["interface_conductance_w_m2k"], p["contact_tolerance_mm"]))
++        for c in p["contacts"]:
++            if c.get("r_contact_k_per_w") is not None:
++                lines.append("    %s: 接触 %.1f mm²、R = %.3f K/W、%g W で接触面の温度差 %.2f K" % (
++                    c["source"], c["contact_area_mm2"], c["r_contact_k_per_w"], c["watts"], c["delta_t_contact_k"]))
++            else:
++                lines.append("    %s: %s" % (c["source"], c.get("note", "")))
++        lines.append("    （%s）" % p["note"])
++    lines.append("  式:")
++    lines += ["    " + f for f in rep["formulas"]]
++    lines.append("  仮定:")
++    lines += ["    " + a for a in rep["assumptions"]]
++    return "\n".join(lines)
++
++
++def cli_main():
++    """--thermal spec.json [--json]"""
++    spec = ET.load_spec(App.ConfigGet("ThermalSpec"), "--thermal")
++    doc = App.ActiveDocument
++    if doc is not None:
++        doc.recompute()
++    rep = estimate(spec, doc)
++    ET.output(rep, text(rep), spec.get("out") if isinstance(spec, dict) else None)
+-- 
+2.43.0
+

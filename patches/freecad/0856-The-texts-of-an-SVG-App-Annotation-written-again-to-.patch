@@ -1,0 +1,156 @@
+From 9a871928457a0f28b205f919f69e567f88aa9472 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 22:45:58 +0900
+Subject: [PATCH 856/866] The texts of an SVG (App::Annotation) written again
+ to SVG, PDF and DXF
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The SVG importer makes App::Annotation texts. Draft's SVG writer asked
+for the type "Annotation", but get_type gives the TypeId
+"App::Annotation", so they were never written; the DXF writer and the
+CLI's lists of texts did not know them either. draw2d.svg -> svg, pdf
+and dxf lost "部品図 テスト" and "ABC 123" (matrix 0.10.1). Lines of white
+space only are not written as TEXT.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/draftfunctions/svg.py |  6 ++++--
+ src/Mod/Import/App/AppImportPy.cpp  | 16 +++++++++++++---
+ src/Mod/Unified/CliExport.py        |  5 ++++-
+ src/Mod/Unified/CliWriters.py       |  4 +++-
+ src/Mod/Unified/TestCliExport.py    | 17 +++++++++++++++++
+ 5 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Draft/draftfunctions/svg.py b/src/Mod/Draft/draftfunctions/svg.py
+index 6b2d29b25..6bdef7d9a 100644
+--- a/src/Mod/Draft/draftfunctions/svg.py
++++ b/src/Mod/Draft/draftfunctions/svg.py
+@@ -846,7 +846,7 @@ def get_svg(
+                 justification,
+             )
+ 
+-    elif utils.get_type(obj) in ["Annotation", "DraftText", "Text"] or (
++    elif utils.get_type(obj) in ["Annotation", "App::Annotation", "DraftText", "Text"] or (
+         utils.get_type(obj) == "IfcAnnotation" and obj.ObjectType == "TEXT"
+     ):
+         # returns an svg representation of a document annotation. Without the GUI (no view
+@@ -858,7 +858,9 @@ def get_svg(
+         else:
+             n = params.get_param("textfont")
+             j = "Left"
+-        if utils.get_type(obj) == "Annotation":
++        if utils.get_type(obj) in ("Annotation", "App::Annotation"):
++            # get_type gives the TypeId "App::Annotation" (the texts of the SVG importer), which
++            # was not in the list: the texts of a drawing read from an SVG were left out
+             p = get_proj(obj.Position, plane)
+             r = vobj.Rotation.getValueAs("rad") if vobj is not None else 0
+             t = obj.LabelText
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index 1d834e246..921806690 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -53,6 +53,7 @@
+ #include <map>
+ #include "dxf/ImpExpDxf.h"
+ #include "SketchExportHelper.h"
++#include <App/Annotation.h>
+ #include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/GeoFeature.h>
+@@ -667,18 +668,27 @@ private:
+     {
+         auto* text = dynamic_cast<App::PropertyStringList*>(obj->getPropertyByName("Text"));
+         auto* placement = dynamic_cast<App::PropertyPlacement*>(obj->getPropertyByName("Placement"));
+-        if (!text || !placement || obj->isDerivedFrom<Part::Feature>()) {
++        Base::Placement plc;
++        if (obj->isDerivedFrom<App::Annotation>()) {
++            // the texts of the SVG importer (App::Annotation): LabelText at Position
++            auto* note = static_cast<App::Annotation*>(obj);
++            text = &note->LabelText;
++            plc.setPosition(note->Position.getValue());
++        }
++        else if (!text || !placement || obj->isDerivedFrom<Part::Feature>()) {
+             return false;
+         }
++        else {
++            plc = placement->getValue();
++        }
+         // the size is the view's; without it, the height of texts in the Draft preferences
+         const double size = App::GetApplication()
+                                 .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Mod/Draft")
+                                 ->GetFloat("textheight", 3.5);
+-        const Base::Placement plc = placement->getValue();
+         writer.setLayerName(obj->getNameInDocument());
+         const auto lines = text->getValues();
+         for (std::size_t i = 0; i < lines.size(); ++i) {
+-            if (lines[i].empty()) {
++            if (lines[i].find_first_not_of(" \t\r\n") == std::string::npos) {
+                 continue;
+             }
+             Base::Vector3d at = plc.getPosition()
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 3954aeda8..5dfff0332 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -162,9 +162,12 @@ def _in_container(o):
+ 
+ 
+ def _annotation(o):
+-    """A Draft text (the DXF writer writes the texts), or a group holding one"""
++    """A Draft text or an App::Annotation (the texts of the SVG importer; the DXF writer writes
++    both), or a group holding one"""
+     if _is_container(o):
+         return any(_annotation(c) for c in getattr(o, "Group", []) or [])
++    if o.isDerivedFrom("App::Annotation"):
++        return True
+     return hasattr(o, "Text") and not o.isDerivedFrom("Part::Feature")
+ 
+ 
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 52ec22003..d613e1afb 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -143,7 +143,9 @@ def _annotations(objs):
+ 
+ 
+ def _is_text(o):
+-    return type(getattr(o, "Proxy", None)).__name__ in ("Text", "DraftText", "Label")
++    # App::Annotation: the texts of the SVG importer
++    return (o.isDerivedFrom("App::Annotation")
++            or type(getattr(o, "Proxy", None)).__name__ in ("Text", "DraftText", "Label"))  # fmt: skip
+ 
+ 
+ def _is_dimension(o):
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index f7d756d3c..c0975e50f 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -641,6 +641,23 @@ class NewOutputsTest(unittest.TestCase):
+         self.assertNotIn("unbound prefix", log)
+         self.assertGreaterEqual(len(Part.read(out).Edges), 2)
+ 
++    def test_the_texts_of_an_svg_are_written_again(self):
++        # the SVG importer makes App::Annotation texts, which the SVG and DXF writers left out
++        src = os.path.join(self.tmp, "texts.svg")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write('<?xml version="1.0"?>\n<svg width="100mm" height="50mm" viewBox="0 0 100 50" '
++                    'xmlns="http://www.w3.org/2000/svg" version="1.1">\n'
++                    '<path d="M 0 0 L 100 0 L 100 50" stroke="#000000" fill="none"/>\n'
++                    '<text x="10" y="10" font-size="5">部品図</text>\n</svg>\n')  # fmt: skip
++        for ext in ("svg", "dxf"):
++            out = os.path.join(self.tmp, "texts_out." + ext)
++            code, log = convert(src, out)
++            self.assertEqual(code, 0, log)
++            with open(out, "rb") as f:
++                data = f.read()
++            # the DXF in the code page it declares ($DWGCODEPAGE ANSI_932 for Japanese)
++            self.assertTrue("部品図".encode("utf-8") in data or "部品図".encode("cp932") in data, ext)
++
+     def test_pdf_of_a_model(self):
+         src = self.save(make_body)
+         out = os.path.join(self.tmp, "m.pdf")
+-- 
+2.43.0
+

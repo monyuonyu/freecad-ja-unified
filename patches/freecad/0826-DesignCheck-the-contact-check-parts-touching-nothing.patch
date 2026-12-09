@@ -1,0 +1,741 @@
+From 87a097c9bb26804100c3c0dbfe597158f0d7c661 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:33:52 +0900
+Subject: [PATCH 826/866] DesignCheck: the contact check (parts touching
+ nothing, islands, screws in no thread)
+
+The overlap check cannot find what touches nothing: a trial found a forgotten
+threaded insert, a missing tact switch under a push pin and screw heads 0.3 mm
+above their seat only with a script of its own. --design-check contact (also in
+all) joins the parts closer than a tolerance (0.1 mm) into clusters and reports
+those not joined to the ground: a part alone as contact_floating with its gap
+and nearest part, several as contact_island with the smallest gap to the
+grounded parts. The ground: --ground globs on label or name, else the largest
+cluster and the parts on the floor, said in the result. Screws with fastener
+data are checked to be in a tapped hole, insert or nut on their axis by two
+turns (thread_missing). One-item containers are one part; hidden objects and
+non-solids are not parts. Pairs allowed to overlap hold each other as in the
+overlap check, and what they hide is reported as excluded. Box prefilter, a
+pair already in one cluster not measured, early exit at the tolerance: 500
+parts in about 1 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py                | 510 +++++++++++++++++-
+ .../Gui/Resources/translations/Unified_ja.ts  |  83 +++
+ 2 files changed, 587 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index c96ddafce..239df4cf5 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -89,6 +89,9 @@ RULES = {
+     "hidden_skipped": QT_TRANSLATE_NOOP("DesignCheck", "Hidden parts were not checked"),
+     "thread_engagement": QT_TRANSLATE_NOOP("DesignCheck", "Thread engagement"),
+     "overlap_allowed": QT_TRANSLATE_NOOP("DesignCheck", "Overlap allowed in a region"),
++    "contact_floating": QT_TRANSLATE_NOOP("DesignCheck", "Part touches nothing"),
++    "contact_island": QT_TRANSLATE_NOOP("DesignCheck", "Parts not joined to the ground"),
++    "thread_missing": QT_TRANSLATE_NOOP("DesignCheck", "Screw in no thread"),
+ }
+ 
+ 
+@@ -104,6 +107,7 @@ CHECK_RULES = {
+     "assemblies": ["joint_broken"],
+     "interference": ["interference", "interference_unchecked", "thread_fit", "thread_short", "thread_engagement",
+                      "overlap_allowed", "floating"],
++    "contact": ["contact_floating", "contact_island", "thread_missing"],
+ }
+ 
+ 
+@@ -128,6 +132,8 @@ class Issue:
+         self.allowed_volume = 0.0
+         # an overlap allowed in a region: (where it is kept, the entry) for taking it back
+         self.region = None
++        # what else the JSON says of it (the contact check: the gap and the nearest part)
++        self.extra = {}
+ 
+     def as_dict(self, doc=None):
+         def label(n):
+@@ -153,6 +159,7 @@ class Issue:
+         if self.region is not None:
+             d["region"] = self.region[1]
+             d["region_stored"] = self.region[0]
++        d.update(self.extra)
+         return d
+ 
+ 
+@@ -1214,6 +1221,459 @@ def _said_allowed(doc, issues, opt, na, nb, detail):
+                     "region": entry["region"], "pattern": [entry["a"], entry["b"]], "stored": where})  # fmt: skip
+ 
+ 
++# ------------------------------------------------------------------ contact: parts that touch nothing, islands
++# A trial (2026-12) found what the overlap check cannot: parts that touch nothing (a threaded
++# insert whose mating part was forgotten, a tact switch missing under its push pin) and 16 screw
++# heads 0.3 mm above their seat. The parts touching within a tolerance make a graph; the clusters
++# not joined to the ground are reported, with the gap that keeps them apart.
++CONTACT_TOLERANCE = 0.1  # mm: closer than this counts as touching (--contact-tolerance)
++
++
++def _box_gap(p, q):
++    """The distance between two boxes (0 when they meet): never more than the gap of what is in them"""
++    import math
++
++    dx = max(0.0, p.XMin - q.XMax, q.XMin - p.XMax)
++    dy = max(0.0, p.YMin - q.YMax, q.YMin - p.YMax)
++    dz = max(0.0, p.ZMin - q.ZMax, q.ZMin - p.ZMax)
++    return math.sqrt(dx * dx + dy * dy + dz * dz)
++
++
++def _inside(a, b, tol):
++    """A solid of a inside a solid of b, or of b in a, without their faces meeting (a pin sunk in a
++    block): touching. Only the solids whose boxes hold the other's are tried"""
++    for pa, pb in ((a, b), (b, a)):
++        for i, box in enumerate(pa.boxes):
++            for j, other in enumerate(pb.boxes):
++                if not _grown(other, tol).isInside(box) or not pa.solids[i].Vertexes:
++                    continue
++                try:
++                    if pb.solids[j].isInside(pa.solids[i].Vertexes[0].Point, tol, True):
++                        return True
++                except Exception:
++                    pass
++    return False
++
++
++def _in_contact(a, b, tol):
++    """Whether the prepared shapes a and b come within tol of each other (faces first, stopping at
++    the first pair that does; then one inside the other)"""
++    return _touches(a, b, tol) or _inside(a, b, tol)
++
++
++def _gap(a, b, best=float("inf")):
++    """The shortest distance between the prepared shapes a and b, solid by solid, the pairs whose
++    boxes are farther than the best found so far not measured: (distance, point on a, point on b)"""
++    found = (best, None, None)
++    order = sorted((_box_gap(p, q), i, j) for i, p in enumerate(a.boxes) for j, q in enumerate(b.boxes))
++    for low, i, j in order:
++        if low >= found[0]:
++            break
++        try:
++            d, pts, _ = a.solids[i].distToShape(b.solids[j])
++        except Exception:
++            continue
++        if d < found[0]:
++            found = (d, pts[0][0] if pts else None, pts[0][1] if pts else None)
++    return found
++
++
++class _Joined:
++    """Union-find of the parts: which cluster each is in"""
++
++    def __init__(self, names):
++        self.up = {n: n for n in names}
++
++    def find(self, n):
++        while self.up[n] != n:
++            self.up[n] = self.up[self.up[n]]
++            n = self.up[n]
++        return n
++
++    def join(self, a, b):
++        a, b = self.find(a), self.find(b)
++        if a == b:
++            return False
++        self.up[max(a, b)] = min(a, b)
++        return True
++
++    def clusters(self):
++        out = {}
++        for n in self.up:
++            out.setdefault(self.find(n), []).append(n)
++        return list(out.values())
++
++
++def _box_of(shapes):
++    bb = App.BoundBox()
++    for s in shapes:
++        bb.add(s.BoundBox)
++    return [bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax]
++
++
++def _allowed_links(doc, names, opt):
++    """The pairs of parts said to overlap on purpose (DesignCheckOverlapOK, the document's pairs,
++    --ignore-pairs): they hold each other as the overlap check takes them. [(a, b, (where, pattern))]"""
++    if opt.get("no_ignore"):
++        return []
++    out = []
++    seen = set()
++    for n in names:
++        o = doc.getObject(n)
++        for m in (getattr(o, PAIRS_PROP, None) or []) if o is not None else []:
++            if m in names and frozenset((n, m)) not in seen:
++                seen.add(frozenset((n, m)))
++                out.append((n, m, (PAIRS_PROP, None)))
++    patterns = [("--ignore-pairs", tuple(p)) for p in (opt.get("ignore_pairs") or [])] \
++        + [(PAIRS_META, tuple(p)) for p in allowed_pairs(doc)]
++    if patterns:
++        matches = _name_matcher(doc)
++        for where, (p, q) in patterns:
++            left = [n for n in names if matches(n, p)]
++            right = [n for n in names if matches(n, q)]
++            for a in left:
++                for b in right:
++                    if a != b and frozenset((a, b)) not in seen:
++                        seen.add(frozenset((a, b)))
++                        out.append((a, b, (where, (p, q))))
++    return out
++
++
++def ground_parts(doc, patterns, names=None):
++    """The parts whose label or name (or that of a group or part they are in) matches one of the
++    globs (--ground "F1_*"). Raises RuntimeError for a glob that matches no part"""
++    names = list(parts(doc)) if names is None else list(names)
++    matches = _name_matcher(doc)
++    out = set()
++    for p in patterns:
++        got = {n for n in names if matches(n, p)}
++        if not got:
++            raise RuntimeError("--ground: no part matches '%s' (a label or name of a part or of its group; * and ? "
++                               "match any characters)" % p)  # fmt: skip
++        out |= got
++    return out
++
++
++def _screw_threads(doc, shapes, prep, opt):
++    """For each screw placed with its fastener data (FastenerShank*): the length of its shank in a
++    female thread (a tapped hole, an insert, a nut: a round bore on the shank's axis, within the
++    tolerance, between 0.7 d and d), and the part that has it. [{"name", "d", "engaged", "need", "with"}]"""
++    tol = opt["contact_tolerance"]
++    faces = {}
++    out = []
++    for n in shapes:
++        obj = doc.getObject(n)
++        try:
++            target = obj.getLinkedObject(True)
++        except Exception:
++            target = obj
++        kind = str(getattr(target, "FastenerKind", "") or "")
++        if not kind or kind.endswith("nut") or kind.endswith("washer"):
++            continue
++        shank = fastener_shank(obj)
++        if shank is None:
++            continue
++        start, axis, length, d = shank
++        start, axis = App.Vector(*start), App.Vector(*axis)
++        r = d / 2.0
++        try:
++            pitch = float(getattr(target, "FastenerThreadPitch", 0) or 0)
++        except Exception:
++            pitch = 0.0
++        # at least two turns of the thread hold (the pitch from the data; about 0.15 d if not given)
++        need = opt.get("thread_min_pitches", 2) * (pitch or 0.15 * d)
++        t0 = axis.dot(start)
++        t1 = t0 + length
++        reach = App.BoundBox(start, start + axis * length)
++        reach.enlarge(r + tol)
++        best = (0.0, None)
++        for m, other in prep.items():
++            if m == n or not reach.intersect(other.BoundBox):
++                continue
++            spans = []
++            for k, solid in enumerate(other.solids):
++                if not reach.intersect(other.boxes[k]):
++                    continue
++                for f, s, shaft in _round_faces_cached(solid, faces):
++                    if shaft or not 0.7 * r <= s.Radius <= r + 0.01:
++                        continue
++                    a = App.Vector(s.Axis)
++                    if abs(abs(a.dot(axis)) - 1) > 1e-4:
++                        continue
++                    off = s.Center - start
++                    if (off - axis * off.dot(axis)).Length > tol:
++                        continue
++                    h0, h1 = _axial_range(f, axis)
++                    lo, hi = max(t0, h0), min(t1, h1)
++                    if hi > lo:
++                        spans.append((lo, hi))
++            total, end = 0.0, None
++            for lo, hi in sorted(spans):
++                if end is not None and lo < end:
++                    lo = end
++                if hi > lo:
++                    total += hi - lo
++                end = hi if end is None else max(end, hi)
++            if total > best[0]:
++                best = (total, m)
++        out.append({"name": n, "d": d, "engaged": best[0], "need": need, "with": best[1],
++                    "where": start + axis * (length / 2)})  # fmt: skip
++    return out
++
++
++def iter_contact(doc, issues, opt, shapes):
++    """The contact check: the parts (solids; the parts of one item are one) that touch within
++    opt["contact_tolerance"] make clusters; a cluster not joined to the ground is reported, a part
++    touching nothing as contact_floating (with its gap and nearest part), more than one as
++    contact_island (with the smallest gap to the grounded parts). The ground: the parts matching
++    opt["ground"] (globs), else the largest cluster and what stands on the floor (the lowest point
++    of the model, as the floating rule takes it). Screws with their fastener data: thread_missing
++    when the shank is in no female thread. Yields Progress; the report goes to opt["contact"]"""
++    tol = float(opt.get("contact_tolerance", CONTACT_TOLERANCE))
++    opt["contact_tolerance"] = tol
++    patterns = [p for p in (opt.get("ground") or []) if p and p.strip()]
++    shapes = {n: s for n, s in shapes.items() if s.Solids}
++    names = sorted(shapes)
++    report = {"tolerance": tol, "parts": len(names), "clusters": 0, "ground": None, "floating": [], "islands": [],
++              "screws": [], "hidden": {"floating": 0, "islands": 0, "screws": 0}}  # fmt: skip
++    opt["contact"] = report
++    grounded = ground_parts(doc, patterns, names) if patterns else set()
++    if len(names) < 2:
++        report["ground"] = {"given": patterns, "parts": sorted(doc.getObject(n).Label for n in grounded)}
++        return
++    prep = {n: _Prepared(shapes[n]) for n in names}
++    label = {n: doc.getObject(n).Label for n in names}
++    joined = _Joined(names)
++    # the parts of one item are one (a chair, the board: they are joined however they are drawn)
++    first = {}
++    for n in names:
++        for c in sorted(one_items(doc.getObject(n))):
++            joined.join(n, first.setdefault(c, n))
++    # the pairs whose boxes come within the tolerance; those overlapping most first (the likeliest
++    # to touch: once joined, a pair in the same cluster is not measured)
++    boxes = [prep[n].BoundBox for n in names]
++    pairs = [(i, j) for i, j in _near_pairs(boxes, boxes, tol) if i < j]
++    pairs.sort(key=lambda p: -_box_overlap(boxes[p[0]], boxes[p[1]], tol))
++    measured = 0
++    for k, (i, j) in enumerate(pairs):
++        a, b = names[i], names[j]
++        if joined.find(a) == joined.find(b):
++            continue
++        if measured % 20 == 0:
++            yield Progress(k, len(pairs), translate("DesignCheck", "Checking which parts touch ({0} of {1} pairs)")
++                           .format(k, len(pairs)))  # fmt: skip
++        measured += 1
++        if _in_contact(prep[a], prep[b], tol):
++            joined.join(a, b)
++    report["measured_pairs"] = measured
++    clusters = sorted(joined.clusters(), key=lambda c: (-len(c), c[0]))
++    report["clusters"] = len(clusters)
++    units = {}
++    for n in names:
++        key = frozenset(one_items(doc.getObject(n))) or frozenset([n])
++        units.setdefault(joined.find(n), set()).add(key)
++    if patterns:
++        report["ground"] = {"given": patterns, "parts": sorted(label[n] for n in grounded)}
++    else:
++        floor = min(s.BoundBox.ZMin for s in shapes.values())
++        on_floor = {n for n in names if shapes[n].BoundBox.ZMin <= floor + tol}
++        largest = clusters[0]
++        grounded = set(largest) | on_floor
++        report["ground"] = {"given": [], "largest": len(largest), "on_floor": sorted(label[n] for n in on_floor
++                                                                                     if n not in largest),
++                            "parts": len(grounded)}  # fmt: skip
++    ground_roots = {joined.find(n) for n in grounded}
++    ground_set = [n for n in names if joined.find(n) in ground_roots]
++    report["grounded"] = len(ground_set)
++    # the pairs allowed to overlap hold each other, as in the overlap check: what they join is
++    # reported as excluded (what the exclusions hide is said, never dropped)
++    links = _allowed_links(doc, set(names), opt)
++    held = _Joined(names)
++    for n in names:
++        held.join(n, joined.find(n))
++    for a, b, _ in links:
++        held.join(a, b)
++    held_roots = {held.find(n) for n in grounded}
++
++    def nearest(members, candidates):
++        """The smallest gap from members to candidates: (gap, member, candidate)"""
++        best = (float("inf"), None, None)
++        for m in members:
++            order = sorted((_box_gap(prep[m].BoundBox, prep[c].BoundBox), c) for c in candidates)
++            for low, c in order:
++                if low >= best[0]:
++                    break
++                d = _gap(prep[m], prep[c], best[0])[0]
++                if d < best[0]:
++                    best = (d, m, c)
++        return best
++
++    def exclusion(members):
++        inside = set(members)
++        for a, b, where in links:
++            if (a in inside) != (b in inside):
++                return where
++        return None
++
++    lost = [c for c in clusters if joined.find(c[0]) not in ground_roots]
++    for k, members in enumerate(lost):
++        yield Progress(k, len(lost), translate("DesignCheck", "Measuring the gaps of the parts that touch nothing"))
++        members = sorted(members)
++        root = joined.find(members[0])
++        bbox = _box_of(shapes[m] for m in members)
++        center = App.Vector((bbox[0] + bbox[3]) / 2, (bbox[1] + bbox[4]) / 2, (bbox[2] + bbox[5]) / 2)
++        if len(units[root]) == 1:
++            others = [n for n in names if n not in members]
++            gap, m, c = nearest(members, others)
++            name = label[members[0]] if len(members) == 1 else doc.getObject(
++                sorted(one_items(doc.getObject(members[0])))[0]).Label
++            issue = Issue(WARNING, "contact_floating",
++                          translate("DesignCheck", "{0} touches no other part (nearest: {1}, {2:.3f} mm away; "
++                                    "touching means closer than {3:g} mm)").format(
++                              name, label[c] if c else "-", gap, tol),
++                          members, center)  # fmt: skip
++            entry = {"part": name, "names": members, "gap": round(gap, 4), "nearest": label[c] if c else None,
++                     "bbox": [round(v, 3) for v in bbox]}  # fmt: skip
++            report["floating"].append(entry)
++            issue.extra = {"gap": entry["gap"], "nearest": entry["nearest"]}
++        else:
++            gap, m, c = nearest(members, ground_set)
++            shown = ", ".join(label[n] for n in members[:5]) + (" ..." if len(members) > 5 else "")
++            issue = Issue(WARNING, "contact_island",
++                          translate("DesignCheck", "{0} parts touch each other but not the ground: {1} (closest: {2} "
++                                    "to {3}, {4:.3f} mm)").format(
++                              len(members), shown, label[m] if m else "-", label[c] if c else "-", gap),
++                          members, center)  # fmt: skip
++            entry = {"parts": [label[n] for n in members], "names": members, "gap": round(gap, 4),
++                     "nearest": [label[m], label[c]] if c else None, "bbox": [round(v, 3) for v in bbox]}
++            report["islands"].append(entry)
++            issue.extra = {"gap": entry["gap"], "nearest": entry["nearest"], "count": len(members)}
++        issue.bbox = bbox
++        if held.find(members[0]) in held_roots or (len(units[root]) == 1 and exclusion(members)):
++            issue.excluded = exclusion(members)
++            entry["excluded"] = list(issue.excluded[:1]) + [list(issue.excluded[1]) if issue.excluded[1] else None]
++        issues.append(issue)
++    yield Progress(0, 0, translate("DesignCheck", "Checking that the screws are in a thread"))
++    for s in _screw_threads(doc, shapes, prep, opt):
++        entry = {"screw": label[s["name"]], "name": s["name"], "d": round(s["d"], 3),
++                 "engaged": round(s["engaged"], 3), "need": round(s["need"], 3),
++                 "with": label[s["with"]] if s["with"] else None}  # fmt: skip
++        entry["ok"] = s["engaged"] >= s["need"] - 1e-6
++        report["screws"].append(entry)
++        if entry["ok"]:
++            continue
++        if s["with"] is None:
++            text = translate("DesignCheck", "{0}: the screw's thread engages nothing (no tapped hole, insert or nut on "
++                             "its axis)").format(entry["screw"])  # fmt: skip
++        else:
++            text = translate("DesignCheck", "{0}: the screw's thread engages {1} by {2:.1f} mm only (at least {3:.1f} "
++                             "mm, two turns)").format(entry["screw"], entry["with"], s["engaged"], s["need"])
++        issue = Issue(WARNING, "thread_missing", text, [s["name"]], s["where"])
++        issue.bbox = _box_of([shapes[s["name"]]])
++        issue.extra = {"engaged": entry["engaged"], "need": entry["need"], "with": entry["with"]}
++        issues.append(issue)
++
++
++def contact_check(doc=None, **options):
++    """The contact check alone (--design-check contact): an Issues of contact_floating,
++    contact_island and thread_missing, with .contact the report {"tolerance", "parts", "clusters",
++    "ground", "floating": [{"part", "gap", "nearest", "bbox"}], "islands": [{"parts", "gap",
++    "nearest", "bbox"}], "screws": [{"screw", "engaged", "need", "with", "ok"}], "hidden"}.
++    options: contact_tolerance (mm, 0.1), ground (globs), ignore_pairs, no_ignore"""
++    doc = doc or App.ActiveDocument
++    opt = dict(DEFAULTS, **options)
++    issues = []
++    for _ in iter_contact(doc, issues, opt, parts(doc)):
++        pass
++    return _contact_result(doc, issues, opt)
++
++
++def _contact_result(doc, issues, opt):
++    for i in issues:
++        _mark_ignored(doc, i, opt)
++    kept = Issues(i for i in issues if not i.excluded)
++    kept.excluded = [i for i in issues if i.excluded]
++    kept.ignored = len(kept.excluded)
++    kept.hidden = hidden_totals(kept.excluded)
++    kept.contact = _contact_hidden(opt.get("contact"), kept.excluded)
++    kept.sort(key=lambda i: ORDER[i.severity])
++    return kept
++
++
++def _contact_hidden(report, excluded):
++    """What the exclusions hide of the contact check, counted in the report"""
++    if report is None:
++        return None
++    lists = {"contact_floating": ("floating", "names"), "contact_island": ("islands", "names"),
++             "thread_missing": ("screws", "name")}
++    for i in excluded:
++        if i.rule not in lists:
++            continue
++        key, field = lists[i.rule]
++        for entry in report[key]:
++            if (entry[field] if field == "names" else [entry[field]]) == list(i.objects):
++                where, pattern = i.excluded
++                entry["excluded"] = [where, list(pattern) if pattern else None]
++    report["hidden"] = {"floating": sum(1 for i in excluded if i.rule == "contact_floating"),
++                        "islands": sum(1 for i in excluded if i.rule == "contact_island"),
++                        "screws": sum(1 for i in excluded if i.rule == "thread_missing")}  # fmt: skip
++    return report
++
++
++def contact_summary(report):
++    """The contact check in the line of the counts: 2 touching nothing, 1 island, 0 screws in no thread"""
++    if not report:
++        return ""
++    return "%d touching nothing, %d islands, %d screws in no thread" % (
++        len([f for f in report["floating"] if not f.get("excluded")]),
++        len([i for i in report["islands"] if not i.get("excluded")]),
++        len([s for s in report["screws"] if not s["ok"] and not s.get("excluded")]))
++
++
++def contact_lines(report, most=20):
++    """The contact check in lines of text (the language of the user): the ground, the counts, the
++    parts touching nothing with their gaps, the islands, the screws in no thread, what is hidden"""
++    if not report:
++        return []
++    g = report.get("ground") or {}
++    if g.get("given"):
++        ground = translate("DesignCheck", "ground: {0} ({1} parts)").format(", ".join(g["given"]),
++                                                                             len(g.get("parts") or []))
++    else:
++        ground = translate("DesignCheck", "ground: the largest cluster ({0} parts) and the parts on the floor (the "
++                           "lowest point); no --ground given").format(g.get("largest", 0))  # fmt: skip
++    screws = [s for s in report.get("screws", []) if not s["ok"] and not s.get("excluded")]
++    lines = [translate("DesignCheck", "contact (closer than {0:g} mm): {1} parts in {2} clusters; {3}").format(
++        report["tolerance"], report["parts"], report["clusters"], ground)]
++    lines.append(translate("DesignCheck", "contact: {0} parts touch nothing, {1} islands not joined to the ground, "
++                           "{2} screws in no thread").format(len([f for f in report["floating"] if not f.get("excluded")]),
++                                                             len([i for i in report["islands"] if not i.get("excluded")]),
++                                                             len(screws)))  # fmt: skip
++    excluded = " (%s)" % translate("DesignCheck", "excluded")
++    for f in report["floating"][:most]:
++        lines.append("  " + translate("DesignCheck", "touches nothing: {0}, {1:.3f} mm from {2}").format(
++            f["part"], f["gap"], f["nearest"] or "-") + (excluded if f.get("excluded") else ""))
++    if len(report["floating"]) > most:
++        lines.append("  ... %d" % (len(report["floating"]) - most))
++    for i in report["islands"][:most]:
++        shown = ", ".join(i["parts"][:6]) + (" ..." if len(i["parts"]) > 6 else "")
++        lines.append("  " + translate("DesignCheck", "island of {0} parts: {1}; {2:.3f} mm from the ground ({3})")
++                     .format(len(i["parts"]), shown, i["gap"], " - ".join(i["nearest"] or [])) +
++                     (excluded if i.get("excluded") else ""))  # fmt: skip
++    if len(report["islands"]) > most:
++        lines.append("  ... %d" % (len(report["islands"]) - most))
++    for s in screws[:most]:
++        lines.append("  " + translate("DesignCheck", "screw in no thread: {0} ({1:.1f} mm engaged, {2:.1f} mm wanted)")
++                     .format(s["screw"], s["engaged"], s["need"]))  # fmt: skip
++    if len(screws) > most:
++        lines.append("  ... %d" % (len(screws) - most))
++    h = report.get("hidden") or {}
++    if any(h.values()):
++        lines.append(translate("DesignCheck", "contact: exclusions hide {0} parts touching nothing, {1} islands, {2} "
++                               "screws").format(h.get("floating", 0), h.get("islands", 0), h.get("screws", 0)))
++    return lines
++
++
+ def check_drawings(doc, issues, opt):
+     """図面: 形を変えたあと、寸法が指す辺や点を見失っていないか。元の部品を消した投影図が無いか"""
+     for o in doc.Objects:
+@@ -2663,6 +3123,7 @@ class Issues(list):
+     one_items = 0
+     checks = ()
+     not_checked = ()
++    contact = None
+ 
+ 
+ def run(doc=None, **options):
+@@ -2698,6 +3159,13 @@ def iter_run(doc=None, **options):
+     yield from iter_interference(doc, issues, opt, shapes)
+     rules = [r for r in CHECK_RULES["interference"] if r != "floating" or "floating" not in opt.get("not_checked", {})]
+     checks.append({"check": "interference", "rules": rules, "seconds": round(time.perf_counter() - start, 3)})
++    if opt.get("contact", opt.get("floating", True)):
++        # what touches nothing and the islands (not in the automatic check after each recompute,
++        # which says floating=False: it measures distances)
++        start = time.perf_counter()
++        yield from iter_contact(doc, issues, opt, shapes)
++        checks.append({"check": "contact", "rules": CHECK_RULES["contact"],
++                       "seconds": round(time.perf_counter() - start, 3)})  # fmt: skip
+     for i in issues:
+         _mark_ignored(doc, i, opt)
+     kept = Issues(i for i in issues if not i.excluded)
+@@ -2709,6 +3177,7 @@ def iter_run(doc=None, **options):
+     kept.sort(key=lambda i: ORDER[i.severity])
+     kept.checks = checks
+     kept.not_checked = [{"rule": r, "why": why} for r, why in opt.get("not_checked", {}).items()]
++    kept.contact = _contact_hidden(opt.get("contact"), kept.excluded)
+     yield kept
+ 
+ 
+@@ -2745,7 +3214,7 @@ def grouped_dicts(issues, doc=None, most=5):
+     return out
+ 
+ 
+-CLI_CHECKS = ("all", "interference", "sweep")
++CLI_CHECKS = ("all", "interference", "sweep", "contact")
+ 
+ 
+ def _unknown_check(what):
+@@ -2763,9 +3232,9 @@ def _unknown_check(what):
+ 
+ 
+ def parse_checks(text):
+-    """--design-check all | interference | sweep, or several with commas (interference,sweep;
+-    trial report 2026-12, P8) -> the names in order, each once. 'all' has the interference check
+-    in it, so interference beside all is not run twice"""
++    """--design-check all | interference | sweep | contact, or several with commas
++    (interference,sweep; trial report 2026-12, P8) -> the names in order, each once. 'all' has the
++    interference and contact checks in it, so they are not run twice beside all"""
+     names = []
+     for w in (text or "all").split(","):
+         w = w.strip()
+@@ -2775,8 +3244,9 @@ def parse_checks(text):
+             raise RuntimeError(_unknown_check(w))
+         if w not in names:
+             names.append(w)
+-    if "all" in names and "interference" in names:
+-        names.remove("interference")
++    for inside in ("interference", "contact"):
++        if "all" in names and inside in names:
++            names.remove(inside)
+     return names or ["all"]
+ 
+ 
+@@ -2870,6 +3340,20 @@ def cli_main():
+         raise RuntimeError("--compare: %s is not the JSON of --design-check" % compare_file)
+     if no_ignore:
+         options["no_ignore"] = True
++    ground = [g.strip() for g in (App.ConfigGet("DesignCheckGround") or "").split("\n") if g.strip()]
++    if ground:
++        options["ground"] = ground
++    tolerance = App.ConfigGet("DesignCheckContactTolerance")
++    if tolerance:
++        try:
++            options["contact_tolerance"] = float(tolerance)
++        except ValueError:
++            options["contact_tolerance"] = -1.0
++        if not options["contact_tolerance"] >= 0:
++            raise RuntimeError("--contact-tolerance: give the distance in mm that counts as touching, e.g. 0.1 "
++                               "(not '%s')" % tolerance)  # fmt: skip
++    if (ground or tolerance) and not {"all", "contact"} & set(what):
++        raise RuntimeError("--ground and --contact-tolerance are for --design-check contact (or all)")
+     board, board_file = None, App.ConfigGet("BoardMech")
+     board_at = App.ConfigGet("BoardPlacement")
+     if board_at and not board_file:
+@@ -2930,6 +3414,16 @@ def cli_main():
+                                                 ", %d notes" % counts[INFO] if counts[INFO] else ""))  # fmt: skip
+             errors = errors or rep["count"] > 0 or bool(lost) or bool(counts[ERROR]) \
+                 or (strict and (unchecked > 0 or bool(counts[WARNING])))
++        elif name == "contact":
++            found = contact_check(doc, **options)
++            data["contact"] = found.contact
++            data["issues"] = list(data.get("issues") or []) + grouped_dicts(found, doc)
++            data["ignored"] = list(data["ignored"]) + [excluded_dict(i, doc) for i in found.excluded]
++            checks.append({"check": "contact", "rules": CHECK_RULES["contact"],
++                           "seconds": round(time.perf_counter() - start, 3)})  # fmt: skip
++            counts = summary(found)
++            lines.append(contact_summary(found.contact))
++            errors = errors or bool(counts[ERROR]) or (strict and bool(counts[WARNING]))
+         else:
+             issues = Issues()
+             shown, last = None, 0.0
+@@ -2955,6 +3449,9 @@ def cli_main():
+             hid = hidden_text(issues.hidden)
+             lines.append("%d errors, %d warnings, %d notes; %d overlaps%s" % (
+                 counts[ERROR], counts[WARNING], counts[INFO], len(found), " (%s)" % hid if hid else ""))
++            if issues.contact is not None:
++                data["contact"] = issues.contact
++                lines.append(contact_summary(issues.contact))
+             errors = errors or bool(counts[ERROR]) or (strict and bool(counts[WARNING]))
+     board_said = []
+     if board is not None:
+@@ -3002,6 +3499,7 @@ def cli_main():
+         "DesignCheck", "overlaps by pair of parts:"))]
+     said += ["design-check: " + l for l in groups_table(data.get("hidden_groups"), translate(
+         "DesignCheck", "hidden by exclusions, by pair of parts:"))]
++    said += ["design-check: " + l for l in contact_lines(data.get("contact"))]
+     said += board_said
+     if previous is not None:
+         data["compare"] = dict(compare_reports(previous, data), previous=compare_file)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 70c3cd447..f2a22450a 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1813,4 +1813,87 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <translation>帯を1つ以上指定してください</translation>
+     </message>
+ </context>
++<context>
++    <name>DesignCheck</name>
++    <message>
++        <source>Part touches nothing</source>
++        <translation>どこにも触れていない部品</translation>
++    </message>
++    <message>
++        <source>Parts not joined to the ground</source>
++        <translation>土台につながっていない部品</translation>
++    </message>
++    <message>
++        <source>Screw in no thread</source>
++        <translation>ねじがかかっていない</translation>
++    </message>
++    <message>
++        <source>Checking which parts touch ({0} of {1} pairs)</source>
++        <translation>部品が触れているかを調べています（{1} 組のうち {0} 組目）</translation>
++    </message>
++    <message>
++        <source>Measuring the gaps of the parts that touch nothing</source>
++        <translation>触れていない部品のすき間を測っています</translation>
++    </message>
++    <message>
++        <source>Checking that the screws are in a thread</source>
++        <translation>ねじがかかっているかを調べています</translation>
++    </message>
++    <message>
++        <source>{0} touches no other part (nearest: {1}, {2:.3f} mm away; touching means closer than {3:g} mm)</source>
++        <translation>{0} がどの部品にも触れていない（いちばん近いのは {1}、{2:.3f} mm 離れている。{3:g} mm より近ければ触れているとみなす）</translation>
++    </message>
++    <message>
++        <source>{0} parts touch each other but not the ground: {1} (closest: {2} to {3}, {4:.3f} mm)</source>
++        <translation>{0} 個の部品が互いには触れているが、土台につながっていない: {1}（いちばん近いのは {2} と {3}、{4:.3f} mm）</translation>
++    </message>
++    <message>
++        <source>{0}: the screw&apos;s thread engages nothing (no tapped hole, insert or nut on its axis)</source>
++        <translation>{0}: ねじがかかっていない（軸の上にタップ穴・インサート・ナットが無い）</translation>
++    </message>
++    <message>
++        <source>{0}: the screw&apos;s thread engages {1} by {2:.1f} mm only (at least {3:.1f} mm, two turns)</source>
++        <translation>{0}: ねじが {1} に {2:.1f} mm しかかかっていない（2 山、{3:.1f} mm 以上ほしい）</translation>
++    </message>
++    <message>
++        <source>ground: {0} ({1} parts)</source>
++        <translation>土台: {0}（部品 {1} 個）</translation>
++    </message>
++    <message>
++        <source>ground: the largest cluster ({0} parts) and the parts on the floor (the lowest point); no --ground given</source>
++        <translation>土台: いちばん大きいかたまり（部品 {0} 個）と床（いちばん低い所）に置いた部品（--ground の指定なし）</translation>
++    </message>
++    <message>
++        <source>contact (closer than {0:g} mm): {1} parts in {2} clusters; {3}</source>
++        <translation>触れているか（{0:g} mm より近ければ触れている）: 部品 {1} 個、かたまり {2} 個。{3}</translation>
++    </message>
++    <message>
++        <source>contact: {0} parts touch nothing, {1} islands not joined to the ground, {2} screws in no thread</source>
++        <translation>触れているか: どこにも触れていない部品 {0} 個、土台につながっていない島 {1} 個、ねじがかかっていないねじ {2} 本</translation>
++    </message>
++    <message>
++        <source>excluded</source>
++        <translation>除外中</translation>
++    </message>
++    <message>
++        <source>touches nothing: {0}, {1:.3f} mm from {2}</source>
++        <translation>触れていない: {0}（{2} まで {1:.3f} mm）</translation>
++    </message>
++    <message>
++        <source>island of {0} parts: {1}; {2:.3f} mm from the ground ({3})</source>
++        <translation>部品 {0} 個の島: {1}（土台まで {2:.3f} mm: {3}）</translation>
++    </message>
++    <message>
++        <source>screw in no thread: {0} ({1:.1f} mm engaged, {2:.1f} mm wanted)</source>
++        <translation>ねじがかかっていない: {0}（かかり {1:.1f} mm、{2:.1f} mm ほしい）</translation>
++    </message>
++    <message>
++        <source>contact: exclusions hide {0} parts touching nothing, {1} islands, {2} screws</source>
++        <translation>触れているか: 除外が隠しているもの 触れていない部品 {0} 個・島 {1} 個・ねじ {2} 本</translation>
++    </message>
++    <message>
++        <source>Contact (closer than {0:g} mm): the ground is the largest cluster ({1} parts) and the parts on the floor.</source>
++        <translation>触れているか（{0:g} mm より近ければ触れている）: 土台は、いちばん大きいかたまり（部品 {1} 個）と床に置いた部品。</translation>
++    </message>
++</context>
+ </TS>
+-- 
+2.43.0
+

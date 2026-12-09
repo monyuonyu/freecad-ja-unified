@@ -1,0 +1,152 @@
+From 907ae18716253df896696604bc3f4edde9e01d17 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 22:46:33 +0900
+Subject: [PATCH 860/866] File > Import and File > Open read a .mech.json
+ (BoardMech)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+BoardMech.insert was there but not registered, so the dialogs could not open the mechanical
+data of a board. It is registered as "KiCad mech JSON (*.mech.json)": addImportType keeps
+"mech.json" as the type, and the dialogs look up the whole suffix (completeSuffix) before
+the last one, so it does not clash with the FEM mesh importer, which takes *.json. A file
+named only .json, or with another dot before .mech.json, still goes to FEM; the help says to
+use 基板を読み込む then. BoardMech.open makes a new document named after the file (builtins.open
+for the file itself, as the module's open is now FreeCAD's).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/BoardMech.py     | 20 ++++++++++++++++++-
+ src/Mod/Unified/Init.py          |  5 +++++
+ src/Mod/Unified/TestBoardMech.py | 34 ++++++++++++++++++++++++++++++++
+ src/Mod/Unified/board.md         |  4 +++-
+ 4 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/BoardMech.py b/src/Mod/Unified/BoardMech.py
+index f616f4cff..b0de60651 100644
+--- a/src/Mod/Unified/BoardMech.py
++++ b/src/Mod/Unified/BoardMech.py
+@@ -19,6 +19,7 @@ Command line: FreeCADCmd enclosure.FCStd --board board.mech.json [--board-placem
+ --design-check (DesignCheck.cli_main calls add_board and puts hole_alignment in "board").
+ """
+ 
++import builtins
+ import json
+ import math
+ import os
+@@ -44,7 +45,7 @@ def load(path):
+     """The JSON of the file, checked enough to build from it; ValueError with one plain line
+     when it is not the mechanical data of a board"""
+     try:
+-        with open(path, encoding="utf-8-sig") as f:
++        with builtins.open(path, encoding="utf-8-sig") as f:
+             data = json.load(f)
+     except OSError as e:
+         raise ValueError("cannot read %s: %s" % (path, e.strerror or e)) from None
+@@ -466,9 +467,26 @@ def _g(v):
+ 
+ 
+ # --------------------------------------------------------------------------- import
++# File > Import and File > Open: registered in Init.py as "KiCad mech JSON (*.mech.json)". The
++# dialogs match the whole suffix ("mech.json") before the last one, so a .mech.json comes here and
++# not to the FEM mesh importer, which takes *.json
++
++
+ def insert(filename, docname=None):
+     """File > Import of a .mech.json, and scripts: the board into the document (a new one if none)"""
+     doc = App.getDocument(docname) if docname else App.ActiveDocument
+     if doc is None:
+         doc = App.newDocument()
+     return add_board(doc, filename)
++
++
++def open(filename):  # noqa: A001 (the name FreeCAD calls)
++    """File > Open of a .mech.json: a new document named after the file, the board in it"""
++    name = os.path.basename(filename)
++    for ext in (".mech.json", ".json"):
++        if name.lower().endswith(ext):
++            name = name[: -len(ext)]
++            break
++    doc = App.newDocument(name or "Board")
++    insert(filename, doc.Name)
++    return doc
+diff --git a/src/Mod/Unified/Init.py b/src/Mod/Unified/Init.py
+index c0fedbae8..ce629358a 100644
+--- a/src/Mod/Unified/Init.py
++++ b/src/Mod/Unified/Init.py
+@@ -103,6 +103,11 @@ def _install_expression_relink():
+ 
+ _install_expression_relink()
+ 
++# The mechanical data of a board from kicad-plus (BoardMech.py) by File > Import and File > Open.
++# Registered by its whole suffix: the dialogs look up "mech.json" before "json" (the FEM mesh
++# importer's), so the two do not clash
++FreeCAD.addImportType("KiCad mech JSON (*.mech.json)", "BoardMech")
++
+ # A document opened and saved again without the GUI keeps its colours and view settings
+ try:
+     import KeepGuiData
+diff --git a/src/Mod/Unified/TestBoardMech.py b/src/Mod/Unified/TestBoardMech.py
+index ec768ac00..02f026e31 100644
+--- a/src/Mod/Unified/TestBoardMech.py
++++ b/src/Mod/Unified/TestBoardMech.py
+@@ -152,6 +152,40 @@ class ReadTest(unittest.TestCase):
+         self.assertNotIn(step[0].Name, DesignCheck.parts(self.doc))  # the check uses the boxes
+ 
+ 
++class ImportTypeTest(unittest.TestCase):
++    """File > Import and File > Open of a .mech.json (it was not registered, 2026-12)"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.docs = set(App.listDocuments())
++
++    def tearDown(self):
++        for name in set(App.listDocuments()) - self.docs:
++            App.closeDocument(name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def test_registered_by_its_whole_suffix(self):
++        # the dialogs look up the whole suffix first: "mech.json" is ours alone, "json" stays the
++        # FEM mesh importer's
++        self.assertEqual(App.getImportType("mech.json"), ["BoardMech"])
++        self.assertNotIn("BoardMech", App.getImportType("json") or [])
++
++    def test_import_and_open(self):
++        from freecad import module_io
++
++        path = write(self.tmp, board_data())
++        doc = App.newDocument("boardimport")
++        # what File > Import runs
++        module_io.OpenInsertObject("BoardMech", path, "insert", doc.Name)
++        self.assertEqual(len(BoardMech.boards(doc)), 1)
++        # what File > Open runs: a new document named after the file
++        opened = BoardMech.open(path)
++        self.assertEqual(opened.Label, "board")
++        self.assertEqual(len(BoardMech.boards(opened)), 1)
++        with self.assertRaises(ValueError):  # not a board: one plain line
++            BoardMech.insert(write(self.tmp, {"units": "inch"}, "other.mech.json"), doc.Name)
++
++
+ class HoleAlignmentTest(unittest.TestCase):
+     def setUp(self):
+         self.doc = App.newDocument("boardholes")
+diff --git a/src/Mod/Unified/board.md b/src/Mod/Unified/board.md
+index f72cd2b22..1d74e46fe 100644
+--- a/src/Mod/Unified/board.md
++++ b/src/Mod/Unified/board.md
+@@ -96,7 +96,9 @@ JSON の `"board"`:
+ - 基板の反りや、部品の足の出っ張り（裏面に出るリード）は入りません。
+ - 取付穴の相手は、穴の軸から 5 mm 以内で軸が平行な円筒面だけです。四角い穴・角の柱は見つけません。
+ - 読める単位は mm だけ。外形は `outline.polygons`・`outline.rect`・`board.bbox` のどれかが要ります。
+-- 「読み込む…」には `.mech.json` が登録されていません。「基板を読み込む」を使ってください。
++- 「読み込む…」と「開く…」でも `.mech.json` を選べます（種類は「KiCad mech JSON」）。
++  名前が `.mech.json` で終わるファイルだけです。`board.json` のような名前や、`rev1.2.mech.json` のように
++  ほかに点のある名前は FEM のメッシュとして扱われるので、「基板を読み込む」を使ってください。
+ - 重なりの直し方の案（「C1 を -Z へ動かす」）は部品の箱だけを動かす案です。直すのは基板ごとの位置か箱の形です。
+ - 設計の検査の詳しいことは [design-check.md](design-check.md)、STEP の部品を置くのは [step-place-fit.md](step-place-fit.md)。
+ 
+-- 
+2.43.0
+

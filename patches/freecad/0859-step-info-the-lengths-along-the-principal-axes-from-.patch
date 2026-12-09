@@ -1,0 +1,116 @@
+From 36db98e85731d87aa05db2086047ad9f81a894d9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 22:46:33 +0900
+Subject: [PATCH 859/866] --step-info: the lengths along the principal axes
+ from the shape, not its vertices
+
+The length along each principal axis was the spread of the shape's vertices. A round part has
+few (a cylinder has 2, on its seam), so a disc 20 across came out 0 wide. It is now the
+bounding box of the shape turned into the frame of the principal axes (optimalBoundingBox:
+on the surfaces, not padded by the tolerances).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/StepTools.py       | 26 +++++++++++++++++++++-----
+ src/Mod/Unified/TestFieldReport.py | 13 +++++++++++++
+ src/Mod/Unified/step-place-fit.md  |  7 ++++---
+ 3 files changed, 38 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Unified/StepTools.py b/src/Mod/Unified/StepTools.py
+index 94d9f319f..043524502 100644
+--- a/src/Mod/Unified/StepTools.py
++++ b/src/Mod/Unified/StepTools.py
+@@ -145,6 +145,24 @@ def principal_axes(shape):
+     return axes, com
+ 
+ 
++def axis_lengths(shape, axes):
++    """The length of shape along each of the axes (unit vectors at right angles): the box of the
++    shape turned into the frame of the axes. Not the spread of the vertices: a round part has few
++    (a cylinder 2, on its seam), so a disc came out 0 wide across (2026-12)"""
++    a, b = V(axes[0]).normalize(), V(axes[1]).normalize()
++    c = a.cross(b)  # the third of a right-handed frame: the same line as axes[2]
++    m = App.Matrix(a.x, a.y, a.z, 0, b.x, b.y, b.z, 0, c.x, c.y, c.z, 0, 0, 0, 0, 1)
++    turned = shape.copy()
++    turned.transformShape(m)
++    try:
++        bb = turned.optimalBoundingBox()  # on the surfaces, not padded by the tolerances
++    except Exception:  # noqa: BLE001 (an older OCC or a shape it cannot do: the usual box)
++        bb = turned.BoundBox
++    if not bb.isValid():
++        return [0.0, 0.0, 0.0]
++    return [bb.XLength, bb.YLength, bb.ZLength]
++
++
+ def _cylinders(shape):
+     """The round faces grouped by axis line and radius"""
+     groups = []
+@@ -254,13 +272,11 @@ def info(source, mounting=4):
+     data["volume"] = _r(sum(s.Volume for s in shape.Solids), 3) if shape.Solids else None
+     data["center_of_mass"] = _vec(com, 3) if com is not None else None
+     if axes:
+-        # the length of the part along each axis: the spread of its vertices
+-        pts = [v.Point for v in shape.Vertexes] or [bb.Center]
++        lengths = axis_lengths(shape, [a for a, _ in axes])
+         data["principal_axes"] = []
+-        for a, m in axes:
+-            ts = [(p - com).dot(a) for p in pts]
++        for (a, m), length in zip(axes, lengths):
+             data["principal_axes"].append({"axis": _vec(a), "axis_name": direction_name(a),
+-                                           "length": _r(max(ts) - min(ts)), "moment": _r(m, 1)})  # fmt: skip
++                                           "length": _r(length), "moment": _r(m, 1)})  # fmt: skip
+     else:
+         data["principal_axes"] = []
+     data["cylinders"] = _cylinders(shape)
+diff --git a/src/Mod/Unified/TestFieldReport.py b/src/Mod/Unified/TestFieldReport.py
+index a00d22b25..6804962f7 100644
+--- a/src/Mod/Unified/TestFieldReport.py
++++ b/src/Mod/Unified/TestFieldReport.py
+@@ -115,6 +115,19 @@ class StepInfoTest(Base):
+         self.assertEqual(sorted(m["normal_name"] for m in with_hole), ["+Y", "-Y"])
+         self.assertIn("取付面の候補", StepTools.text(d))
+ 
++    def test_axis_lengths_of_round_parts(self):
++        """A round part has few vertices (a cylinder 2, on its seam): its lengths along the principal
++        axes come from its shape, not from its vertices (a disc used to be 0 wide across, 2026-12)"""
++        d = StepTools.info(Part.makeCylinder(10, 5))
++        self.assertEqual(sorted(a["length"] for a in d["principal_axes"]), [5.0, 20.0, 20.0])
++        self.assertEqual(d["principal_axes"][2]["axis_name"], "+Z")
++        d = StepTools.info(Part.makeSphere(7))
++        self.assertEqual([a["length"] for a in d["principal_axes"]], [14.0, 14.0, 14.0])
++        # a pin 40 long, 6 across, on a slant: the long axis first
++        pin = Part.makeCylinder(3, 40, V(1, 2, 3), V(1, 1, 0))
++        lengths = [a["length"] for a in StepTools.info(pin)["principal_axes"]]
++        self.assertEqual(lengths, [40.0, 6.0, 6.0])
++
+     def test_command_line(self):
+         code, out, err = run("--step-info", self.step)
+         self.assertEqual(code, 0, err)
+diff --git a/src/Mod/Unified/step-place-fit.md b/src/Mod/Unified/step-place-fit.md
+index a47b5a636..a1b087927 100644
+--- a/src/Mod/Unified/step-place-fit.md
++++ b/src/Mod/Unified/step-place-fit.md
+@@ -76,8 +76,9 @@ print(MatePlace.snap_text(MatePlace.snap(lid, box, "-Z")))
+ 
+ ## 結果の読み方
+ 
+-`--step-info`: 外形、体積と重心、主軸（慣性の主軸。1 が長手。`+Z` のように軸に沿えば名前つき）、円筒面（`穴`・`軸`、
+-直径・長さ・軸の向き・始点・面の名前）、平面（法線の向きごとの面の数と面積）、取付面の候補（広い面 4 つと、穴のある面）。
++`--step-info`: 外形、体積と重心、主軸（慣性の主軸。1 が長手。`+Z` のように軸に沿えば名前つき。長さは主軸に沿った外形）、
++円筒面（`穴`・`軸`、直径・長さ・軸の向き・始点・面の名前）、平面（法線の向きごとの面の数と面積）、
++取付面の候補（広い面 4 つと、穴のある面）。
+ JSON のキーは `size`・`box`・`volume`・`center_of_mass`・`principal_axes`・`cylinders`・`planes`・`mounting`。
+ 
+ `--place`:
+@@ -116,7 +117,7 @@ TNut と Rail: 食い込み（488 mm³ 食い込む、深さ 6 mm）
+   （「食い込みがあるので保存しなかった」と出ます。JSON では `saved` が `null`、`not_saved` が `penetration`）。
+ - 1 回の実行で `--place` → `--snap` → `--fit-check` の順に動きます。
+ - `--step-info` の面の名前は、ファイルを読んだそのままの形（`StepTools.insert`）の名前です。別の読み込み方で部品が分かれたら
+-  文書の中で確かめてください。主軸の「長さ」は頂点の広がりなので、丸い部品では短く出ることがあります。
++  文書の中で確かめてください。
+ - `face_on` は平面どうしだけ。円筒どうしの当たりは `axis_to` と `--fit-check` の円筒の行で見ます。
+ - 「密着させる」は回しません。どこか 1 点が触れたら止まるので、すでに穴に軸が触れていると動きません。
+ - `--fit-check` の探す範囲（2 mm）と許容差（0.01 mm）はコマンドラインでは変えられません（スクリプトの `search`・`tolerance`）。
+-- 
+2.43.0
+

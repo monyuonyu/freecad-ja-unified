@@ -1,0 +1,2107 @@
+From 449d710c743941d80ecb4efbbfebc173a2f34527 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:57:47 +0900
+Subject: [PATCH 843/866] DesignCheck: the move that fixes each overlap and
+ float, the linear sweep, screws by shape
+
+A trial went back and forth: fixing a float made an overlap and fixing an
+overlap a float (a belt's bore tuned by hand from 1.084 to 0.489 mm; closing a
+box made 8 overlaps at once).
+
+- Each overlap, float and island gets a move that fixes it, a suggestion
+  (Issue.move, "fix" in the JSON; the old fix description is "fix_action"):
+  an overlap the shortest translation found out of the other part (the axes,
+  the normals of the overlap's faces on the other's boundary weighted by area,
+  its principal axes; each bisected with the clash volume as the check counts
+  it, thread engagement and allowed regions left out), so that they still
+  touch; a float or island the shortest move onto the nearest part (from
+  distToShape). The part that moves is not of the ground, can be moved, and is
+  the smaller. suggest_fix(doc, a, b), issue_fix, suggest_fixes (60 s at most).
+- apply_fix(issue) moves the Placement (a Link's own) as one undo step and
+  re-checks only the pairs with the moved parts (recheck_moved: new overlaps,
+  new floats, whether the issue is gone). The auto fixes snap and separate use
+  the same moves.
+- 'all': the old floating note of a part the contact check reports is left out
+  (merge_floating; "floating_merged" in the JSON).
+- thread_missing also for screws of the parts shelf, Fasteners, a label, or a
+  part shaped as a screw: the shank from the shape (shank_from_shape: the
+  longest round shank face with a head centred on its axis); a screw said so
+  whose shank cannot be told is counted as not judged (screws_unsure).
+- sweep_linear: parts moved along a direction over a range, the overlaps and
+  floats at each position, the clean ranges found to 0.01 mm; --sweep-linear,
+  "direction" in a --sweep file. Both sweeps draw the motion (video=, the
+  overlaps red as --highlight-interference).
+- RenderFrames.py: the frames and the video, shared: AssemblySequence's
+  encode_video, GIF and caption moved there, and its support check measured by
+  DesignCheck.nearest_contact (the contact check's measure).
+- run(contact=False) no longer fails on the contact report.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AssemblySequence.py |  135 +--
+ src/Mod/Unified/DesignCheck.py      | 1284 +++++++++++++++++++++++++--
+ src/Mod/Unified/RenderFrames.py     |  253 ++++++
+ 3 files changed, 1460 insertions(+), 212 deletions(-)
+ create mode 100644 src/Mod/Unified/RenderFrames.py
+
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index e169c15a8..00ea9a2c3 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -18,8 +18,8 @@ Each step, against the parts placed before it only:
+    and length of a hex key, screwdriver or socket of the screw's size (TOOLS, approximate),
+    must not hit a placed part.
+ 3. the support: the part touches a placed part (within the tolerance), or it is the first.
+-   Else 「支えが無い（浮き）」 with the nearest part and the gap. (A local distance check with a
+-   box prefilter and distToShape; it can later use the shared contact check of DesignCheck.)
++   Else 「支えが無い（浮き）」 with the nearest part and the gap, measured as the contact check of
++   DesignCheck measures it (DesignCheck.nearest_contact).
+ 
+ The service check (--service "Battery:+X:140"): can the part be pulled out along the direction by
+ that distance without hitting the others (all the other parts of the model).
+@@ -523,35 +523,13 @@ def sweep_path(shape, v, length, obstacles, opt=None, alternates=None):
+     return hits, unchecked
+ 
+ 
+-def _distance(a, b):
+-    try:
+-        return a.distToShape(b)[0]
+-    except Exception:
+-        return float("inf")
+-
+-
+-def _box_gap(p, q):
+-    dx = max(0.0, max(p.XMin - q.XMax, q.XMin - p.XMax))
+-    dy = max(0.0, max(p.YMin - q.YMax, q.YMin - p.YMax))
+-    dz = max(0.0, max(p.ZMin - q.ZMax, q.ZMin - p.ZMax))
+-    return math.sqrt(dx * dx + dy * dy + dz * dz)
+-
+-
+ def nearest(shape, others, tol=TOLERANCE):
+-    """(name, gap) of the part nearest to shape among others [(name, shape)]: the boxes first
+-    (those farther than the best gap found are not measured), then distToShape. A local check;
+-    the contact check of DesignCheck (shared) can take its place later."""
+-    best = (None, float("inf"))
+-    order = sorted(others, key=lambda item: _box_gap(shape.BoundBox, item[1].BoundBox))
+-    for name, s in order:
+-        if _box_gap(shape.BoundBox, s.BoundBox) > min(best[1], 1e9):
+-            break
+-        d = _distance(shape, s)
+-        if d < best[1]:
+-            best = (name, d)
+-        if best[1] <= tol:
+-            break
+-    return best
++    """(name, gap) of the part nearest to shape among others [(name, shape)], measured as the
++    design check's contact check measures it (DesignCheck.nearest_contact: the boxes first, faces
++    within the tolerance, a part inside another touching it)"""
++    import DesignCheck
++
++    return DesignCheck.nearest_contact(shape, others, tol)
+ 
+ 
+ def _head_only(screw_shape, start, axis, length, d):
+@@ -953,39 +931,12 @@ def _render(items, path, render_opt):
+                      region=render_opt.get("region"))  # fmt: skip
+ 
+ 
+-def _font(px):
+-    try:
+-        from PIL import ImageFont
+-    except ImportError:
+-        return None
+-    for path in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+-                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+-                 "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+-                 "C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/msgothic.ttc",
+-                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"):  # fmt: skip
+-        if os.path.isfile(path):
+-            try:
+-                return ImageFont.truetype(path, px)
+-            except Exception:
+-                continue
+-    return None
+-
+-
+ def _caption(path, text):
+-    """The step written in the top left corner of the picture (Pillow and a font with kana;
+-    nothing when either is missing)"""
+-    try:
+-        from PIL import Image, ImageDraw
+-    except ImportError:
+-        return False
+-    img = Image.open(path).convert("RGB")
+-    font = _font(max(12, img.height // 24))
+-    if font is None:
+-        return False
+-    draw = ImageDraw.Draw(img)
+-    draw.text((10, 8), text, fill=(30, 30, 40), font=font)
+-    img.save(path)
+-    return True
++    """The step written in the top left corner of the picture (RenderFrames.caption: Pillow and a
++    font with kana; nothing when either is missing)"""
++    import RenderFrames
++
++    return RenderFrames.caption(path, text)
+ 
+ 
+ def _scene(result, upto, moving_offset=None, highlight=True, blockers=(), arrow=None, tool=None):
+@@ -1070,64 +1021,10 @@ def render_frames(result, folder, frames_per_step=12, size="640x480", view="iso"
+ 
+ 
+ def encode_video(pattern, count, out, fps=12, gif_if_smaller=True):
+-    """The frames pattern % 0..count-1 made into `out`. MP4 with ffmpeg (the one of this FreeCAD,
+-    else the PATH), and a GIF beside it kept only when smaller; no ffmpeg (or out ends in .gif):
+-    a GIF with Pillow. Returns {"video", "gif", "encoder", "note"}"""
+-    import subprocess
+-
+-    import MotionVideo
+-
+-    info = {"video": None, "gif": None, "encoder": None, "note": None}
+-    want_gif_only = out.lower().endswith(".gif")
+-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+-    if not want_gif_only:
+-        exe = MotionVideo.ffmpeg()
+-        enc = MotionVideo._encoder(exe) if exe else None
+-        if enc:
+-            cmd = [exe, "-hide_banner", "-loglevel", "error", "-y", "-framerate", str(fps), "-i", pattern,
+-                   "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:color=white,format=yuv420p", "-c:v", enc]  # fmt: skip
+-            if enc == "libx264":
+-                cmd += ["-crf", "22"]
+-            elif enc in ("libopenh264", "mpeg4"):
+-                cmd += ["-b:v", "2M"]
+-            cmd += ["-movflags", "+faststart", out]
+-            proc = subprocess.run(cmd, capture_output=True, text=True)
+-            if proc.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
+-                info["video"] = out
+-                info["encoder"] = "ffmpeg (%s)" % enc
+-                if gif_if_smaller:
+-                    gif = os.path.splitext(out)[0] + ".gif"
+-                    if _gif(pattern, count, gif, fps) and os.path.getsize(gif) < os.path.getsize(out):
+-                        info["gif"] = gif
+-                    elif os.path.isfile(gif):
+-                        os.remove(gif)
+-                return info
+-            info["note"] = "ffmpeg で MP4 を作れなかった: %s" % proc.stderr.strip()[-200:]
+-        else:
+-            info["note"] = "ffmpeg が無い（この FreeCAD にも PATH にも）"
+-        out = os.path.splitext(out)[0] + ".gif"
+-    if _gif(pattern, count, out, fps):
+-        info["gif"] = out
+-        info["encoder"] = "Pillow (GIF)"
+-        if info["note"]:
+-            info["note"] += "。代わりに GIF を Pillow で書いた: %s" % out
+-    else:
+-        info["note"] = (info["note"] + "。" if info["note"] else "") + "Pillow も無いので動画は作れなかった（コマの PNG だけ）"
+-    return info
+-
++    """The frames made into a video: RenderFrames.encode_video (shared with the design check's sweeps)"""
++    import RenderFrames
+ 
+-def _gif(pattern, count, out, fps):
+-    try:
+-        from PIL import Image
+-    except ImportError:
+-        return False
+-    pictures = [Image.open(pattern % i).convert("RGB") for i in range(count)]
+-    if not pictures:
+-        return False
+-    pictures = [p.convert("P", palette=Image.ADAPTIVE, colors=128) for p in pictures]
+-    pictures[0].save(out, save_all=True, append_images=pictures[1:], duration=int(1000 / fps), loop=0,
+-                     optimize=True)  # fmt: skip
+-    return True
++    return RenderFrames.encode_video(pattern, count, out, fps, gif_if_smaller)
+ 
+ 
+ def render_video(result, out, frames_dir=None, frames_per_step=12, size="640x480", view="iso", fps=12):
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 239df4cf5..52eee0599 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -134,6 +134,9 @@ class Issue:
+         self.region = None
+         # what else the JSON says of it (the contact check: the gap and the nearest part)
+         self.extra = {}
++        # the move that fixes it, a suggestion (suggest_fix): {"kind", "names", "parts", "vector",
++        # "distance", "direction", "other", "text", ...}; "fix" in the JSON
++        self.move = None
+ 
+     def as_dict(self, doc=None):
+         def label(n):
+@@ -146,7 +149,9 @@ class Issue:
+             "message": self.message,
+             "objects": [label(n) for n in self.objects],
+             "location": None if self.location is None else [round(v, 3) for v in self.location],
+-            "fix": None if self.fix is None else translate("DesignCheck", FIXES[self.fix][0]),
++            # the move that fixes it (a suggestion); what the automatic fix does is "fix_action"
++            "fix": None if self.move is None else _fix_dict(self.move),
++            "fix_action": None if self.fix is None else translate("DesignCheck", FIXES[self.fix][0]),
+         }
+         if self.volume is not None:
+             d["volume"] = round(self.volume, 3)
+@@ -1227,6 +1232,14 @@ def _said_allowed(doc, issues, opt, na, nb, detail):
+ # heads 0.3 mm above their seat. The parts touching within a tolerance make a graph; the clusters
+ # not joined to the ground are reported, with the gap that keeps them apart.
+ CONTACT_TOLERANCE = 0.1  # mm: closer than this counts as touching (--contact-tolerance)
++# what says a part is a screw, for the contact check's screws ("by" in the JSON)
++SCREW_BY = {
++    "fastener": QT_TRANSLATE_NOOP("DesignCheck", "placed by the fastener tool"),
++    "shelf": QT_TRANSLATE_NOOP("DesignCheck", "a screw of the parts shelf"),
++    "fasteners": QT_TRANSLATE_NOOP("DesignCheck", "a screw of the Fasteners workbench"),
++    "label": QT_TRANSLATE_NOOP("DesignCheck", "its label or type says screw"),
++    "shape": QT_TRANSLATE_NOOP("DesignCheck", "shaped as a screw"),
++}
+ 
+ 
+ def _box_gap(p, q):
+@@ -1278,6 +1291,29 @@ def _gap(a, b, best=float("inf")):
+     return found
+ 
+ 
++def nearest_contact(shape, others, tol=CONTACT_TOLERANCE):
++    """(name, gap) of the part nearest to `shape` among others [(name, shape)], as the contact
++    check measures it: the boxes first (those farther than the best gap found not measured),
++    touching when faces come within tol or one is inside the other (gap 0), else the shortest
++    distance. (None, inf) when there are none. Shared with AssemblySequence's support check"""
++    me = _Prepared(shape)
++    best = (None, float("inf"))
++    for name, s in sorted(others, key=lambda item: _box_gap(shape.BoundBox, item[1].BoundBox)):
++        low = _box_gap(shape.BoundBox, s.BoundBox)
++        if low >= best[1]:
++            break
++        other = _Prepared(s)
++        if low <= tol and _in_contact(me, other, tol):
++            d = min(_gap(me, other, tol)[0], tol) if not _inside(me, other, tol) else 0.0
++        else:
++            d = _gap(me, other, best[1])[0]
++        if d < best[1]:
++            best = (name, d)
++        if best[1] <= tol:
++            break
++    return best
++
++
+ class _Joined:
+     """Union-find of the parts: which cluster each is in"""
+ 
+@@ -1355,12 +1391,17 @@ def ground_parts(doc, patterns, names=None):
+ 
+ 
+ def _screw_threads(doc, shapes, prep, opt):
+-    """For each screw placed with its fastener data (FastenerShank*): the length of its shank in a
+-    female thread (a tapped hole, an insert, a nut: a round bore on the shank's axis, within the
+-    tolerance, between 0.7 d and d), and the part that has it. [{"name", "d", "engaged", "need", "with"}]"""
++    """For each screw: the length of its shank in a female thread (a tapped hole, an insert, a
++    nut: a round bore on the shank's axis, within the tolerance, between 0.7 d and d), and the part
++    that has it. The shank: from the fastener tool's data (FastenerShank*), else from the shape
++    (shank_from_shape) of a screw said by the parts shelf, the Fasteners workbench or its label,
++    or of a part shaped as a screw (a metric shank with a head on its axis). A screw said so whose
++    shank cannot be told is put in opt["screws_unsure"], not guessed.
++    [{"name", "d", "engaged", "need", "with", "by"}]"""
+     tol = opt["contact_tolerance"]
+     faces = {}
+     out = []
++    unsure = opt.setdefault("screws_unsure", [])
+     for n in shapes:
+         obj = doc.getObject(n)
+         try:
+@@ -1368,11 +1409,26 @@ def _screw_threads(doc, shapes, prep, opt):
+         except Exception:
+             target = obj
+         kind = str(getattr(target, "FastenerKind", "") or "")
+-        if not kind or kind.endswith("nut") or kind.endswith("washer"):
++        if kind.endswith("nut") or kind.endswith("washer"):
+             continue
+-        shank = fastener_shank(obj)
++        shank = fastener_shank(obj) if kind else None
++        by = "fastener"
+         if shank is None:
+-            continue
++            hint, by = screw_source(obj)
++            if hint is None:
++                # nothing says it is a screw: only a part shaped as one (one solid, few faces, a
++                # metric shank with a head on its axis, at least as long as thick) is taken
++                if len(shapes[n].Faces) > 80 or len(shapes[n].Solids) != 1:
++                    continue
++                shank, why = shank_from_shape(shapes[n])
++                if shank is None or _metric_size(shank[3]) is None or shank[2] < shank[3]:
++                    continue
++                by = "shape"
++            else:
++                shank, why = shank_from_shape(shapes[n], hint or None)
++                if shank is None:
++                    unsure.append({"part": obj.Label, "name": n, "by": by, "why": why})
++                    continue
+         start, axis, length, d = shank
+         start, axis = App.Vector(*start), App.Vector(*axis)
+         r = d / 2.0
+@@ -1380,6 +1436,8 @@ def _screw_threads(doc, shapes, prep, opt):
+             pitch = float(getattr(target, "FastenerThreadPitch", 0) or 0)
+         except Exception:
+             pitch = 0.0
++        if not pitch and _metric_size(d) is not None:
++            pitch = COARSE_PITCH[_metric_size(d)]
+         # at least two turns of the thread hold (the pitch from the data; about 0.15 d if not given)
+         need = opt.get("thread_min_pitches", 2) * (pitch or 0.15 * d)
+         t0 = axis.dot(start)
+@@ -1417,7 +1475,7 @@ def _screw_threads(doc, shapes, prep, opt):
+             if total > best[0]:
+                 best = (total, m)
+         out.append({"name": n, "d": d, "engaged": best[0], "need": need, "with": best[1],
+-                    "where": start + axis * (length / 2)})  # fmt: skip
++                    "where": start + axis * (length / 2), "by": by})  # fmt: skip
+     return out
+ 
+ 
+@@ -1435,7 +1493,7 @@ def iter_contact(doc, issues, opt, shapes):
+     shapes = {n: s for n, s in shapes.items() if s.Solids}
+     names = sorted(shapes)
+     report = {"tolerance": tol, "parts": len(names), "clusters": 0, "ground": None, "floating": [], "islands": [],
+-              "screws": [], "hidden": {"floating": 0, "islands": 0, "screws": 0}}  # fmt: skip
++              "screws": [], "screws_unsure": [], "hidden": {"floating": 0, "islands": 0, "screws": 0}}  # fmt: skip
+     opt["contact"] = report
+     grounded = ground_parts(doc, patterns, names) if patterns else set()
+     if len(names) < 2:
+@@ -1549,15 +1607,23 @@ def iter_contact(doc, issues, opt, shapes):
+             report["islands"].append(entry)
+             issue.extra = {"gap": entry["gap"], "nearest": entry["nearest"], "count": len(members)}
+         issue.bbox = bbox
++        if c is not None:
++            # the move that makes it touch the nearest part (an island: the nearest of the ground)
++            issue.move = _touch_move(doc, members, [c], shapes)
++            if issue.move is not None and issue.move["movable"]:
++                issue.fix = "snap"
+         if held.find(members[0]) in held_roots or (len(units[root]) == 1 and exclusion(members)):
+             issue.excluded = exclusion(members)
+             entry["excluded"] = list(issue.excluded[:1]) + [list(issue.excluded[1]) if issue.excluded[1] else None]
+         issues.append(issue)
+     yield Progress(0, 0, translate("DesignCheck", "Checking that the screws are in a thread"))
+-    for s in _screw_threads(doc, shapes, prep, opt):
++    opt["screws_unsure"] = []
++    found_screws = _screw_threads(doc, shapes, prep, opt)
++    report["screws_unsure"] = opt.pop("screws_unsure")
++    for s in found_screws:
+         entry = {"screw": label[s["name"]], "name": s["name"], "d": round(s["d"], 3),
+                  "engaged": round(s["engaged"], 3), "need": round(s["need"], 3),
+-                 "with": label[s["with"]] if s["with"] else None}  # fmt: skip
++                 "with": label[s["with"]] if s["with"] else None, "by": s["by"]}  # fmt: skip
+         entry["ok"] = s["engaged"] >= s["need"] - 1e-6
+         report["screws"].append(entry)
+         if entry["ok"]:
+@@ -1568,9 +1634,12 @@ def iter_contact(doc, issues, opt, shapes):
+         else:
+             text = translate("DesignCheck", "{0}: the screw's thread engages {1} by {2:.1f} mm only (at least {3:.1f} "
+                              "mm, two turns)").format(entry["screw"], entry["with"], s["engaged"], s["need"])
++        if s["by"] != "fastener":
++            text += " " + translate("DesignCheck", "(judged a screw: {0}; its shank found in its shape)").format(
++                translate("DesignCheck", SCREW_BY[s["by"]]))
+         issue = Issue(WARNING, "thread_missing", text, [s["name"]], s["where"])
+         issue.bbox = _box_of([shapes[s["name"]]])
+-        issue.extra = {"engaged": entry["engaged"], "need": entry["need"], "with": entry["with"]}
++        issue.extra = {"engaged": entry["engaged"], "need": entry["need"], "with": entry["with"], "by": s["by"]}
+         issues.append(issue)
+ 
+ 
+@@ -1624,10 +1693,13 @@ def contact_summary(report):
+     """The contact check in the line of the counts: 2 touching nothing, 1 island, 0 screws in no thread"""
+     if not report:
+         return ""
+-    return "%d touching nothing, %d islands, %d screws in no thread" % (
++    text = "%d touching nothing, %d islands, %d screws in no thread" % (
+         len([f for f in report["floating"] if not f.get("excluded")]),
+         len([i for i in report["islands"] if not i.get("excluded")]),
+         len([s for s in report["screws"] if not s["ok"] and not s.get("excluded")]))
++    if report.get("screws_unsure"):
++        text += ", %d screws not judged" % len(report["screws_unsure"])
++    return text
+ 
+ 
+ def contact_lines(report, most=20):
+@@ -1667,6 +1739,11 @@ def contact_lines(report, most=20):
+                      .format(s["screw"], s["engaged"], s["need"]))  # fmt: skip
+     if len(screws) > most:
+         lines.append("  ... %d" % (len(screws) - most))
++    unsure = report.get("screws_unsure") or []
++    if unsure:
++        lines.append(translate("DesignCheck", "contact: {0} screws not judged (their shank could not be told from "
++                               "the shape; not checked for a thread): {1}").format(
++            len(unsure), ", ".join(u["part"] for u in unsure[:most]) + (" ..." if len(unsure) > most else "")))
+     h = report.get("hidden") or {}
+     if any(h.values()):
+         lines.append(translate("DesignCheck", "contact: exclusions hide {0} parts touching nothing, {1} islands, {2} "
+@@ -1771,6 +1848,505 @@ def _move_global(o, delta):
+     o.Placement = pl
+ 
+ 
++# ------------------------------------------------------------------ the move that fixes an issue
++# A trial (2026-12) went back and forth: fixing a float made an overlap and fixing an overlap a
++# float (a belt's bore tuned by hand from 1.084 to 0.489 mm; closing a box made 8 overlaps of
++# bosses and a motor at once). Each overlap and float says the move that fixes it, a suggestion:
++# the overlap the shortest translation found that takes one part out of the other (they touch
++# then: no new float), a float the shortest translation that makes it touch. Applying it
++# (apply_fix) re-checks only the pairs of the parts moved and says what is new.
++FIX_RULES = ("interference", "floating", "contact_floating", "contact_island")
++FIX_SECONDS = 60.0  # the command line: suggestions for this long at most, the rest said as not made
++
++
++def _unit(v):
++    v = App.Vector(v)
++    if v.Length < 1e-12:
++        return None
++    v.normalize()
++    return v
++
++
++def direction_text(v):
++    """+Z for a vector along an axis, else the unit vector (0.60, 0.00, 0.80)"""
++    u = _unit(v)
++    if u is None:
++        return "0"
++    for name, axis in (("X", App.Vector(1, 0, 0)), ("Y", App.Vector(0, 1, 0)), ("Z", App.Vector(0, 0, 1))):
++        c = u.dot(axis)
++        if abs(abs(c) - 1) < 1e-6:
++            return ("+" if c > 0 else "-") + name
++    return "(%.2f, %.2f, %.2f)" % (u.x + 0.0, u.y + 0.0, u.z + 0.0)
++
++
++def mm_text(d):
++    """A distance said as the move: 0.30, 0.005, 12.4"""
++    d = abs(d)
++    return "%.1f" % d if d >= 10 else ("%.2f" % d if d >= 0.01 else "%.3f" % d)
++
++
++def _fix_text(move):
++    shown = ", ".join(move["parts"][:3]) + (" ..." if len(move["parts"]) > 3 else "")
++    if move["kind"] == "separate":
++        return translate("DesignCheck", "move {0} {1} by {2} mm and it comes clear of {3}").format(
++            shown, move["direction"], mm_text(move["distance"]), move["other"] or "-")
++    return translate("DesignCheck", "move {0} {1} by {2} mm and it touches {3}").format(
++        shown, move["direction"], mm_text(move["distance"]), move["other"] or "-")
++
++
++def _fix_dict(move):
++    """The move for the JSON: rounded, without the shapes"""
++    d = {k: v for k, v in move.items() if not k.startswith("_")}
++    d["vector"] = [round(c, 4) + 0.0 for c in move["vector"]]
++    d["distance"] = round(move["distance"], 4)
++    return d
++
++
++def _make_move(doc, kind, names, other, vector):
++    """The fix of an issue: names move by vector (model coordinates) to come clear of other (kind
++    "separate") or to touch it ("touch")"""
++    vector = App.Vector(vector)
++    o = doc.getObject(other) if other else None
++    move = {"kind": kind, "names": list(names), "parts": [doc.getObject(n).Label for n in names],
++            "other": o.Label if o is not None else None, "other_name": other,
++            "vector": [vector.x, vector.y, vector.z], "distance": vector.Length, "direction": direction_text(vector),
++            "movable": all(_movable(doc.getObject(n)) for n in names), "suggestion": True}  # fmt: skip
++    move["text"] = _fix_text(move)
++    return move
++
++
++def _hint_pair(doc, n, delta=None):
++    """(screw_hint, fastener_shank) of a part, its shank moved by delta"""
++    o = doc.getObject(n.split("#")[0])
++    hint = screw_hint(o)
++    shank = fastener_shank(o) if hint is not None else None
++    if shank is not None and delta is not None:
++        shank = (tuple(App.Vector(*shank[0]) + delta), shank[1], shank[2], shank[3])
++    return (hint, shank)
++
++
++def _clash_volume(doc, na, a, nb, b, opt, regions=None, delta=None):
++    """The volume of a and b that is a clash as the check counts it: their common volume, the
++    thread of a screw in its hole and the regions allowed for the pair taken out (a is moved by
++    delta, its screw's shank with it). None when a boolean failed"""
++    tol = opt["interference_mm3"]
++    if not a.BoundBox.intersect(b.BoundBox):
++        return 0.0
++    v, _ = _common_volume(a, b)
++    if v is None or v <= tol:
++        return v
++    if regions is None:
++        regions = _region_rule(doc, opt.get("ignore_regions"), opt.get("no_ignore"))(na.split("#")[0], nb.split("#")[0])
++    det = _overlap_detail(a, b, regions, (_hint_pair(doc, na, delta), _hint_pair(doc, nb)))
++    return v if det is None else det["volume"]
++
++
++def _on_boundary(point, faces, tol=1e-4):
++    import Part as _Part
++
++    v = _Part.Vertex(point)
++    for f, box in faces:
++        if box.isInside(point) and v.distToShape(f)[0] <= tol:
++            return True
++    return False
++
++
++def _push_directions(common, other):
++    """Directions that take a part out of `other`, from the overlap `common`: its faces on the
++    boundary of other push out along their normals (the sum weighted by area, and the three
++    largest), and the principal axes of the overlap"""
++    out = []
++    if common is None or common.isNull():
++        return out
++    box = _grown(common.BoundBox, 1e-3)
++    faces = [(f, _grown(f.BoundBox, 1e-3)) for s in (other.Solids or [other]) for f in s.Faces
++             if f.BoundBox.intersect(box)]  # fmt: skip
++    total, found = App.Vector(), []
++    for f in common.Faces:
++        try:
++            u0, u1, v0, v1 = f.ParameterRange
++            u, v = (u0 + u1) / 2, (v0 + v1) / 2
++            p = f.valueAt(u, v)
++            if not f.isInside(p, 1e-6, True):
++                u, v = f.Surface.parameter(f.CenterOfMass)
++                p = f.valueAt(u, v)
++            n = f.normalAt(u, v)
++        except Exception:
++            continue
++        if _on_boundary(p, faces):
++            total += n * f.Area
++            found.append((f.Area, n))
++    for d in [total] + [n for _, n in sorted(found, key=lambda x: -x[0])[:3]]:
++        d = _unit(d)
++        if d is not None:
++            out.append(d)
++    solids = sorted(common.Solids, key=lambda s: -s.Volume)
++    if solids:
++        try:
++            pp = solids[0].PrincipalProperties
++            for k in ("FirstAxisOfInertia", "SecondAxisOfInertia", "ThirdAxisOfInertia"):
++                d = _unit(pp[k])
++                if d is not None:
++                    out += [d, -d]
++        except Exception:
++            pass
++    return out
++
++
++def _extent(shape_or_box, d):
++    """(min, max) of the box's corners along d"""
++    bb = shape_or_box if isinstance(shape_or_box, App.BoundBox) else shape_or_box.BoundBox
++    ts = [d.dot(bb.getPoint(i)) for i in range(8)]
++    return min(ts), max(ts)
++
++
++def separate_along(measure, mover, other, d, tol, best=None):
++    """The distance along the unit vector d that takes `mover` out of `other`: measure(delta) is
++    the clash volume with mover moved by delta (None: not measured). Bracketed from the overlap's
++    thickness, then halved to 0.0001 mm; a direction that is not clear at `best` is not searched
++    (None returned). The distance found is on the clear side: they touch there"""
++    lo_m, _ = _extent(mover, d)
++    _, hi_o = _extent(other, d)
++    far = hi_o - lo_m + 1e-3  # all of the mover beyond all of the other: clear
++    if far <= 0:
++        return None
++
++    def clear(t):
++        v = measure(d * t)
++        return v is not None and v <= tol
++
++    if best is not None:
++        if best < far and not clear(best):
++            return None
++        hi = min(best, far)
++    else:
++        hi = far
++    # a nearer bracket first: most overlaps are thin beside the parts
++    lo = 0.0
++    t = min(hi, 0.05)
++    while t < hi:
++        if clear(t):
++            hi = t
++            break
++        lo = t
++        t *= 4
++    while hi - lo > max(1e-4, 1e-6 * hi):
++        mid = (lo + hi) / 2
++        if clear(mid):
++            hi = mid
++        else:
++            lo = mid
++    import math
++
++    return math.ceil(hi * 1e4 - 1e-9) / 1e4
++
++
++def separation(measure, mover, other, common=None, tol=None):
++    """The shortest translation found that takes `mover` out of `other` (measure as in
++    separate_along). Tried: the axes both ways, the normals of the overlap's faces on other's
++    boundary and its principal axes; the shortest kept. -> (vector, distance) or (None, None)"""
++    tol = DEFAULTS["interference_mm3"] if tol is None else tol
++    dirs = []
++    for d in _push_directions(common, other) + [App.Vector(*a) * s for a in ((1, 0, 0), (0, 1, 0), (0, 0, 1))
++                                                 for s in (1, -1)]:  # fmt: skip
++        if all(d.dot(e) < 0.9999 for e in dirs):
++            dirs.append(d)
++    if common is not None and not common.isNull():
++        # the likeliest first (the overlap thin along it), so that the others stop at one measure
++        dirs.sort(key=lambda d: (lambda r: r[1] - r[0])(_extent(common, d)))
++    best = None
++    for d in dirs:
++        t = separate_along(measure, mover, other, d, tol, best[0] if best else None)
++        if t is not None and (best is None or t < best[0]):
++            best = (t, d)
++    if best is None:
++        return None, None
++    return best[1] * best[0], best[0]
++
++
++def _volume_of(shape):
++    try:
++        return shape.Volume
++    except Exception:
++        return 0.0
++
++
++def _mover(doc, names, shapes, ground=()):
++    """Which of the parts moves: not one of the ground, one that can be moved, the smaller"""
++    return min(names, key=lambda n: (n in ground, not _movable(doc.getObject(n)), _volume_of(shapes[n]), n))
++
++
++def _ground_of(doc, opt, names):
++    patterns = [p for p in (opt.get("ground") or []) if p and p.strip()]
++    if not patterns:
++        return set()
++    try:
++        return ground_parts(doc, patterns, names)
++    except RuntimeError:
++        return set()
++
++
++def _separate_move(doc, na, nb, shapes, opt, ground=()):
++    """The move that takes the overlapping parts na and nb apart, or None"""
++    mover = _mover(doc, [na, nb], shapes, ground)
++    other = nb if mover == na else na
++    a, b = shapes[mover], shapes[other]
++    regions = _region_rule(doc, opt.get("ignore_regions"), opt.get("no_ignore"))(mover, other)
++
++    def measure(delta):
++        moved = a.copy()
++        moved.translate(delta)
++        return _clash_volume(doc, mover, moved, other, b, opt, regions, delta)
++
++    try:
++        common = a.common(b)
++    except Exception:
++        common = None
++    vector, distance = separation(measure, a, b, common, opt["interference_mm3"])
++    if vector is None:
++        return None
++    return _make_move(doc, "separate", [mover], other, vector)
++
++
++def _touch_move(doc, movers, targets, shapes):
++    """The shortest move that makes the parts `movers` (as one) touch one of `targets`: the
++    nearest points of the two, from distToShape. None when there is nothing to touch"""
++    prep = {n: _Prepared(shapes[n]) for n in set(movers) | set(targets)}
++    best = (float("inf"), None, None, None)
++    for m in movers:
++        order = sorted((_box_gap(prep[m].BoundBox, prep[t].BoundBox), t) for t in targets if t not in movers)
++        for low, t in order:
++            if low >= best[0]:
++                break
++            d, pa, pb = _gap(prep[m], prep[t], best[0])
++            if pa is not None and d < best[0]:
++                best = (d, pa, pb, t)
++    d, pa, pb, t = best
++    if t is None:
++        return None
++    return _make_move(doc, "touch", movers, t, pb - pa)
++
++
++def suggest_fix(doc=None, a=None, b=None, **options):
++    """The move that fixes a pair of parts, a suggestion: a and b objects, names or labels. When
++    they overlap: the shortest translation found that takes one out of the other (the thread of a
++    screw in its hole and the regions allowed are not counted as overlap, as in the check); they
++    touch after it. Else: the shortest that makes them touch (b None: the part nearest a). The
++    part that moves is not one of the ground (ground=["F1_*"]), can be moved, and is the smaller.
++    Returns {"kind": "separate"|"touch", "names", "parts", "other", "vector", "distance",
++    "direction", "movable", "text", "suggestion": True}, or None"""
++    doc = doc or App.ActiveDocument
++    opt = dict(DEFAULTS, **options)
++
++    def name(x):
++        if x is None or isinstance(x, App.DocumentObject):
++            return None if x is None else x.Name
++        o = doc.getObject(x) or next(iter(doc.getObjectsByLabel(x)), None)
++        if o is None:
++            raise ValueError("suggest_fix: no object named %s" % x)
++        return o.Name
++
++    na, nb = name(a), name(b)
++    shapes = {n: s for n, s in parts(doc).items() if s.Solids}
++    for n in (na, nb):
++        if n is not None and n not in shapes:
++            raise ValueError("suggest_fix: %s is not a visible solid part" % doc.getObject(n).Label)
++    if nb is None:
++        return _touch_move(doc, [na], [n for n in shapes if n != na], shapes)
++    v = _clash_volume(doc, na, shapes[na], nb, shapes[nb], opt)
++    if v is not None and v > opt["interference_mm3"]:
++        return _separate_move(doc, na, nb, shapes, opt, _ground_of(doc, opt, list(shapes)))
++    mover = _mover(doc, [na, nb], shapes, _ground_of(doc, opt, list(shapes)))
++    return _touch_move(doc, [mover], [nb if mover == na else na], shapes)
++
++
++def issue_fix(doc, issue, shapes=None, **options):
++    """The move that fixes the issue (an overlap, a part touching nothing, an island), made once
++    and kept in issue.move; None for the other rules or when none is found"""
++    if issue.move is not None or issue.rule not in FIX_RULES:
++        return issue.move
++    opt = dict(DEFAULTS, **options)
++    if shapes is None:
++        shapes = {n: s for n, s in parts(doc).items() if s.Solids}
++    names = [n for n in issue.objects if n in shapes]
++    if len(names) != len(issue.objects) or not names:
++        return None
++    try:
++        if issue.rule == "interference":
++            issue.move = _separate_move(doc, names[0], names[1], shapes, opt, _ground_of(doc, opt, list(shapes)))
++        else:
++            issue.move = _touch_move(doc, names, [n for n in shapes if n not in names], shapes)
++    except Exception as e:  # a boolean that failed: no suggestion, said in the JSON
++        issue.extra["fix_failed"] = str(e) or type(e).__name__
++        issue.move = None
++    return issue.move
++
++
++def suggest_fixes(doc, issues, seconds=FIX_SECONDS, **options):
++    """issue_fix for each issue that has one, for `seconds` at most (overlaps of complex parts
++    take a while each). Returns how many were left without one for the time"""
++    import time
++
++    start = time.perf_counter()
++    shapes = {n: s for n, s in parts(doc).items() if s.Solids}
++    left = 0
++    for i in issues:
++        if i.rule not in FIX_RULES or i.move is not None:
++            continue
++        if time.perf_counter() - start > seconds:
++            left += 1
++            continue
++        issue_fix(doc, i, shapes, **options)
++    return left
++
++
++def _neighbours(names, shapes, tol):
++    out = set()
++    boxes = [_grown(shapes[n].BoundBox, tol) for n in names if n in shapes]
++    for n, s in shapes.items():
++        if n not in names and any(b.intersect(s.BoundBox) for b in boxes):
++            out.add(n)
++    return out
++
++
++def _local_state(doc, movers, watch, shapes, opt):
++    """The overlaps of the pairs with a mover, and which of `watch` touch nothing (the movers as
++    one, if several): ({(a, b): volume}, {names touching nothing})"""
++    tol = opt["interference_mm3"]
++    ctol = float(opt.get("contact_tolerance", CONTACT_TOLERANCE))
++    allowed = _pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
++    one = {n: one_items(doc.getObject(n)) for n in shapes}
++    overlaps = {}
++    for m in movers:
++        for n, s in shapes.items():
++            if n in movers or not shapes[m].BoundBox.intersect(s.BoundBox) or one[m] & one[n] or allowed(m, n):
++                continue
++            v = _clash_volume(doc, m, shapes[m], n, s, opt)
++            if v is None or v > tol:
++                overlaps[tuple(sorted((m, n)))] = v
++    prep = {}
++
++    def p(n):
++        if n not in prep:
++            prep[n] = _Prepared(shapes[n])
++        return prep[n]
++
++    group = set(movers) if len(movers) > 1 else set()
++    floating = set()
++    for w in watch:
++        unit = group if w in group else {w}
++        if w in group and w != sorted(group)[0]:
++            continue  # the movers as one: said once
++        held = False
++        for u in unit:
++            for n, s in shapes.items():
++                if n in unit or _box_gap(shapes[u].BoundBox, s.BoundBox) > ctol:
++                    continue
++                if one[u] & one[n] or allowed(u, n) or _in_contact(p(u), p(n), ctol):
++                    held = True
++                    break
++            if held:
++                break
++        if not held:
++            floating |= unit
++    return overlaps, floating
++
++
++def recheck_moved(doc, names, vector, issue=None, **options):
++    """What moving the parts `names` by vector does, measured on their shapes (the document is not
++    changed): the overlaps of the pairs with a moved part, and which of the moved parts and the
++    parts touching them (before or after) touch nothing, before and after; what is new, what is
++    gone, and whether the issue is gone. Only these pairs are measured, not the whole model"""
++    opt = dict(DEFAULTS, **options)
++    ctol = float(opt.get("contact_tolerance", CONTACT_TOLERANCE))
++    vector = App.Vector(vector)
++    before = {n: s for n, s in parts(doc).items() if s.Solids}
++    after = dict(before)
++    for n in names:
++        s = before[n].copy()
++        s.translate(vector)
++        after[n] = s
++    watch = set(names) | _neighbours(names, before, ctol) | _neighbours(names, after, ctol)
++    ob, fb = _local_state(doc, names, watch, before, opt)
++    oa, fa = _local_state(doc, names, watch, after, opt)
++
++    def label(n):
++        return doc.getObject(n).Label
++
++    def pairs(d, keys):
++        return [{"a": label(k[0]), "b": label(k[1]), "names": list(k),
++                 "volume": None if d[k] is None else round(d[k], 3)} for k in sorted(keys)]  # fmt: skip
++
++    out = {"moved": [label(n) for n in names], "vector": [round(c, 4) + 0.0 for c in vector],
++           "distance": round(vector.Length, 4),
++           "overlaps": pairs(oa, oa), "floating": sorted(label(n) for n in fa),
++           "new_overlaps": pairs(oa, set(oa) - set(ob)), "gone_overlaps": pairs(ob, set(ob) - set(oa)),
++           "new_floating": sorted(label(n) for n in fa - fb), "gone_floating": sorted(label(n) for n in fb - fa),
++           "pairs_checked": len(watch)}  # fmt: skip
++    if issue is not None:
++        if issue.rule == "interference":
++            out["resolved"] = tuple(sorted(issue.objects)) not in oa
++        elif issue.rule in FIX_RULES:
++            out["resolved"] = not (set(issue.objects) & fa)
++    out["lines"] = recheck_lines(out)
++    return out
++
++
++def recheck_lines(r):
++    """The re-check of a move in lines (the language of the user)"""
++    lines = [translate("DesignCheck", "Moved {0} {1} by {2} mm.").format(
++        ", ".join(r["moved"]), direction_text(App.Vector(*r["vector"])), mm_text(r["distance"]))]
++    if "resolved" in r:
++        lines.append(translate("DesignCheck", "The issue is gone.") if r["resolved"]
++                     else translate("DesignCheck", "The issue is still there."))  # fmt: skip
++    for o in r["new_overlaps"]:
++        lines.append(translate("DesignCheck", "New overlap: {0} and {1}, {2} mm³").format(
++            o["a"], o["b"], "?" if o["volume"] is None else volume_text(o["volume"])))
++    for n in r["new_floating"]:
++        lines.append(translate("DesignCheck", "Now touches nothing: {0}").format(n))
++    if not r["new_overlaps"] and not r["new_floating"]:
++        lines.append(translate("DesignCheck", "Checked again the pairs with the moved parts ({0} parts): no new "
++                               "overlap, nothing new touching nothing.").format(r["pairs_checked"]))
++    return lines
++
++
++def apply_fix(issue, doc=None, recheck=True, **options):
++    """Move the part(s) of the issue as its fix says (an Issue, its move made if needed, or an
++    issue of the JSON with its "fix"): the Placement of each (a Link's own placement), as one undo
++    step. Then the pairs with the moved parts are checked again: the result of recheck_moved
++    ("new_overlaps", "new_floating", "resolved", "lines"). ValueError when there is no move or a
++    part cannot be moved (its placement set by a formula or an attachment)"""
++    doc = doc or App.ActiveDocument
++    if isinstance(issue, dict):
++        move = issue.get("fix") if "kind" not in issue else issue
++        target = None
++    else:
++        move = issue_fix(doc, issue, **options)
++        target = issue
++    if not move:
++        raise ValueError(translate("DesignCheck", "There is no move that fixes this"))
++    names = list(move["names"])
++    objs = [doc.getObject(n) for n in names]
++    for n, o in zip(names, objs):
++        if o is None:
++            raise ValueError(translate("DesignCheck", "{0} is not in the document").format(n))
++        if not _movable(o):
++            raise ValueError(translate("DesignCheck", "{0} cannot be moved: its placement is set by a formula or an "
++                                       "attachment").format(o.Label))  # fmt: skip
++    vector = App.Vector(*move["vector"])
++    result = recheck_moved(doc, names, vector, target, **options) if recheck else {"lines": []}
++    doc.openTransaction(translate("DesignCheck", "Move as suggested"))
++    try:
++        for o in objs:
++            _move_global(o, vector)
++        doc.recompute()
++    except Exception:
++        doc.abortTransaction()
++        raise
++    doc.commitTransaction()
++    return result
++
++
+ def _fix_redundant(doc, issue):
+     sk = doc.getObject(issue.objects[0])
+     n = len(sk.RedundantConstraints)
+@@ -1795,49 +2371,25 @@ def _fix_malformed(doc, issue):
+ 
+ 
+ def _fix_snap(doc, issue):
+-    """浮いた部品を、いちばん近い部品に接するまで（最短の向きに）動かす"""
+-    o = doc.getObject(issue.objects[0])
+-    me = _global_shape(o)
+-    best = None
+-    for n, s in parts(doc).items():
+-        if n == o.Name:
+-            continue
+-        d, pairs, _ = me.distToShape(s)
+-        if best is None or d < best[0]:
+-            best = (d, pairs[0], doc.getObject(n))
+-    if best is None:
++    """浮いた部品を、いちばん近い部品に接するまで（最短の向きに）動かす（suggest_fix の動き）"""
++    move = issue_fix(doc, issue)
++    if move is None:
+         raise ValueError(translate("DesignCheck", "There is no other part to move it to"))
+-    d, (p_me, p_other), other = best
+-    _move_global(o, p_other - p_me)
+-    return translate("DesignCheck", "Moved {0} by {1:.2f} mm onto {2}").format(o.Label, d, other.Label)
++    for n in move["names"]:
++        _move_global(doc.getObject(n), App.Vector(*move["vector"]))
++    return translate("DesignCheck", "Moved {0} by {1:.2f} mm onto {2}").format(
++        ", ".join(move["parts"]), move["distance"], move["other"])
+ 
+ 
+ def _fix_separate(doc, issue):
+-    """重なった 2 つのうち小さい方（動かせる方）を、重なりが無くなるいちばん短い向きへ動かす"""
+-    a, b = (doc.getObject(n) for n in issue.objects)
+-    sa, sb = _global_shape(a), _global_shape(b)
+-    if _movable(a) and (not _movable(b) or sa.Volume <= sb.Volume):
+-        mover, ms, other = a, sa, sb
+-    else:
+-        mover, ms, other = b, sb, sa
+-    common = ms.common(other).BoundBox
+-    tol = DEFAULTS["interference_mm3"]
+-    tries = []
+-    for ax, ext in zip((App.Vector(1, 0, 0), App.Vector(0, 1, 0), App.Vector(0, 0, 1)),
+-                       (common.XLength, common.YLength, common.ZLength)):
+-        for sign in (1, -1):
+-            tries.append((ext, ax * sign))
+-    tries.sort(key=lambda t: t[0])
+-    for ext, direction in tries:
+-        # 重なりの厚みだけ動かしても離れない形（斜めの面など）では、少しずつ延ばす
+-        for scale in (1.0, 1.5, 2.5, 4.0):
+-            delta = direction * (ext * scale)
+-            moved = ms.copy()
+-            moved.translate(delta)
+-            if moved.common(other).Volume <= tol:
+-                _move_global(mover, delta)
+-                return translate("DesignCheck", "Moved {0} by {1:.2f} mm").format(mover.Label, delta.Length)
+-    raise ValueError(translate("DesignCheck", "Could not find a short move that separates them"))
++    """重なった 2 つのうち小さい方（動かせる方）を、重なりが無くなるいちばん短い向きへ動かす（suggest_fix
++    の動き: 軸の向きのほか、重なりの面の向き・主軸も試し、離れたところで触れたまま止める）"""
++    move = issue_fix(doc, issue)
++    if move is None:
++        raise ValueError(translate("DesignCheck", "Could not find a short move that separates them"))
++    for n in move["names"]:
++        _move_global(doc.getObject(n), App.Vector(*move["vector"]))
++    return translate("DesignCheck", "Moved {0} by {1:.2f} mm").format(", ".join(move["parts"]), move["distance"])
+ 
+ 
+ def _fix_delete_view(doc, issue):
+@@ -2240,10 +2792,16 @@ def screw_hint(obj):
+     """Whether obj is a screw or bolt by what it says of itself: its nominal diameter from the
+     fastener data (the parts shelf, the Fasteners workbench), 0.0 when its label or its type in the
+     parts list says screw or bolt without a size, None when nothing says so"""
++    return screw_source(obj)[0]
++
++
++def screw_source(obj):
++    """(screw_hint, what says so): "fastener" (the fastener tool's data), "shelf" (the parts shelf),
++    "fasteners" (the Fasteners workbench), "label" (its label or type), or (None, None)"""
+     import re
+ 
+     if obj is None:
+-        return None
++        return None, None
+     try:
+         target = obj.getLinkedObject(True)
+     except Exception:
+@@ -2251,9 +2809,9 @@ def screw_hint(obj):
+     kind = str(getattr(target, "FastenerKind", "") or "")
+     if kind:  # the fastener tool's own data (Fastener.place): read first
+         if kind.endswith("nut") or kind.endswith("washer"):
+-            return None
++            return None, None
+         try:
+-            return float(getattr(target, "FastenerShankDiameter"))
++            return float(getattr(target, "FastenerShankDiameter")), "fastener"
+         except Exception:
+             pass
+     try:
+@@ -2261,7 +2819,7 @@ def screw_hint(obj):
+ 
+         info = PartsShelf.thread_engagement(obj)
+         if info is not None and getattr(target, "FastenerKind", "") != "nut":
+-            return float(info[0])
++            return float(info[0]), "shelf"
+     except Exception:
+         pass
+     proxy = getattr(target, "Proxy", None)
+@@ -2269,7 +2827,7 @@ def screw_hint(obj):
+     if kind.startswith("FS") and "Nut" not in kind and "Washer" not in kind:
+         m = re.match(r"\s*M(\d+(?:\.\d+)?)", str(getattr(target, "diameter", "") or getattr(target, "Diameter", "")))
+         if m:
+-            return float(m.group(1))
++            return float(m.group(1)), "fasteners"
+     texts = [getattr(obj, "Label", ""), getattr(target, "Label", "")]
+     for p in _TYPE_PROPS:
+         try:
+@@ -2280,10 +2838,115 @@ def screw_hint(obj):
+             texts.append(v)
+     if any(re.search(_SCREW_WORDS, t or "") for t in texts) and not re.search(r"(?i)(nut|ナット|washer|座金|ワッシャ)",
+                                                                              " ".join(texts)):  # fmt: skip
+-        return 0.0
++        return 0.0, "label"
++    return None, None
++
++
++# the coarse pitch of the metric threads (JIS B 0205): two turns of it hold a screw
++COARSE_PITCH = {1.6: 0.35, 2.0: 0.4, 2.5: 0.45, 3.0: 0.5, 4.0: 0.7, 5.0: 0.8, 6.0: 1.0, 8.0: 1.25, 10.0: 1.5,
++                12.0: 1.75, 16.0: 2.0, 20.0: 2.5, 24.0: 3.0}  # fmt: skip
++
++
++def _metric_size(d, slack=0.06):
++    """The metric size a diameter is drawn at (M5 for 5.0 or 4.95), or None"""
++    for m in COARSE_PITCH:
++        if abs(d - m) <= slack:
++            return m
+     return None
+ 
+ 
++def shank_from_shape(shape, d=None):
++    """The shank of a screw told by its shape: the longest round face around material (a shank)
++    whose axis goes through the middle of a head at one of its ends (material wider than the shank
++    by a fifth, centred on it), its coaxial pieces of the same diameter put together. d: the
++    nominal diameter if known (the shank must be drawn at it). Returns ((start at the head's end,
++    axis towards the tip, length, diameter), None) or (None, why not)"""
++    solids = shape.Solids
++    if len(solids) != 1:
++        return None, "%d solids, not one" % len(solids)
++    solid = solids[0]
++    groups = []  # [radius, axis, a point on it, [(t0, t1)], face]
++    for f, cyl, shaft in _round_faces(solid):
++        if not shaft:
++            continue
++        r = cyl.Radius
++        if d and abs(2 * r - d) > 0.05 * d + 0.05:
++            continue
++        axis = _unit(cyl.Axis)
++        if axis is None:
++            continue
++        span = _axial_range(f, axis)
++        for g in groups:
++            off = cyl.Center - g[2]
++            if abs(g[0] - r) < 1e-4 and abs(abs(g[1].dot(axis)) - 1) < 1e-6 \
++                    and (off - g[1] * off.dot(g[1])).Length < 1e-3:  # fmt: skip
++                g[3].append(_axial_range(f, g[1]))
++                break
++        else:
++            groups.append([r, axis, App.Vector(cyl.Center), [span], cyl])
++    found = []
++    for r, axis, point, spans, cyl in groups:
++        # the longest run of the pieces end to end
++        runs = []
++        for lo, hi in sorted(spans):
++            if runs and lo <= runs[-1][1] + 1e-4:
++                runs[-1][1] = max(runs[-1][1], hi)
++            else:
++                runs.append([lo, hi])
++        t0, t1 = max(runs, key=lambda x: x[1] - x[0])
++        end = _head_end(solid, cyl, axis, t0, t1)
++        if end is None:
++            continue
++        found.append((t1 - t0, r, axis, point, t0, t1, end))
++    if not found:
++        return None, "no round shank with a head on its axis"
++    found.sort(key=lambda x: -x[0])
++    if len(found) > 1 and found[1][0] > 0.8 * found[0][0] and abs(abs(found[1][2].dot(found[0][2])) - 1) > 1e-6:
++        return None, "two shanks on different axes"
++    length, r, axis, point, t0, t1, end = found[0]
++    head_t, tip_t = (t1, t0) if end == 1 else (t0, t1)
++    direction = axis if tip_t > head_t else -axis
++    start = point + axis * (head_t - axis.dot(point))
++    return (tuple(start), tuple(direction), length, 2 * r), None
++
++
++def _head_end(solid, shank, axis, t0, t1):
++    """Which end of the shank (0 at t0, 1 at t1) has a head: material wider than the shank by a
++    fifth beyond that end only, with its centre on the shank's axis (a slice of the solid beyond
++    the end, its centre of mass). None: no head, heads at both ends, or one off the axis"""
++    import Part as _Part
++
++    r = shank.Radius
++    c = shank.Center
++    ends = set()
++    for v in solid.Vertexes:
++        dv = v.Point - c
++        t = axis.dot(v.Point)
++        radial = (dv - axis * dv.dot(axis)).Length
++        if radial >= 1.2 * r:
++            if t >= t1 - 1e-3:
++                ends.add(1)
++            elif t <= t0 + 1e-3:
++                ends.add(0)
++    if len(ends) != 1:
++        return None
++    end = ends.pop()
++    size = solid.BoundBox.DiagonalLength
++    base = c + axis * ((t1 if end == 1 else t0) - axis.dot(c))
++    way = axis if end == 1 else -axis
++    try:
++        head = solid.common(_Part.makeCylinder(size, size, base, way))
++        middle = _solids_center(head)
++    except Exception:
++        return None
++    if head.Volume <= 1e-9:
++        return None
++    dm = middle - base
++    if (dm - way * dm.dot(way)).Length > 0.1 * r:
++        return None  # off the axis: a flange at the side, a lever
++    return end
++
++
+ def fastener_shank(obj):
+     """The shank of a screw placed by the fastener tool (Fastener.place), from its data on the
+     original (FastenerShankStart, FastenerShankAxis, FastenerShankLength, FastenerShankDiameter, in
+@@ -2518,7 +3181,7 @@ def suggest_region(doc, issue):
+ 
+ 
+ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0, step=5.0, carry=None,
+-          **options):  # fmt: skip
++          video=None, video_size=(800, 600), view="iso", **options):  # fmt: skip
+     """Turn the parts `moving` (labels or names, * and ?; a group or App::Part takes its parts)
+     about `axis` ((point), (direction)) from `start` to `end` degrees by `step`, and check at each
+     angle whether they overlap the other parts (a bar turning 0-80 deg; asked from a gate's
+@@ -2526,8 +3189,10 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+     carry={"from": [parts], "inside": [parts], "margin": mm}: the solids of the parts `from` (a
+     compound of all the bolts) whose centre is in the box of the parts `inside` (default: the
+     moving parts), grown by `margin`, move too (the bolts of the hub); the others stay.
++    video: a .mp4 / .gif (or a folder of PNG frames) drawn at each angle, the overlaps red
++    (RenderFrames, as sweep_linear).
+     Returns {"angles": [...], "moving": [labels], "carried": ["label[k]"], "hits": [{"angle",
+-    "a", "b", "volume", "center"}], "first": angle or None}"""
++    "a", "b", "volume", "center"}], "first": angle or None, "video": file written or None}"""
+     import fnmatch
+ 
+     doc = doc or App.ActiveDocument
+@@ -2599,27 +3264,54 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+     wanted = {(m, f) for m in movers for f in fixed
+               if not (one[m] & one[f]) and not allowed(m.split("#")[0], f.split("#")[0])}  # fmt: skip
+     hits = []
+-    for angle in angles:
+-        turn = App.Placement(App.Vector(), App.Rotation(direction, angle), point)
+-        now = dict(shapes)
+-        for m in movers:
+-            moved = shapes[m].copy()
+-            moved.Placement = turn.multiply(shapes[m].Placement)
+-            now[m] = moved
+-        near = {(m, f) for m, f in wanted if now[m].BoundBox.intersect(now[f].BoundBox)}
+-        if not near:
+-            continue
+-        got = _measure_overlaps(list(now.items()), near, opt)
+-        for (m, f), res in sorted(got.items()):
+-            if res is None:
+-                res = _common_volume(now[m], now[f])
+-            volume, center = res
+-            if volume is None or volume > opt["interference_mm3"]:
+-                hits.append({"angle": angle, "a": label(m), "b": label(f),
+-                             "names": [m, f], "volume": volume,
+-                             "center": list(center) if center is not None else None})  # fmt: skip
++    frames = None
++    if video:
++        import RenderFrames
++
++        boxes = [s.BoundBox for s in shapes.values()]
++        for angle in angles:
++            turn = App.Placement(App.Vector(), App.Rotation(direction, angle), point)
++            for m in movers:
++                moved = shapes[m].copy()
++                moved.Placement = turn.multiply(shapes[m].Placement)
++                boxes.append(moved.BoundBox)
++        frames = RenderFrames.Frames(video, fps=max(2, min(12, len(angles) // 2 or 2)), size=video_size, view=view,
++                                     region=RenderFrames.region_of(boxes))  # fmt: skip
++        colors = RenderFrames.colors_of(doc)
++    try:
++        for angle in angles:
++            turn = App.Placement(App.Vector(), App.Rotation(direction, angle), point)
++            now = dict(shapes)
++            for m in movers:
++                moved = shapes[m].copy()
++                moved.Placement = turn.multiply(shapes[m].Placement)
++                now[m] = moved
++            near = {(m, f) for m, f in wanted if now[m].BoundBox.intersect(now[f].BoundBox)}
++            got = _measure_overlaps(list(now.items()), near, opt) if near else {}
++            red = []
++            for (m, f), res in sorted(got.items()):
++                if res is None:
++                    res = _common_volume(now[m], now[f])
++                volume, center = res
++                if volume is None or volume > opt["interference_mm3"]:
++                    hits.append({"angle": angle, "a": label(m), "b": label(f),
++                                 "names": [m, f], "volume": volume,
++                                 "center": list(center) if center is not None else None})  # fmt: skip
++                    if frames is not None:
++                        try:
++                            red.append(now[m].common(now[f]))
++                        except Exception:
++                            pass
++            if frames is not None:
++                frames.draw(RenderFrames.scene(doc, now, colors), highlight=red,
++                            caption="%g deg%s" % (angle, "  overlap" if red else ""))  # fmt: skip
++        written = frames.close() if frames is not None else None
++    except Exception:
++        if frames is not None:
++            frames.__exit__(Exception, None, None)
++        raise
+     return {"angles": angles, "moving": [label(m) for m in movers if "#" not in m], "carried": carried,
+-            "hits": hits, "first": hits[0]["angle"] if hits else None}  # fmt: skip
++            "hits": hits, "first": hits[0]["angle"] if hits else None, "video": written}  # fmt: skip
+ 
+ 
+ def sweep_joint(joint, start=0.0, end=360.0, step=10.0, progress=None, **options):
+@@ -2682,6 +3374,289 @@ def sweep_joint(joint, start=0.0, end=360.0, step=10.0, progress=None, **options
+             "first": moving[0]["angle"] if moving else None, "stopped": stopped}  # fmt: skip
+ 
+ 
++def parse_direction(text):
++    """+X, -y, z or "dx,dy,dz" -> a unit App.Vector (ValueError for anything else)"""
++    t = str(text).strip()
++    axes = {"X": (1, 0, 0), "Y": (0, 1, 0), "Z": (0, 0, 1)}
++    if t and t.lstrip("+-").upper() in axes:
++        v = App.Vector(*axes[t.lstrip("+-").upper()])
++        return -v if t.startswith("-") else v
++    try:
++        nums = [float(x) for x in t.replace(" ", ",").split(",") if x]
++    except ValueError:
++        nums = []
++    if len(nums) != 3 or _unit(App.Vector(*nums)) is None:
++        raise ValueError("a direction is +X, -Y, Z or dx,dy,dz (not '%s')" % text)
++    return _unit(App.Vector(*nums))
++
++
++def parse_sweep_linear(text):
++    """--sweep-linear "Idler:+X:0:4[:steps]" (the parts: labels or names, * and ?, several with
++    commas) -> {"moving", "direction", "from", "to", "steps"}"""
++    parts_ = str(text or "").split(":")
++    if len(parts_) not in (4, 5) or not parts_[0].strip():
++        raise ValueError("--sweep-linear: give parts:direction:from:to[:steps], e.g. \"Idler:+X:0:4\" or "
++                         "\"Motor*:1,0,0:0:4:20\" (not '%s')" % text)  # fmt: skip
++    try:
++        start, end = float(parts_[2]), float(parts_[3])
++        steps = int(parts_[4]) if len(parts_) == 5 else 20
++    except ValueError:
++        raise ValueError("--sweep-linear: from, to (mm) and steps are numbers: '%s'" % text) from None
++    try:
++        d = parse_direction(parts_[1])
++    except ValueError as e:
++        raise ValueError("--sweep-linear: %s" % e) from None
++    return {"moving": [p.strip() for p in parts_[0].split(",") if p.strip()], "direction": [d.x, d.y, d.z],
++            "from": start, "to": end, "steps": steps}  # fmt: skip
++
++
++def _sweep_movers(doc, shapes, moving, what="sweep"):
++    import fnmatch
++
++    def names(n):
++        o = doc.getObject(n)
++        return {o.Name, o.Label} | {u.Label for u in o.InListRecursive} | {u.Name for u in o.InListRecursive}
++
++    movers = sorted(n for n in shapes if any(fnmatch.fnmatchcase(x, p) for p in moving for x in names(n)))
++    if not movers:
++        raise ValueError("%s: no visible solid part matches %s" % (what, ", ".join(moving)))
++    return movers
++
++
++def clean_ranges(positions, clean, refine=None, precision=0.01):
++    """The runs of clean positions as [[from, to]]; refine(t) -> clean? moves each end between a
++    clean and an unclean position to within `precision` (bisection)"""
++    runs = []
++    for k, (t, ok) in enumerate(zip(positions, clean)):
++        if not ok:
++            continue
++        if runs and runs[-1][2] == k - 1:
++            runs[-1][1], runs[-1][2] = t, k
++        else:
++            runs.append([t, t, k, k])
++    out = []
++    for lo, hi, k_hi, k_lo in runs:
++        if refine is not None:
++            if k_lo > 0:
++                bad, good = positions[k_lo - 1], lo
++                while abs(good - bad) > precision:
++                    mid = (good + bad) / 2
++                    if refine(mid):
++                        good = mid
++                    else:
++                        bad = mid
++                lo = good
++            if k_hi < len(positions) - 1:
++                good, bad = hi, positions[k_hi + 1]
++                while abs(good - bad) > precision:
++                    mid = (good + bad) / 2
++                    if refine(mid):
++                        good = mid
++                    else:
++                        bad = mid
++                hi = good
++        out.append([round(lo, 4) + 0.0, round(hi, 4) + 0.0])
++    return out
++
++
++def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, steps=20, video=None,
++                 video_size=(800, 600), view="iso", progress=None, **options):  # fmt: skip
++    """Move the parts `moving` (labels or names, * and ?; a group or App::Part takes its parts)
++    along `direction` from `start` to `end` mm (a belt idler's shaft pulled along its slot, a motor
++    plate on slotted holes), at `steps` steps and both ends, and check at each position: the
++    overlaps of the moving parts with the others (the thread of a screw in its hole and the
++    regions allowed not counted, as in the check; pairs allowed to overlap and one items left
++    out) and what touches nothing (the moving parts as one, and the parts held only by them,
++    closer than contact_tolerance, 0.1 mm). The ends of the clean ranges are found to 0.01 mm.
++    The document is not changed.
++    video: a .mp4 / .gif (or a folder for PNG frames) drawn at each step, the overlaps red
++    (RenderFrames). progress(i, n, position) is called before each step; returning True stops.
++    Returns {"direction", "from", "to", "positions", "moving": [labels], "at": [{"position",
++    "overlaps": [{"a", "b", "names", "volume"}], "floating": [labels], "clean"}], "hits": [overlaps
++    with their "position"], "floating_at": [positions], "clean": [[from, to]], "first": position
++    of the first overlap or None, "video": file written or None, "lines": [text]}"""
++    doc = doc or App.ActiveDocument
++    opt = dict(DEFAULTS, **options)
++    tol = opt["interference_mm3"]
++    ctol = float(opt.get("contact_tolerance", CONTACT_TOLERANCE))
++    if not moving:
++        raise ValueError("sweep_linear: name the parts that move")
++    if isinstance(moving, str):
++        moving = [moving]
++    d = _unit(App.Vector(*direction)) if not isinstance(direction, str) else parse_direction(direction)
++    if d is None:
++        raise ValueError("sweep_linear: the direction has no length")
++    steps = int(steps)
++    if steps < 1:
++        raise ValueError("sweep_linear: steps must be 1 or more")
++    shapes = {n: sh for n, sh in parts(doc).items() if sh.Solids}
++    movers = _sweep_movers(doc, shapes, moving, "sweep_linear")
++    fixed = [n for n in shapes if n not in movers]
++    allowed = _pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
++    in_regions = _region_rule(doc, opt.get("ignore_regions"), opt.get("no_ignore"))
++    one = {n: one_items(doc.getObject(n)) for n in shapes}
++    start, end = float(start), float(end)
++    positions = [start + (end - start) * k / steps for k in range(steps + 1)]
++    # the box the movers sweep: only the fixed parts near it are measured
++    swept = App.BoundBox()
++    for t in (start, end):
++        for m in movers:
++            bb = App.BoundBox(shapes[m].BoundBox)
++            bb.move(d * t)
++            swept.add(bb)
++    near = [f for f in fixed if _grown(swept, ctol).intersect(shapes[f].BoundBox)]
++    prep = {n: _Prepared(shapes[n]) for n in near}
++    # the fixed parts near the movers held by no other fixed part: they may come to touch nothing
++    # as the movers go (a belt on its idler)
++    at_risk = []
++    for f in near:
++        held = False
++        for g in fixed:
++            if g == f or _box_gap(shapes[f].BoundBox, shapes[g].BoundBox) > ctol:
++                continue
++            if one[f] & one[g] or allowed(f, g) or _in_contact(_prepared(shapes[f]), _prepared(shapes[g]), ctol):
++                held = True
++                break
++        if not held:
++            at_risk.append(f)
++    label = {n: doc.getObject(n).Label for n in shapes}
++
++    def state(t, keep_shapes=False):
++        delta = d * t
++        moved = {}
++        for m in movers:
++            s = shapes[m].copy()
++            s.translate(delta)
++            moved[m] = s
++        overlaps, clash = [], []
++        for m in movers:
++            for f in near:
++                if one[m] & one[f] or allowed(m, f) or not moved[m].BoundBox.intersect(shapes[f].BoundBox):
++                    continue
++                v, _ = _common_volume(moved[m], shapes[f])
++                if v is not None and v > tol:
++                    det = _overlap_detail(moved[m], shapes[f], in_regions(m, f),
++                                          (_hint_pair(doc, m, delta), _hint_pair(doc, f)))  # fmt: skip
++                    if det is not None:
++                        v = det["volume"]
++                        if keep_shapes:
++                            clash += det["pieces"]
++                    elif keep_shapes:
++                        try:
++                            clash.append(moved[m].common(shapes[f]))
++                        except Exception:
++                            pass
++                if v is None or v > tol:
++                    overlaps.append({"a": label[m], "b": label[f], "names": [m, f],
++                                     "volume": None if v is None else round(v, 3)})  # fmt: skip
++        mp = {m: _Prepared(moved[m]) for m in movers}
++
++        def touches(m_or_group, others):
++            for m in m_or_group:
++                for f in others:
++                    if f in m_or_group or _box_gap(mp[m].BoundBox if m in mp else shapes[m].BoundBox,
++                                                    mp[f].BoundBox if f in mp else shapes[f].BoundBox) > ctol:
++                        continue
++                    a = mp[m] if m in mp else prep.get(m) or _prepared(shapes[m])
++                    b = mp[f] if f in mp else prep.get(f) or _prepared(shapes[f])
++                    if one[m] & one[f] or allowed(m, f) or _in_contact(a, b, ctol):
++                        return True
++            return False
++
++        floating = []
++        if not touches(movers, near):
++            floating += [label[m] for m in movers]
++        for f in at_risk:
++            if not touches([f], movers):
++                floating.append(label[f])
++        out = {"position": round(t, 4) + 0.0, "overlaps": overlaps, "floating": sorted(floating),
++               "clean": not overlaps and not floating}  # fmt: skip
++        if keep_shapes:
++            out["_shapes"] = moved
++            out["_clash"] = clash
++        return out
++
++    frames = None
++    if video:
++        import RenderFrames
++
++        boxes = [shapes[f].BoundBox for f in fixed]
++        for t in (start, end):
++            for m in movers:
++                bb = App.BoundBox(shapes[m].BoundBox)
++                bb.move(d * t)
++                boxes.append(bb)
++        frames = RenderFrames.Frames(video, fps=max(2, min(12, steps // 2 or 2)), size=video_size, view=view,
++                                     region=RenderFrames.region_of(boxes))  # fmt: skip
++        colors = RenderFrames.colors_of(doc)
++    rows, stopped = [], False
++    try:
++        for k, t in enumerate(positions):
++            if progress is not None and progress(k, len(positions), t):
++                stopped = True
++                break
++            row = state(t, keep_shapes=frames is not None)
++            if frames is not None:
++                now = dict(shapes)
++                now.update(row["_shapes"])
++                frames.draw(RenderFrames.scene(doc, now, colors), highlight=row["_clash"],
++                            caption="%s %s mm%s" % (direction_text(d), mm_text(t) if t >= 0 else "-" + mm_text(t),
++                                                    "  overlap" if row["overlaps"] else ""))  # fmt: skip
++            row.pop("_shapes", None)
++            row.pop("_clash", None)
++            rows.append(row)
++        written = frames.close() if frames is not None else None
++    except Exception:
++        if frames is not None:
++            frames.__exit__(Exception, None, None)
++        raise
++    done = positions[:len(rows)]
++    ranges = clean_ranges(done, [r["clean"] for r in rows], refine=lambda t: state(t)["clean"],
++                          precision=max(1e-3, min(0.01, abs(end - start) / 1000)))  # fmt: skip
++    hits = [dict(o, position=r["position"]) for r in rows for o in r["overlaps"]]
++    result = {"direction": [round(c, 6) + 0.0 for c in d], "from": start, "to": end, "steps": steps,
++              "positions": [round(t, 4) + 0.0 for t in done], "moving": [label[m] for m in movers],
++              "at": rows, "hits": hits, "floating_at": [r["position"] for r in rows if r["floating"]],
++              "clean": ranges, "first": hits[0]["position"] if hits else None, "video": written,
++              "stopped": stopped}  # fmt: skip
++    result["lines"] = sweep_linear_lines(result)
++    return result
++
++
++def sweep_linear_lines(r):
++    """The linear sweep in lines (the language of the user): the clean ranges, where it overlaps
++    and floats"""
++    def mm(v):
++        t = "%.2f" % v
++        return t[:-1] if t.endswith("0") else t
++
++    lines = [translate("DesignCheck", "{0} along {1}, {2} to {3} mm in {4} steps").format(
++        ", ".join(r["moving"]), direction_text(App.Vector(*r["direction"])), mm(r["from"]), mm(r["to"]), r["steps"])]
++
++    if r["clean"]:
++        for lo, hi in r["clean"]:
++            lines.append(translate("DesignCheck", "{0} to {1} mm: no overlap, nothing floating").format(mm(lo), mm(hi)))
++    else:
++        lines.append(translate("DesignCheck", "no position without an overlap or a part touching nothing"))
++    seen = {}
++    for row in r["at"]:
++        for o in row["overlaps"]:
++            seen.setdefault(("o", o["a"], o["b"]), []).append(row["position"])
++        for f in row["floating"]:
++            seen.setdefault(("f", f), []).append(row["position"])
++    for key, at in seen.items():
++        where = translate("DesignCheck", "{0} to {1} mm").format(mm(min(at)), mm(max(at)))
++        if key[0] == "o":
++            lines.append(translate("DesignCheck", "overlap {0} and {1} at {2} ({3} positions)").format(
++                key[1], key[2], where, len(at)))
++        else:
++            lines.append(translate("DesignCheck", "{0} touches nothing at {1} ({2} positions)").format(
++                key[1], where, len(at)))
++    if r.get("video"):
++        lines.append(translate("DesignCheck", "the motion drawn: {0}").format(r["video"]))
++    return lines
++
++
+ def interferences(doc=None, others=None, excluded=None, allowed=None, **options):
+     """Only the overlaps of the parts, as the design check finds them (the same measure from a
+     script): [{"a", "b" (labels), "names", "volume" (mm³; None: could not be checked),
+@@ -2697,6 +3672,14 @@ def interferences(doc=None, others=None, excluded=None, allowed=None, **options)
+     opt = dict(DEFAULTS, floating=others is not None, **options)
+     issues = []
+     check_interference(doc, issues, opt, parts(doc))
++    if opt.get("suggest_fixes"):
++        # the move that fixes each (suggest_fix), "fix" of each overlap
++        for i in issues:
++            _mark_ignored(doc, i, opt)
++        left = suggest_fixes(doc, [i for i in issues if not i.excluded], opt.get("fix_seconds", FIX_SECONDS),
++                             **options)  # fmt: skip
++        if isinstance(others, Issues):
++            others.fix_left = left
+     if allowed is not None:
+         allowed.extend(opt.get("allowed", []))
+     out = []
+@@ -2715,6 +3698,8 @@ def interferences(doc=None, others=None, excluded=None, allowed=None, **options)
+                 "bbox": None if i.bbox is None else [round(v, 3) for v in i.bbox], "pieces": i.pieces or None}
+         if i.allowed_volume:
+             item["allowed_volume"] = round(i.allowed_volume, 3)
++        if i.move is not None:
++            item["fix"] = _fix_dict(i.move)
+         out.append(item)
+     if others is not None:
+         others.sort(key=lambda i: ORDER[i.severity])
+@@ -2775,7 +3760,8 @@ def skipped_parts(doc):
+     return out
+ 
+ 
+-def interference_report(doc=None, ignore_pairs=None, others=None, no_ignore=False, ignore_regions=None):
++def interference_report(doc=None, ignore_pairs=None, others=None, no_ignore=False, ignore_regions=None,
++                        suggest_fixes=False):  # fmt: skip
+     """The overlaps of the parts as a dict, for the end of a script that builds a model:
+     {"count": overlaps, "interferences": [{"a", "b", "names", "volume", "center"}],
+     "checked": [labels], "skipped": [{"name", "label", "why"}], "allowed_pairs": [[a, b]],
+@@ -2785,13 +3771,16 @@ def interference_report(doc=None, ignore_pairs=None, others=None, no_ignore=Fals
+     ignore_pairs [(a, b)] as --ignore-pairs; the pairs kept in the document count too.
+     ignore_regions [{"a", "b", "region"}] as the "A, B | cylinder ..." lines of --ignore-pairs.
+     others: an Issues that gets the other rules of the check (see interferences).
+-    no_ignore: as if nothing were excluded (--no-ignore)"""
++    no_ignore: as if nothing were excluded (--no-ignore).
++    suggest_fixes: each overlap and floating part with the move that fixes it ("fix", suggest_fix)"""
+     doc = doc or App.ActiveDocument
+     options = {"ignore_pairs": list(ignore_pairs)} if ignore_pairs else {}
+     if ignore_regions:
+         options["ignore_regions"] = list(ignore_regions)
+     if no_ignore:
+         options["no_ignore"] = True
++    if suggest_fixes:
++        options["suggest_fixes"] = True
+     excluded, allowed = [], []
+     found = interferences(doc, others, excluded, allowed, **options)
+     hidden = hidden_totals(excluded)
+@@ -3124,6 +4113,8 @@ class Issues(list):
+     checks = ()
+     not_checked = ()
+     contact = None
++    merged = ()      # the parts whose old floating note was left out for the contact check's
++    fix_left = 0     # issues left without a suggested move for the time (suggest_fixes)
+ 
+ 
+ def run(doc=None, **options):
+@@ -3166,9 +4157,13 @@ def iter_run(doc=None, **options):
+         yield from iter_contact(doc, issues, opt, shapes)
+         checks.append({"check": "contact", "rules": CHECK_RULES["contact"],
+                        "seconds": round(time.perf_counter() - start, 3)})  # fmt: skip
++        issues, merged = merge_floating(issues)
++    else:
++        merged = []
+     for i in issues:
+         _mark_ignored(doc, i, opt)
+     kept = Issues(i for i in issues if not i.excluded)
++    kept.merged = [doc.getObject(n).Label for n in merged]
+     kept.excluded = sorted((i for i in issues if i.excluded), key=lambda i: ORDER[i.severity])
+     kept.ignored = len(kept.excluded)
+     kept.hidden = hidden_totals(kept.excluded)
+@@ -3177,10 +4172,29 @@ def iter_run(doc=None, **options):
+     kept.sort(key=lambda i: ORDER[i.severity])
+     kept.checks = checks
+     kept.not_checked = [{"rule": r, "why": why} for r, why in opt.get("not_checked", {}).items()]
+-    kept.contact = _contact_hidden(opt.get("contact"), kept.excluded)
++    # (contact=False asks for no contact check: the option and the report share the key)
++    report = opt.get("contact")
++    kept.contact = _contact_hidden(report if isinstance(report, dict) else None, kept.excluded)
++    if opt.get("suggest_fixes"):
++        yield Progress(0, 0, translate("DesignCheck", "Finding the moves that fix the overlaps and floats"))
++        kept.fix_left = suggest_fixes(doc, kept, opt.get("fix_seconds", FIX_SECONDS), **options)
+     yield kept
+ 
+ 
++def merge_floating(issues):
++    """The contact check and the old floating rule say the same part twice in 'all' (floating, a
++    note: touching within 0.001 mm; contact_floating, a warning): the old one is left out for the
++    parts the contact check reports (touching nothing, or in an island). -> (issues, [names left out])"""
++    reported = {n for i in issues if i.rule in ("contact_floating", "contact_island") for n in i.objects}
++    out, merged = [], []
++    for i in issues:
++        if i.rule == "floating" and set(i.objects) <= reported:
++            merged += i.objects
++            continue
++        out.append(i)
++    return out, merged
++
++
+ def summary(issues):
+     return {s: sum(1 for i in issues if i.severity == s) for s in (ERROR, WARNING, INFO)}
+ 
+@@ -3275,12 +4289,28 @@ def _read_json(path, option):
+         raise RuntimeError("%s: %s is not valid JSON: %s" % (option, path, e)) from None
+ 
+ 
+-def _run_sweep(doc, spec, options):
+-    """The sweep of --sweep's motion: (the "sweep" of the JSON, the hits that count)"""
+-    known = {"moving", "axis", "from", "to", "step", "carry", "joint"}
++def _run_sweep(doc, spec, options, video=None):
++    """The sweep of --sweep's motion (or --sweep-linear's): (the "sweep" of the JSON, the hits that
++    count). A "direction" moves the parts along it ("from", "to" in mm, "steps"); an "axis" turns
++    them; a "joint" turns an assembly's joint. video: --sweep-video"""
++    known = {"moving", "axis", "from", "to", "step", "carry", "joint", "direction", "steps"}
+     if set(spec) - known:
+         raise RuntimeError("--sweep: unknown keys %s (known: %s)" % (sorted(set(spec) - known), sorted(known)))
++    if spec.get("direction") is not None:
++        moving = spec.get("moving") or []
++        if isinstance(moving, str):
++            moving = [moving]
++        try:
++            d = spec["direction"]
++            d = parse_direction(d) if isinstance(d, str) else App.Vector(*d)
++            result = sweep_linear(doc, moving, (d.x, d.y, d.z), float(spec.get("from", 0)), float(spec.get("to", 4)),
++                                  int(spec.get("steps", 20)), video=video, **options)  # fmt: skip
++        except (ValueError, TypeError) as e:
++            raise RuntimeError("--sweep: %s" % e) from None
++        return result, result["hits"]
+     if spec.get("joint"):
++        if video:
++            raise RuntimeError("--sweep-video: a joint's sweep is not drawn here; --motion-video draws a joint's motion")
+         # an assembly's revolute joint turned, the parts moving as the joints and formulas say
+         name = spec["joint"]
+         joint = doc.getObject(name) or next((o for o in doc.Objects if o.Label == name), None)
+@@ -3296,7 +4326,7 @@ def _run_sweep(doc, spec, options):
+     if len(axis) != 6:
+         raise RuntimeError("--sweep: axis is [px, py, pz, dx, dy, dz] (a point and a direction)")
+     result = sweep(doc, moving, (axis[:3], axis[3:]), float(spec.get("from", 0)), float(spec.get("to", 90)),
+-                   float(spec.get("step", 5)), carry=spec.get("carry"), **options)  # fmt: skip
++                   float(spec.get("step", 5)), carry=spec.get("carry"), video=video, **options)  # fmt: skip
+     return result, result["hits"]
+ 
+ 
+@@ -3368,25 +4398,47 @@ def cli_main():
+         except ValueError as e:
+             raise RuntimeError(str(e) if str(e).startswith("--") else "--board: %s" % e) from None
+     spec = None
++    video = App.ConfigGet("DesignCheckSweepVideo")
++    if video and "sweep" not in what:
++        raise RuntimeError("--sweep-video: give the motion with --sweep motion.json or --sweep-linear")
+     if "sweep" in what:
+         spec_file = App.ConfigGet("DesignCheckSweep")
+-        if not spec_file:
+-            raise RuntimeError("--design-check sweep: give the motion with --sweep motion.json")
+-        spec = _read_json(spec_file, "--sweep")
++        linear = App.ConfigGet("DesignCheckSweepLinear")
++        if spec_file and linear:
++            raise RuntimeError("--sweep and --sweep-linear: give one motion")
++        if linear:
++            try:
++                spec = parse_sweep_linear(linear)
++            except ValueError as e:
++                raise RuntimeError(str(e)) from None
++        else:
++            if not spec_file:
++                raise RuntimeError("--design-check sweep: give the motion with --sweep motion.json or --sweep-linear "
++                                   "\"Idler:+X:0:4\"")  # fmt: skip
++            spec = _read_json(spec_file, "--sweep")
+         if not isinstance(spec, dict):
+             raise RuntimeError("--sweep: %s is not a JSON object {\"moving\": ..., \"axis\": ...}" % spec_file)
+     doc.recompute()
+ 
+     data, lines, checks = {}, [], []
++    fix_left = 0
++    said_sweep = []
+     data["no_ignore"] = no_ignore
+     data["ignored"] = []
+     errors = False
+     for name in what:
+         start = time.perf_counter()
+         if name == "sweep":
+-            result, hits = _run_sweep(doc, spec, options)
++            result, hits = _run_sweep(doc, spec, options, video or None)
+             data["sweep"] = result
+             lines.append("%d hits" % len(hits))
++            if "clean" in result:  # along a direction: the clean ranges, what overlaps and floats where
++                said_sweep = ["design-check: " + l for l in result["lines"]]
++                if strict and result["floating_at"]:
++                    errors = True
++            elif result.get("video"):
++                said_sweep = ["design-check: " + translate("DesignCheck", "the motion drawn: {0}").format(
++                    result["video"])]
+             checks.append({"check": "sweep", "rules": ["sweep"], "seconds": round(time.perf_counter() - start, 3)})
+             errors = errors or bool(hits)
+         elif name == "interference":
+@@ -3394,7 +4446,8 @@ def cli_main():
+             # 'all': floating was left out here though the checks list names it (trial report 2026-12, P3)
+             others = Issues()
+             rep = interference_report(doc, options.get("ignore_pairs"), others=others, no_ignore=no_ignore,
+-                                      ignore_regions=options.get("ignore_regions"))  # fmt: skip
++                                      ignore_regions=options.get("ignore_regions"), suggest_fixes=True)  # fmt: skip
++            fix_left += others.fix_left
+             data["ignored"] = rep["ignored"]
+             for k in ("hidden", "groups", "hidden_groups", "allowed", "allowed_regions"):
+                 data[k] = rep[k]
+@@ -3427,7 +4480,7 @@ def cli_main():
+         else:
+             issues = Issues()
+             shown, last = None, 0.0
+-            for r in iter_run(doc, **options):
++            for r in iter_run(doc, suggest_fixes=True, **options):
+                 if isinstance(r, Issues):
+                     issues = r
+                 elif progress and r.message != shown and time.monotonic() - last >= 1.0:
+@@ -3446,6 +4499,9 @@ def cli_main():
+                          "allowed": list(issues.allowed),
+                          "allowed_regions": allowed_regions(doc) + list(options.get("ignore_regions") or [])})  # fmt: skip
+             checks.extend(issues.checks)
++            fix_left += issues.fix_left
++            if issues.merged:
++                data["floating_merged"] = list(issues.merged)
+             hid = hidden_text(issues.hidden)
+             lines.append("%d errors, %d warnings, %d notes; %d overlaps%s" % (
+                 counts[ERROR], counts[WARNING], counts[INFO], len(found), " (%s)" % hid if hid else ""))
+@@ -3470,6 +4526,11 @@ def cli_main():
+                 "DesignCheck", "board: no box for {0} parts of unknown height: {1}").format(
+                 len(board.BoardMechSkipped), ", ".join(board.BoardMechSkipped)))  # fmt: skip
+         errors = errors or (strict and hc["off"] > 0)
++    if "contact" in data and "interference" in what:
++        # the old floating note of a part the contact check reports: said once (merge_floating)
++        data["issues"], merged = _merge_floating_dicts(data.get("issues") or [], data["contact"])
++        if merged:
++            data["floating_merged"] = merged
+     data["checks"] = checks
+     data["one_items"] = sorted(o.Label for o in one_item_containers(doc))
+     # what is excluded is said, never silent (a green OK hid excluded overlaps, 2026-12-09); it
+@@ -3499,7 +4560,10 @@ def cli_main():
+         "DesignCheck", "overlaps by pair of parts:"))]
+     said += ["design-check: " + l for l in groups_table(data.get("hidden_groups"), translate(
+         "DesignCheck", "hidden by exclusions, by pair of parts:"))]
++    said += said_sweep
+     said += ["design-check: " + l for l in contact_lines(data.get("contact"))]
++    said += ["design-check: " + l for l in fix_lines(list(data.get("interferences") or []) + list(data.get("issues") or []),
++                                                    fix_left)]  # fmt: skip
+     said += board_said
+     if previous is not None:
+         data["compare"] = dict(compare_reports(previous, data), previous=compare_file)
+@@ -3528,6 +4592,40 @@ def cli_main():
+         sys.exit(1)
+ 
+ 
++def _merge_floating_dicts(entries, contact):
++    """merge_floating on the issues of the JSON (--design-check interference,contact)"""
++    reported = {n for f in contact.get("floating", []) for n in f.get("names", [])} | \
++        {n for i in contact.get("islands", []) for n in i.get("names", [])}
++    labels = {f["part"] for f in contact.get("floating", [])} | {p for i in contact.get("islands", []) for p in i["parts"]}
++    out, merged = [], []
++    for e in entries:
++        if e.get("rule") != "floating":
++            out.append(e)
++            continue
++        keep = [o for o in e.get("objects", []) if o not in labels and o not in reported]
++        merged += [o for o in e.get("objects", []) if o not in keep]
++        if not keep:
++            continue
++        if "count" in e:
++            e = dict(e, objects=keep, count=len(keep))
++        out.append(e)
++    return out, merged
++
++
++def fix_lines(entries, left=0, most=20):
++    """The moves suggested for the issues of the JSON, a line each (the language of the user)"""
++    lines = []
++    fixes = [e["fix"] for e in entries if isinstance(e, dict) and e.get("fix")]
++    for f in fixes[:most]:
++        lines.append(translate("DesignCheck", "suggestion (not applied; check it): {0}").format(f["text"]))
++    if len(fixes) > most:
++        lines.append("... %d" % (len(fixes) - most))
++    if left:
++        lines.append(translate("DesignCheck", "{0} issues have no suggested move: the time for the suggestions "
++                               "({1:g} s) ran out").format(left, FIX_SECONDS))  # fmt: skip
++    return lines
++
++
+ def _make_parent(path):
+     """The folders above path made when missing, as --export-web did (trial report 2026-12, O1)"""
+     import PartViews
+diff --git a/src/Mod/Unified/RenderFrames.py b/src/Mod/Unified/RenderFrames.py
+new file mode 100644
+index 000000000..80359f7e8
+--- /dev/null
++++ b/src/Mod/Unified/RenderFrames.py
+@@ -0,0 +1,253 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Pictures of a motion made into a video: shared by the motions that are drawn step by step.
++
++The design check's sweeps (DesignCheck.sweep_linear and sweep, --sweep-video) draw a frame for
++each position, the overlaps of that position red as --render --highlight-interference draws them;
++the assembly sequence can draw its steps with the same frames.
++
++    with RenderFrames.Frames("out.mp4", fps=8, size=(800, 600), view="iso",
++                             region=RenderFrames.region_of(boxes)) as frames:
++        frames.draw(RenderFrames.scene(doc, shapes), highlight=[overlap shapes], caption="+X 1.20 mm")
++        ...
++    written = frames.written   # out.mp4 (ffmpeg), else out.gif (Pillow), or the folder of PNGs
++
++encode_video, gif, caption and font are also used alone (AssemblySequence draws its own frames).
++
++The output: a name ending in .mp4 is an MP4 made with ffmpeg (an animated GIF beside it when
++there is no ffmpeg), .gif an animated GIF (Pillow), anything else a folder that keeps the PNG
++frames (frame_0000.png ...). Every frame is drawn with one camera (`region`, the box of all the
++positions): fitted to each picture, the moving part stood still and the rest jumped.
++"""
++
++import os
++import shutil
++import tempfile
++
++import FreeCAD as App
++
++VIDEO_SUFFIXES = (".mp4", ".gif")
++DEFAULT_COLOR = (0.7, 0.7, 0.72)
++
++
++def is_video(path):
++    """Whether `path` names a video (.mp4, .gif); else it is a folder for the PNG frames"""
++    return str(path).lower().endswith(VIDEO_SUFFIXES)
++
++
++def region_of(boxes):
++    """The box (xmin, ymin, zmin, xmax, ymax, zmax) around App.BoundBox-es or shapes, or None"""
++    bb = App.BoundBox()
++    for b in boxes:
++        b = b if isinstance(b, App.BoundBox) else b.BoundBox
++        if b.isValid():
++            bb.add(b)
++    return (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax) if bb.isValid() else None
++
++
++def colors_of(doc):
++    """{object name: (r, g, b)} as the document shows its parts (the colours kept in the file
++    when there is no GUI)"""
++    import PartViews
++
++    out = {}
++    for e in PartViews.scene_entries(doc, group=False):
++        if e.obj is None:
++            continue
++        c = e.color or (e.view_colors[0] if e.view_colors else None)
++        if c is not None:
++            out.setdefault(e.obj.Name, tuple(c[:3]))
++    return out
++
++
++def scene(doc, shapes, colors=None):
++    """The items to draw for {name: shape} (a name "Name#k" is the k-th solid of Name): each in
++    its object's colour"""
++    if colors is None:
++        colors = colors_of(doc)
++    items = []
++    for n, s in shapes.items():
++        if s is None or s.isNull():
++            continue
++        base = n.split("#")[0]
++        o = doc.getObject(base)
++        items.append({"shape": s, "color": colors.get(base, DEFAULT_COLOR),
++                      "label": (o.Label if o is not None else base) + n[len(base):]})  # fmt: skip
++    return items
++
++
++def font(px):
++    """A Pillow font with kana and kanji (Noto CJK, Droid, Meiryo, MS Gothic, Hiragino), or None"""
++    try:
++        from PIL import ImageFont
++    except ImportError:
++        return None
++    for path in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
++                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
++                 "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
++                 "C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/msgothic.ttc",
++                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"):  # fmt: skip
++        if os.path.isfile(path):
++            try:
++                return ImageFont.truetype(path, px)
++            except Exception:
++                continue
++    return None
++
++
++def caption(path, text, ascii_fallback=False):
++    """`text` written in the top left corner of the picture (Pillow and a font with kana). Without
++    such a font: nothing, or with ascii_fallback Pillow's own font (ASCII only). Returns whether
++    it was written"""
++    try:
++        from PIL import Image, ImageDraw
++    except ImportError:
++        return False
++    img = Image.open(path).convert("RGB")
++    f = font(max(12, img.height // 24))
++    if f is None and not (ascii_fallback and text.isascii()):
++        return False
++    draw = ImageDraw.Draw(img)
++    if f is None:
++        draw.rectangle((0, 0, 8 + 7 * len(text), 20), fill=(255, 255, 255))
++        draw.text((4, 4), text, fill=(30, 30, 40))
++    else:
++        draw.text((10, 8), text, fill=(30, 30, 40), font=f)
++    img.save(path)
++    return True
++
++
++def gif(pattern, count, out, fps):
++    """The frames pattern % 0..count-1 as an animated GIF (Pillow; 128 colours). False without
++    Pillow or frames"""
++    try:
++        from PIL import Image
++    except ImportError:
++        return False
++    pictures = [Image.open(pattern % i).convert("RGB") for i in range(count)]
++    if not pictures:
++        return False
++    pictures = [p.convert("P", palette=Image.ADAPTIVE, colors=128) for p in pictures]
++    pictures[0].save(out, save_all=True, append_images=pictures[1:], duration=int(1000 / fps), loop=0,
++                     optimize=True)  # fmt: skip
++    return True
++
++
++def encode_video(pattern, count, out, fps=12, gif_if_smaller=True):
++    """The frames pattern % 0..count-1 made into `out`. MP4 with ffmpeg (the one of this FreeCAD,
++    else the PATH), and a GIF beside it kept only when smaller; no ffmpeg (or out ends in .gif):
++    a GIF with Pillow. Returns {"video", "gif", "encoder", "note"} (from AssemblySequence)"""
++    import subprocess
++
++    import MotionVideo
++
++    info = {"video": None, "gif": None, "encoder": None, "note": None}
++    want_gif_only = out.lower().endswith(".gif")
++    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++    if not want_gif_only:
++        exe = MotionVideo.ffmpeg()
++        enc = MotionVideo._encoder(exe) if exe else None
++        if enc:
++            cmd = [exe, "-hide_banner", "-loglevel", "error", "-y", "-framerate", str(fps), "-i", pattern,
++                   "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:color=white,format=yuv420p", "-c:v", enc]  # fmt: skip
++            if enc == "libx264":
++                cmd += ["-crf", "22"]
++            elif enc in ("libopenh264", "mpeg4"):
++                cmd += ["-b:v", "2M"]
++            cmd += ["-movflags", "+faststart", out]
++            proc = subprocess.run(cmd, capture_output=True, text=True)
++            if proc.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
++                info["video"] = out
++                info["encoder"] = "ffmpeg (%s)" % enc
++                if gif_if_smaller:
++                    g = os.path.splitext(out)[0] + ".gif"
++                    if gif(pattern, count, g, fps) and os.path.getsize(g) < os.path.getsize(out):
++                        info["gif"] = g
++                    elif os.path.isfile(g):
++                        os.remove(g)
++                return info
++            info["note"] = "ffmpeg で MP4 を作れなかった: %s" % proc.stderr.strip()[-200:]
++        else:
++            info["note"] = "ffmpeg が無い（この FreeCAD にも PATH にも）"
++        out = os.path.splitext(out)[0] + ".gif"
++    if gif(pattern, count, out, fps):
++        info["gif"] = out
++        info["encoder"] = "Pillow (GIF)"
++        if info["note"]:
++            info["note"] += "。代わりに GIF を Pillow で書いた: %s" % out
++    else:
++        info["note"] = (info["note"] + "。" if info["note"] else "") + "Pillow も無いので動画は作れなかった（コマの PNG だけ）"
++    return info
++
++
++class Frames:
++    """The frames of one video (see the module). draw() adds one; close() (or the end of the
++    with block) writes the video and removes the frames; .written is the file (or folder)"""
++
++    def __init__(self, out, fps=8, size=(800, 600), view="iso", region=None, **view_kw):
++        self.out = out
++        self.fps = fps
++        self.size = size
++        self.view = view
++        self.view_kw = dict(view_kw)
++        if region is not None:
++            self.view_kw["region"] = tuple(region)
++        self.count = 0
++        self.written = None
++        self.info = {}
++        if is_video(out):
++            self.dir = tempfile.mkdtemp(prefix="frames")
++            self.keep = False
++        else:
++            self.dir = out
++            os.makedirs(out, exist_ok=True)
++            self.keep = True
++        self.pattern = os.path.join(self.dir, "frame_%04d.png")
++
++    def path(self, i=None):
++        return self.pattern % (self.count if i is None else i)
++
++    def draw(self, items, highlight=None, caption=None):  # noqa: F811 (caption: the text)
++        """Draw the next frame: items as PartViews.render takes them (a document, objects,
++        shapes, {"shape", "color"}), the shapes `highlight` red and seen through the faded parts
++        (None or []: the parts as they are). Returns the picture's path"""
++        import PartViews
++
++        path = self.path()
++        PartViews.render(items, path, view=self.view, size="%dx%d" % tuple(self.size),
++                         highlight=list(highlight) if highlight else None, **self.view_kw)  # fmt: skip
++        if caption:
++            globals()["caption"](path, caption, ascii_fallback=True)
++        self.count += 1
++        return path
++
++    def add_picture(self, picture):
++        """A picture drawn elsewhere as the next frame"""
++        path = self.path()
++        shutil.copyfile(picture, path)
++        self.count += 1
++        return path
++
++    def close(self):
++        """Write the video (MotionVideo.encode: ffmpeg, else Pillow's GIF) or keep the folder"""
++        if self.written is not None:
++            return self.written
++        if self.keep:
++            self.written = self.dir
++            return self.written
++        try:
++            if self.count:
++                self.info = encode_video(self.pattern, self.count, self.out, self.fps, gif_if_smaller=False)
++                self.written = self.info["video"] or self.info["gif"]
++        finally:
++            shutil.rmtree(self.dir, ignore_errors=True)
++        return self.written
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, kind, value, tb):
++        if kind is None:
++            self.close()
++        elif not self.keep:
++            shutil.rmtree(self.dir, ignore_errors=True)
++        return False
+-- 
+2.43.0
+

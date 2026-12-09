@@ -1,0 +1,446 @@
+From 88261398b0f200a0a9ca1bf1521a042dbe58ead0 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:57:54 +0900
+Subject: [PATCH 847/866] Tests: the moves that fix, snap, screws by shape, the
+ merge of floating, the linear sweep
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+TestDesignCheck: an overlap and a float fixed by their moves and gone when
+checked again (one undo step each), a move that makes a new overlap said by
+recheck_moved, a slanted pin and a part that cannot move, the fixes in the
+JSON and on stderr; screws told by their label or shape with and without a
+female thread, and one not judged; the linear sweep's clean ranges, a float
+off the frame's end, PNG frames with the overlap red, a GIF, the command line.
+TestFieldReport: snap the shortest way, along a direction, out of an overlap,
+a belt onto its pulley, --snap saved. TestDesignCheckGui: 提案どおり動かす.
+
+Changed: the two tests that expected the old floating note in 'all'
+(test_interference_reports_floating_as_all_does and
+test_floating_needs_two_parts_and_the_floor_holds) now expect the part said
+once as contact_floating, its note merged ("floating_merged"); the second also
+keeps its check of the old rule with contact=False.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestDesignCheck.py    | 267 +++++++++++++++++++++++++-
+ src/Mod/Unified/TestDesignCheckGui.py |  39 ++++
+ src/Mod/Unified/TestFieldReport.py    |  61 ++++++
+ 3 files changed, 365 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 5fc27876e..3526bffb5 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -724,9 +724,16 @@ class DesignCheckTrialReportTest(unittest.TestCase):
+         box(d, "OnTop", 30, 0, 10)    # on Beside: held
+         d.recompute()
+         DesignCheck._PAIR_CACHE.clear()
+-        issues = DesignCheck.run(d)
++        # the old floating rule alone (contact=False): Up floats, the floor holds the others
++        issues = DesignCheck.run(d, contact=False)
+         self.assertEqual([i.objects for i in issues if i.rule == "floating"], [["Up"]])
+         self.assertEqual(list(issues.not_checked), [])
++        # with the contact check (the default): Up is said once, as contact_floating; its old
++        # floating note is merged into it (merge_floating), not said a second time
++        issues = DesignCheck.run(d)
++        self.assertEqual([i.objects for i in issues if i.rule == "floating"], [])
++        self.assertEqual([i.objects for i in issues if i.rule == "contact_floating"], [["Up"]])
++        self.assertEqual(list(issues.merged), ["Up"])
+ 
+     def test_the_checks_name_every_rule_once(self):
+         d = self.new("rules")
+@@ -1019,7 +1026,12 @@ class DesignCheckModesTest(unittest.TestCase):
+         self.assertIn("floating", data["checks"][0]["rules"])
+         code, full, log = design_check(self.path)
+         self.assertEqual(code, 0, log)
+-        self.assertEqual([i["objects"] for i in full["issues"] if i["rule"] == "floating"], [["Lamp"]])
++        # 'all' has the contact check too: Lamp is said once, as touching nothing (a warning, with
++        # its gap and the move that fixes it); the old floating note of the same part is left out
++        # and named in "floating_merged" (it was said twice before, 2026-12)
++        self.assertEqual([i["objects"] for i in full["issues"] if i["rule"] == "floating"], [])
++        self.assertEqual([i["objects"] for i in full["issues"] if i["rule"] == "contact_floating"], [["Lamp"]])
++        self.assertEqual(full["floating_merged"], ["Lamp"])
+         interference = next(c for c in full["checks"] if c["check"] == "interference")
+         self.assertEqual(interference["rules"], data["checks"][0]["rules"])
+ 
+@@ -1340,5 +1352,256 @@ class DesignCheckContactCommandLineTest(unittest.TestCase):
+             for w in words:
+                 self.assertIn(w, out)
+ 
++
++class DesignCheckFixMoveTest(unittest.TestCase):
++    """The move that fixes an overlap or a float, applied and checked again (a trial 2026-12 went
++    back and forth: fixing a float made an overlap, closing a box made 8 overlaps at once)"""
++
++    def setUp(self):
++        DesignCheck._PAIR_CACHE.clear()
++        self.doc = App.newDocument("dcfixmove")
++        self.doc.UndoMode = 1
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def issue(self, rule, issues=None):
++        issues = DesignCheck.run(self.doc, suggest_fixes=True) if issues is None else issues
++        found = [i for i in issues if i.rule == rule]
++        return found[0] if found else None
++
++    def test_an_overlap_and_a_float_fixed_by_their_moves(self):
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        box(self.doc, "Boss", 20, 20, 9.7, l=5, w=5, h=10)   # 0.3 mm into the base
++        box(self.doc, "Lamp", 60, 60, 10.4)                   # 0.4 mm above it
++        self.doc.recompute()
++        issues = DesignCheck.run(self.doc, suggest_fixes=True)
++        overlap = self.issue("interference", issues)
++        move = overlap.move
++        # the smaller part moves, up out of the base, until they just touch (no new float)
++        self.assertEqual((move["kind"], move["names"], move["direction"]), ("separate", ["Boss"], "+Z"))
++        self.assertAlmostEqual(move["distance"], 0.3, delta=2e-3)
++        self.assertIn("Boss +Z by 0.30 mm", move["text"])
++        self.assertTrue(move["suggestion"])
++        fix = overlap.as_dict(self.doc)["fix"]
++        self.assertEqual(fix["parts"], ["Boss"])
++        self.assertAlmostEqual(fix["vector"][2], 0.3, delta=2e-3)
++        float_ = self.issue("contact_floating", issues)
++        self.assertEqual((float_.move["kind"], float_.move["direction"], float_.move["other"]), ("touch", "-Z", "Base"))
++        self.assertAlmostEqual(float_.move["distance"], 0.4, places=4)
++        r = DesignCheck.apply_fix(overlap, self.doc)
++        self.assertTrue(r["resolved"], r)
++        self.assertEqual((r["new_overlaps"], r["new_floating"]), ([], []))
++        self.assertIn("Move as suggested", self.doc.UndoNames[0])
++        r = DesignCheck.apply_fix(float_, self.doc)
++        self.assertTrue(r["resolved"], r)
++        DesignCheck._PAIR_CACHE.clear()
++        issues = DesignCheck.run(self.doc)
++        self.assertEqual([(i.rule, i.objects) for i in issues], [])
++        self.doc.undo()  # one undo step takes a move back
++        self.assertAlmostEqual(self.doc.Lamp.Placement.Base.z, 10.4, places=6)
++
++    def test_what_the_move_makes_is_said(self):
++        # a clip 0.5 mm into the base with a cap on it: out of the base it goes into the cap
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        box(self.doc, "Clip", 40, 40, 9.5, l=20, w=20, h=10)
++        box(self.doc, "Cap", 30, 30, 19.5, l=40, w=40, h=2)
++        self.doc.recompute()
++        move = DesignCheck.suggest_fix(self.doc, "Clip", "Base")
++        self.assertEqual((move["names"], move["direction"]), (["Clip"], "+Z"))
++        r = DesignCheck.recheck_moved(self.doc, move["names"], App.Vector(*move["vector"]))
++        self.assertEqual([(o["a"], o["b"]) for o in r["new_overlaps"]], [("Cap", "Clip")])
++        self.assertTrue(any(l.startswith("New overlap: Cap and Clip") for l in r["lines"]), r["lines"])
++        self.assertAlmostEqual(self.doc.Clip.Placement.Base.z, 9.5)  # only measured
++        # the cap taken away: moving the clip out leaves nothing new, the base keeps it
++        self.doc.removeObject("Cap")
++        self.doc.recompute()
++        r = DesignCheck.apply_fix(dict(fix=DesignCheck.suggest_fix(self.doc, "Clip", "Base")), self.doc)
++        self.assertEqual((r["new_overlaps"], r["new_floating"]), ([], []))
++        self.assertEqual(DesignCheck.interferences(self.doc), [])
++
++    def test_a_slanted_pin_and_a_part_that_cannot_move(self):
++        base = box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        pin = self.doc.addObject("Part::Feature", "Pin")
++        pin.Shape = Part.makeCylinder(3, 20, App.Vector(50, 50, 5), App.Vector(1, 0, 1))
++        self.doc.recompute()
++        move = DesignCheck.suggest_fix(self.doc, pin, base)
++        self.assertEqual(move["names"], ["Pin"])
++        moved = pin.Shape.copy()
++        moved.translate(App.Vector(*move["vector"]))
++        self.assertLessEqual(moved.common(base.Shape).Volume, 1e-3)
++        # up out of the top face: its lowest edge is 2.88 mm high (a sliver under 0.001 mm³ is not
++        # an overlap, as in the check), shorter than along or across the pin (10 mm)
++        self.assertEqual(move["direction"], "+Z")
++        self.assertLess(move["distance"], 7.2)
++        self.assertLessEqual(moved.distToShape(base.Shape)[0], 1e-3)  # still touching
++        # its placement set by a formula: said, not moved
++        pin.setExpression("Placement.Base.x", "1 mm")
++        self.doc.recompute()
++        with self.assertRaises(ValueError) as e:
++            DesignCheck.apply_fix(dict(fix=move), self.doc)
++        self.assertIn("cannot be moved", str(e.exception))
++
++    def test_on_the_command_line(self):
++        tmp = tempfile.mkdtemp()
++        try:
++            box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++            box(self.doc, "Boss", 20, 20, 9.7, l=5, w=5, h=10)
++            box(self.doc, "Lamp", 60, 60, 10.4)
++            self.doc.recompute()
++            path = os.path.join(tmp, "m.FCStd")
++            self.doc.saveAs(path)
++            code, data, log = design_check(path)
++            fixes = {i["rule"]: i["fix"] for i in data["issues"] if i.get("fix")}
++            self.assertEqual(fixes["interference"]["parts"], ["Boss"])
++            self.assertEqual(fixes["contact_floating"]["direction"], "-Z")
++            self.assertIn("suggestion (not applied; check it): move Boss +Z by 0.30 mm and it comes clear of Base", log)
++            code, data, log = design_check(path, "interference")
++            self.assertEqual(data["interferences"][0]["fix"]["direction"], "+Z")
++        finally:
++            shutil.rmtree(tmp)
++
++
++class DesignCheckScrewShapeTest(unittest.TestCase):
++    """Screws in no thread, told by their shape when no fastener data says where the shank is: the
++    parts shelf, the Fasteners workbench, a label, or a part shaped as a screw (a trial's model
++    had few screws placed by the fastener tool)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("dcscrewshape")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def feat(self, name, shape):
++        o = self.doc.addObject("Part::Feature", name)
++        o.Shape = shape
++        return o
++
++    def screw(self, x, length=10):
++        V = App.Vector
++        return Part.makeCylinder(2.5, length, V(x, 0, 10 - length)).fuse(
++            Part.makeCylinder(4.25, 5, V(x, 0, 10))).removeSplitter()
++
++    def test_with_and_without_a_female_thread(self):
++        V = App.Vector
++        holes = [0, 30, 60]
++        plate = Part.makeBox(100, 20, 5, V(-10, -10, 5))
++        block = Part.makeBox(100, 20, 5, V(-10, -10, 0))
++        for x in holes:
++            plate = plate.cut(Part.makeCylinder(2.75, 5, V(x, 0, 5)))       # clearance holes
++        block = block.cut(Part.makeCylinder(2.1, 5, V(0, 0, 0)))             # a tap drill M5
++        block = block.cut(Part.makeCylinder(2.75, 5, V(30, 0, 0))).cut(Part.makeCylinder(2.75, 5, V(60, 0, 0)))
++        self.feat("Plate", plate)
++        self.feat("Block", block)
++        self.feat("Screw_tapped", self.screw(0))   # its label says screw: in the tapped hole
++        self.feat("Bolt_clear", self.screw(30))    # its label says bolt: clearance holes only
++        self.feat("Part_shaped", self.screw(60))   # nothing says so: told by its shape
++        self.feat("Screw_odd", Part.makeBox(3, 3, 3, V(80, 0, 10)))  # says screw, no shank: not judged
++        self.doc.recompute()
++        found = DesignCheck.contact_check(self.doc)
++        screws = {s["screw"]: s for s in found.contact["screws"]}
++        self.assertTrue(screws["Screw_tapped"]["ok"], screws)
++        self.assertEqual((screws["Screw_tapped"]["with"], screws["Screw_tapped"]["by"]), ("Block", "label"))
++        self.assertAlmostEqual(screws["Screw_tapped"]["engaged"], 5.0, places=3)
++        self.assertAlmostEqual(screws["Screw_tapped"]["need"], 1.6, places=3)  # two turns of M5's 0.8
++        self.assertFalse(screws["Bolt_clear"]["ok"])
++        self.assertEqual(screws["Part_shaped"]["by"], "shape")
++        self.assertFalse(screws["Part_shaped"]["ok"])
++        missing = sorted(i.objects[0] for i in found if i.rule == "thread_missing")
++        self.assertEqual(missing, ["Bolt_clear", "Part_shaped"])
++        self.assertEqual([u["part"] for u in found.contact["screws_unsure"]], ["Screw_odd"])
++        self.assertIn("1 screws not judged", DesignCheck.contact_summary(found.contact))
++
++    def test_the_shank_from_the_shape(self):
++        shank, why = DesignCheck.shank_from_shape(self.screw(0, 12))
++        start, axis, length, d = shank
++        self.assertEqual((round(length, 6), round(d, 6)), (12, 5))
++        self.assertEqual([round(c, 6) + 0.0 for c in axis], [0, 0, -1])  # from the head to the tip
++        self.assertAlmostEqual(start[2], 10)
++        # a sleeve (no head), a flange off the axis: not a screw
++        self.assertIsNone(DesignCheck.shank_from_shape(Part.makeCylinder(2.5, 10))[0])
++        lever = Part.makeCylinder(2.5, 10).fuse(Part.makeBox(20, 5, 3, App.Vector(0, -2.5, 10)))
++        self.assertIsNone(DesignCheck.shank_from_shape(lever)[0])
++
++
++class DesignCheckLinearSweepTest(unittest.TestCase):
++    """Parts moved along a slot (a belt idler pulled 0-4 mm, a motor plate on slotted holes): the
++    overlaps and floats at each position, the clean ranges, the motion drawn"""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.mkdtemp()
++        doc = App.newDocument("dclinear")
++        try:
++            box(doc, "Frame", 0, 0, 0, l=60, w=40, h=10)
++            box(doc, "Wall", 40, 0, 10, l=5, w=40, h=20)
++            box(doc, "Idler", 20, 10, 10)   # on the frame, 10 mm from the wall
++            doc.recompute()
++            cls.path = os.path.join(cls.tmp, "m.FCStd")
++            doc.saveAs(cls.path)
++        finally:
++            App.closeDocument(doc.Name)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.tmp)
++
++    def setUp(self):
++        self.doc = App.openDocument(self.path)
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_clean_ranges(self):
++        r = DesignCheck.sweep_linear(self.doc, ["Idler"], "+X", 0, 14, 7)
++        self.assertEqual(r["positions"], [0, 2, 4, 6, 8, 10, 12, 14])
++        self.assertEqual(len(r["clean"]), 1)
++        lo, hi = r["clean"][0]
++        self.assertEqual(lo, 0.0)
++        self.assertAlmostEqual(hi, 10.0, delta=0.011)  # found between 10 and 12 to 0.01 mm
++        self.assertEqual(sorted({h["position"] for h in r["hits"]}), [12, 14])
++        self.assertEqual({(h["a"], h["b"]) for h in r["hits"]}, {("Idler", "Wall")})
++        self.assertIn("0.0 to 10.0 mm: no overlap, nothing floating", r["lines"])
++        self.assertAlmostEqual(self.doc.Idler.Placement.Base.x, 20)  # the document is not changed
++        # backwards off the frame's end (x = 0): it floats after 30 mm
++        r = DesignCheck.sweep_linear(self.doc, ["Idler"], (-1, 0, 0), 0, 40, 8)
++        self.assertEqual(r["floating_at"], [35, 40])
++        self.assertAlmostEqual(r["clean"][0][1], 30.1, delta=0.011)  # touching: closer than 0.1 mm
++        self.assertTrue(any("Idler touches nothing at 35.0 to 40.0 mm" in l for l in r["lines"]), r["lines"])
++
++    def test_frames_and_a_small_video(self):
++        frames = os.path.join(self.tmp, "frames")
++        r = DesignCheck.sweep_linear(self.doc, ["Idler"], "+X", 0, 14, 2, video=frames, video_size=(160, 120))
++        self.assertEqual(sorted(os.listdir(frames)), ["frame_0000.png", "frame_0001.png", "frame_0002.png"])
++        from PIL import Image
++
++        # the last frame has the overlap red, the first none
++        def red(path):
++            img = Image.open(path).convert("RGB")
++            return sum(1 for p in img.getdata() if p[0] > 100 and p[0] - p[1] > 60 and p[0] - p[2] > 60)
++
++        self.assertEqual(red(os.path.join(frames, "frame_0000.png")), 0)
++        self.assertGreater(red(os.path.join(frames, "frame_0002.png")), 20)
++        gif = os.path.join(self.tmp, "idler.gif")
++        r = DesignCheck.sweep_linear(self.doc, ["Idler"], "+X", 0, 14, 2, video=gif, video_size=(160, 120))
++        self.assertEqual(r["video"], gif)
++        self.assertEqual(Image.open(gif).n_frames, 3)
++
++    def test_command_line(self):
++        code, data, log = design_check(self.path, "sweep", "--sweep-linear", "Idler:+X:0:14:7")
++        self.assertEqual(code, 1, log)  # an overlap at some position, as a hit of --sweep
++        self.assertEqual(data["sweep"]["clean"][0][0], 0.0)
++        self.assertIn("0.0 to 10.0 mm: no overlap, nothing floating", log)
++        out = os.path.join(self.tmp, "cli.gif")
++        code, data, log = design_check(self.path, "sweep", "--sweep-linear", "Idler:+X:0:8:2", "--sweep-video", out)
++        self.assertEqual(code, 0, log)
++        self.assertTrue(os.path.getsize(out) > 0, log)
++        code, data, log = design_check(self.path, "sweep", "--sweep-linear", "Idler:sideways:0:4")
++        self.assertEqual(code, 1, log)
++        self.assertIn("a direction is +X", log)
++        self.assertNotIn("Traceback", log)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index bf3c9b324..ebf8424fd 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -236,3 +236,42 @@ class RegionTest(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class MoveAsSuggestedTest(unittest.TestCase):
++    """提案どおり動かす on an overlap: the part moved out by the shortest move, one undo step, and
++    what the move makes said (the pairs with the moved part checked again)"""
++
++    def setUp(self):
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheckGui.indicator.install()
++        self.doc = App.newDocument("DesignCheckMove")
++        self.doc.UndoMode = 1
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        self.boss = box(self.doc, "Boss", 20, 20, 9.7, l=5, w=5, h=10)
++        self.doc.recompute()
++        DesignCheckGui.check_dock.show()
++        self.panel = DesignCheckGui.check_dock.panel
++        self.assertTrue(wait_for(lambda: self.panel._steps is None))
++
++    def tearDown(self):
++        DesignCheckGui.check_dock.hide()
++        App.closeDocument(self.doc.Name)
++
++    def test_move_as_suggested(self):
++        p = self.panel
++        rows = [k for k, (i, out) in enumerate(p.rows) if i.rule == "interference" and not out]
++        self.assertEqual(len(rows), 1)
++        self.assertFalse(p.move_btn.isEnabled())
++        p.tree.setCurrentItem(p.tree.topLevelItem(rows[0]))
++        self.assertTrue(p.move_btn.isEnabled())
++        p.on_move()
++        self.assertTrue(p.last_move["resolved"], p.last_move)
++        self.assertAlmostEqual(self.boss.Placement.Base.z, 10.0, delta=2e-3)
++        self.assertIn("Move as suggested", self.doc.UndoNames[0])
++        self.assertIn("Boss +Z by 0.30 mm", p.done.text())
++        self.assertIn("no new overlap", p.done.text())
++        self.assertTrue(wait_for(lambda: p._steps is None))
++        self.assertEqual([i for i in p.issues if i.rule == "interference"], [])
++        self.doc.undo()
++        self.assertAlmostEqual(self.boss.Placement.Base.z, 9.7, places=6)
+diff --git a/src/Mod/Unified/TestFieldReport.py b/src/Mod/Unified/TestFieldReport.py
+index e7e0599a7..c808bc3c9 100644
+--- a/src/Mod/Unified/TestFieldReport.py
++++ b/src/Mod/Unified/TestFieldReport.py
+@@ -249,6 +249,67 @@ class PlaceTest(Base):
+         self.assertEqual(code, 1)
+ 
+ 
++class SnapTest(Base):
++    """密着させる (MatePlace.snap): moved straight until it touches, never into it (a trial tuned a
++    belt's bore by hand from 1.084 to 0.489 mm to make it touch its pulley)"""
++
++    def feat(self, name, shape):
++        o = self.doc.addObject("Part::Feature", name)
++        o.Shape = shape
++        return o
++
++    def test_the_shortest_way_a_direction_and_out_of_an_overlap(self):
++        base = self.feat("Base", Part.makeBox(100, 40, 10))
++        block = self.feat("Block", Part.makeBox(10, 10, 10, V(10, 10, 13)))
++        self.doc.recompute()
++        r = MatePlace.snap(block, base)
++        self.assertEqual((r["direction"], r["distance"]), ("-Z", 3.0))
++        self.assertAlmostEqual(block.Shape.BoundBox.ZMin, 10.0, places=4)
++        self.assertLessEqual(r["gap_after"], 0.01)
++        self.assertEqual(r["overlap_after"], 0.0)
++        # a ball dropped along -Z onto the base (the shortest way would be the same; given here)
++        ball = self.feat("Ball", Part.makeSphere(5, V(80, 20, 30)))
++        self.doc.recompute()
++        r = MatePlace.snap(ball, base, "-Z")
++        self.assertAlmostEqual(r["distance"], 15.0, places=2)
++        self.assertLessEqual(r["gap_after"], 0.01)
++        # a belt whose bore is 0.2 mm too large, drawn around its pulley: moved sideways onto it
++        pulley = self.feat("Pulley", Part.makeCylinder(10, 8, V(50, 20, 10)))
++        belt = self.feat("Belt", Part.makeCylinder(12, 6, V(50, 20, 11)).cut(Part.makeCylinder(10.2, 6, V(50, 20, 11))))
++        self.doc.recompute()
++        r = MatePlace.snap(belt, pulley)
++        self.assertAlmostEqual(r["distance"], 0.2, places=3)
++        self.assertLessEqual(belt.Shape.distToShape(pulley.Shape)[0], 0.01)
++        self.assertLessEqual(belt.Shape.common(pulley.Shape).Volume, 1e-3)
++        # 0.5 mm into the base: out the shortest way, to where they just touch
++        pin = self.feat("Pin", Part.makeBox(4, 4, 10, V(60, 30, 9.5)))
++        self.doc.recompute()
++        r = MatePlace.snap(pin, base)
++        self.assertEqual(r["direction"], "+Z")
++        self.assertAlmostEqual(r["distance"], 0.5, delta=1e-3)
++        self.assertLessEqual(pin.Shape.common(base.Shape).Volume, 1e-3)
++        # it never meets the base this way
++        far = self.feat("Far", Part.makeBox(5, 5, 5, V(0, 0, 50)))
++        self.doc.recompute()
++        with self.assertRaises(MatePlace.MateError):
++            MatePlace.snap(far, base, "+Z")
++
++    def test_command_line(self):
++        self.feat("Base", Part.makeBox(100, 40, 10))
++        self.feat("Lid", Part.makeBox(10, 10, 2, V(10, 10, 20)))
++        self.doc.recompute()
++        model = os.path.join(self.tmp, "snap.FCStd")
++        self.doc.saveAs(model)
++        code, out, err = run(model, "--snap", "Lid,Base,0,0,-1", "--json")
++        self.assertEqual(code, 0, out + err)
++        self.assertAlmostEqual(json.loads(out)["snapped"][0]["distance"], 10.0, places=3)
++        App.closeDocument(self.doc.Name)
++        self.doc = App.openDocument(model)  # as saved by --snap
++        self.assertAlmostEqual(self.doc.getObject("Lid").Shape.BoundBox.ZMin, 10.0, places=3)
++        code, out, err = run(model, "--snap", "Lid")
++        self.assertEqual(code, 1, out + err)
++        self.assertIn("--snap", out + err)
++
+ class ProgressTest(Base):
+     def test_on_by_default_on_stderr_and_quiet(self):
+         box = self.doc.addObject("Part::Box", "Box")
+-- 
+2.43.0
+

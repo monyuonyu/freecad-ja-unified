@@ -1,0 +1,965 @@
+From 35e2fcd408e547cfd663ddf904ecedbc19db625f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 21:38:27 +0900
+Subject: [PATCH 833/866] -o writes .FCStd, .pdf and .svg of 3D models; glTF
+ pieces joined, IGES solids, losses said
+
+The conversion survey of 2026-12 (37 inputs x 21 outputs):
+- .FCStd and .pdf had no exporter ("File format not supported"). CliWriters
+  writes them: the document as read (a copy; the colours the importer
+  returned written into GuiDocument.xml, the design check on save not run
+  for a conversion), and for a PDF the drawing pages (the first; one line
+  says --export-drawings writes them all), a drawing made for a 3D model
+  (front at the largest flat face, top and right views at a standard
+  scale, DrawingAuto's center lines, sizes and title block, written by
+  DrawingPdf), or a 2D drawing 1:1 on a page of its size.
+- .svg of a 3D model stopped in importSVG ('NoneType' has no 'RootNode'):
+  it is the hidden-line view of --export-svg; a drawing goes to importSVG,
+  which no longer asks the 3D view for the size of texts.
+- IGES goes through Import (colours, the parts of an assembly) with the
+  solids as solids.
+- A glTF is read as one shell of triangles per mesh, in an App::Part per
+  node: one part became 11 shells in STEP, 11 objects in AMF, 11 elements in
+  IFC. The pieces of a node are joined into one solid named as the node.
+- A 2D drawing to a mesh: its lines were dropped without a word; one line
+  says how many objects are not written.
+- A DAE or WRL without triangles fails as the other mesh formats do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp          |   8 +-
+ src/Mod/Unified/CMakeLists.txt   |   1 +
+ src/Mod/Unified/CliExport.py     | 205 ++++++++++++++-
+ src/Mod/Unified/CliWriters.py    | 431 +++++++++++++++++++++++++++++++
+ src/Mod/Unified/TestCliExport.py | 192 ++++++++++++++
+ 5 files changed, 834 insertions(+), 3 deletions(-)
+ create mode 100644 src/Mod/Unified/CliWriters.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index ef422c951..10c884121 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -4162,7 +4162,13 @@ void Application::processCmdLineFiles()
+         // Each module that writes the format, in turn, until one has written the file: the first
+         // could be one for other objects (STL: FEM's exporter, "No FEM mesh for export selected",
+         // where Mesh writes the parts; reported on 0.8.2)
+-        const std::vector<std::string> mods = GetApplication().getExportModules(fi.extension());
++        std::vector<std::string> mods = GetApplication().getExportModules(fi.extension());
++        // A project file and a PDF have no exporter: Mod/Unified/CliWriters.py writes them (the
++        // document as read; a drawing of the model). "File format not supported" before
++        // (conversion survey 2026-12)
++        if (mods.empty() && (fi.hasExtension("FCStd") || fi.hasExtension("pdf"))) {
++            mods.emplace_back("CliWriters");
++        }
+         const bool isFolder = fs::is_directory(target, ec);
+         if (!GetApplication().getActiveDocument()) {
+             Base::Console().error("Cannot export to {}: no document is open\n", it->second);
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 8d96b0071..f451ccb1a 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -25,6 +25,7 @@ set(Unified_Scripts
+     DrawingPdf.py
+     GuiScript.py
+     CliExport.py
++    CliWriters.py
+     TestCliExport.py
+     ExpressionRelink.py
+     TestDesignCheck.py
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 0a49dda20..eae9e074d 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -19,8 +19,13 @@ objects(doc, path) gives the objects to write to path:
+   writes no groups; it writes each part where it is, on a layer of its own).
+ - A mesh to STEP/IGES/BREP: a solid of flat faces (the triangles, flat neighbours merged) when it
+   is closed, else a shell; one line says so.
+-- Other formats (DWG, SVG, IFC, HTML, FEM...): every object, as before; those exporters choose
++- Other formats (DWG, IFC, HTML, FEM...): every object, as before; those exporters choose
+   for themselves (the DWG plan writes the visible objects and the contents of groups).
++- IGES: by Import (as STEP: colours, the parts of an assembly) with the solids as solids.
++- SVG: a 3D model as the hidden-line view of --export-svg, a drawing by importSVG; .FCStd and
++  .pdf: CliWriters.py (the document as read; the drawing pages, or a drawing made for the model).
++- Read from a glTF: the pieces of a node (one shell of triangles per mesh) joined into one solid.
++- A 2D drawing to a mesh: the lines cannot be triangles; one line says how many are not written.
+ 
+ From a drawing (DWG, DXF, Jw_cad) with 3D solids to STEP/IGES/BREP: the solids only, the 2D objects
+ (lines, curves, flat regions) are counted in one line and left out; --with-2d keeps them.
+@@ -32,7 +37,7 @@ import FreeCAD as App
+ 
+ # formats whose exporters take the units at the top of the tree
+ BREP_FORMATS = {"step", "stp", "stpz", "iges", "igs", "brep", "brp"}
+-MESH_FORMATS = {"stl", "obj", "3mf", "ply", "off", "amf", "smf", "bms", "dae", "glb", "gltf"}
++MESH_FORMATS = {"stl", "obj", "3mf", "ply", "off", "amf", "smf", "bms", "dae", "glb", "gltf", "wrl", "vrml"}
+ FLAT_FORMATS = {"dxf"}
+ 
+ # link properties through which an object is placed or measured, not made from: the object stays
+@@ -302,6 +307,168 @@ def _meshes_as_shapes(doc, objs, path, notice=True):
+     return out
+ 
+ 
++# glTF read: each mesh of a node (one per material or face group) is a Part feature of its own, a
++# shell of triangles, in an App::Part for the node. Written as they are, one part became 11 shells
++# in a STEP (no solid), 11 objects in an AMF, 11 elements in an IFC and its lines several times in a
++# DXF (conversion survey 2026-12). A node whose features are all such shells is joined into one
++# feature: a solid of flat faces when they close (flat neighbours merged), named as the node
++GLTF_SOURCES = {"glb", "gltf"}
++
++
++def from_gltf():
++    """Whether an input file of the command line is a glTF/GLB"""
++    return any(os.path.splitext(f)[1].lower().lstrip(".") in GLTF_SOURCES for f in _sources())
++
++
++def _face_point(face):
++    """A point inside a face (the centre of its first triangle)"""
++    try:
++        pts, tris = face.tessellate(1.0)
++        if tris:
++            a, b, c = (pts[i] for i in tris[0])
++            return (a + b + c) * (1.0 / 3.0)
++    except Exception:  # noqa: BLE001
++        pass
++    return face.CenterOfMass
++
++
++def _join_shells(shapes):
++    """(shape, closed) of shells of triangles: sewn, a solid when closed, flat faces merged"""
++    import Part
++
++    faces = [f for s in shapes for f in s.Faces]
++    joined = Part.Compound(faces)
++    joined.sewShape()
++    closed = False
++    shells = joined.Shells
++    if shells and all(sh.isClosed() for sh in shells):
++        try:
++            solids = [Part.Solid(sh) for sh in shells]
++            solids = [so.reversed() if so.Volume < 0 else so for so in solids]
++            if all(so.isValid() for so in solids):
++                joined = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
++                closed = True
++        except Part.OCCError:
++            pass
++    if len(faces) <= REFINE_LIMIT:
++        try:
++            refined = joined.removeSplitter()
++            if refined.isValid():
++                joined = refined
++        except Part.OCCError:
++            pass
++    return joined, closed
++
++
++def _colours_of_faces(joined, pieces):
++    """The colour of each face of joined: that of the piece it lies on ([(shape, colour)])"""
++    import Part
++
++    colours = {c for _, c in pieces}
++    if len(colours) <= 1:
++        return list(colours)
++    out = []
++    for face in joined.Faces:
++        p = Part.Vertex(_face_point(face))
++        best = min(pieces, key=lambda sc: sc[0].distToShape(p)[0])
++        out.append(best[1])
++    return out
++
++
++def join_gltf_nodes(doc, path, notice=True):
++    """Each App::Part of a glTF read whose features are all shells (no solids) made one feature in
++    its place; returns the number joined"""
++    import Part
++
++    joined_n = 0
++    for node in [o for o in doc.Objects if o.isDerivedFrom("App::Part")]:
++        kids = [k for k in node.Group if not _is_datum(k)]
++        if not kids or not all(k.TypeId == "Part::Feature" and not k.Shape.isNull() and not k.Shape.Solids
++                               and k.Shape.Faces for k in kids):  # fmt: skip
++            continue
++        shapes = [k.Shape.copy() for k in kids]  # in the node's coordinates (with their placements)
++        joined, closed = _join_shells(shapes)
++        pieces = []
++        for k, sh in zip(kids, shapes):
++            cols = _imported_colors.get((doc.Name, k.Name))
++            pieces.append((sh, tuple(cols[0]) if cols else None))
++        face_cols = [c for c in _colours_of_faces(joined, pieces) if c is not None]
++        name = kids[0].Label  # the node's name (the App::Part got a number after it)
++        parent = node.getParentGeoFeatureGroup()
++        placement = node.Placement
++        triangles = sum(len(sh.Faces) for sh in shapes)
++        origin = getattr(node, "Origin", None)
++        datums = [origin.Name] + [f.Name for f in getattr(origin, "OriginFeatures", [])] if origin is not None else []
++        if parent is not None:
++            parent.removeObject(node)
++        for k in kids:
++            _imported_colors.pop((doc.Name, k.Name), None)
++            doc.removeObject(k.Name)
++        doc.removeObject(node.Name)
++        for n in datums[::-1]:  # the origin of the App::Part, when it is left
++            if doc.getObject(n) is not None:
++                doc.removeObject(n)
++        feat = doc.addObject("Part::Feature", "Part")
++        feat.Shape = joined
++        feat.Placement = placement
++        feat.Label = name
++        if parent is not None:
++            parent.addObject(feat)
++        if face_cols:
++            _imported_colors[(doc.Name, feat.Name)] = [tuple(c) for c in face_cols]
++        joined_n += 1
++        if notice:
++            App.Console.PrintMessage(
++                "%s: the glTF meshes of '%s' (%d pieces, %d triangles) joined into %s of %d faces\n"
++                % (os.path.basename(path), name, len(kids), triangles,
++                   "one solid" if closed else "one shell (they do not close)", len(joined.Faces)))  # fmt: skip
++    # a mesh read without a node of its own: its shell made a solid where it is
++    for o in [o for o in doc.Objects if o.TypeId == "Part::Feature" and not _in_container(o)]:
++        sh = o.Shape
++        if sh.isNull() or sh.Solids or not sh.Faces or not sh.Shells:
++            continue
++        cols = _imported_colors.get((doc.Name, o.Name))
++        local = sh.copy()
++        local.Placement = App.Placement()
++        joined, closed = _join_shells([local])
++        if not closed:
++            continue
++        placement = o.Placement
++        o.Shape = joined
++        o.Placement = placement
++        if cols and len(cols) == 1:
++            _imported_colors[(doc.Name, o.Name)] = cols
++        else:
++            _imported_colors.pop((doc.Name, o.Name), None)
++        joined_n += 1
++        if notice:
++            App.Console.PrintMessage("%s: the glTF mesh '%s' (%d triangles) joined into one solid of %d faces\n"
++                                     % (os.path.basename(path), o.Label, len(sh.Faces), len(joined.Faces)))  # fmt: skip
++    if joined_n:
++        doc.recompute()
++    return joined_n
++
++
++def _say_lines_left_out(objs, path):
++    """A 2D drawing to a mesh: its lines cannot be triangles; only the closed regions are written.
++    Said in one line (they were left out without a word; conversion survey 2026-12)"""
++    flat = [o for o in objs if is_2d(o)]
++    if not flat or len(flat) != len([o for o in objs if _shape(o) is not None]):
++        return
++    regions = [o for o in flat if _shape(o).Faces]
++    lines = [o for o in flat if not _shape(o).Faces]
++    if regions and lines:
++        App.Console.PrintWarning(
++            "%s: a 2D drawing: %d object%s with lines only (lines, arcs, texts) not written, a mesh holds "
++            "surfaces only; the %d closed region%s (%d faces) written as flat triangles\n"
++            % (os.path.basename(path), len(lines), "" if len(lines) == 1 else "s", len(regions),
++               "" if len(regions) == 1 else "s", sum(len(_shape(o).Faces) for o in regions)))  # fmt: skip
++    elif regions:
++        App.Console.PrintWarning(
++            "%s: a 2D drawing: its %d closed region%s written as flat triangles (no thickness)\n"
++            % (os.path.basename(path), len(regions), "" if len(regions) == 1 else "s"))  # fmt: skip
++
++
+ # `-o`: prepare(path) chooses the objects, the exporters are given `selected`, finish(path) ends it
+ selected = []
+ 
+@@ -310,7 +477,11 @@ def prepare(path):
+     """Choose the objects to write to path (the active document); kept in `selected`"""
+     global selected
+     doc = App.ActiveDocument
++    if doc is not None and from_gltf():
++        join_gltf_nodes(doc, path)
+     selected = objects(doc, path) if doc is not None else []
++    if kind(path) == "mesh" and doc is not None:
++        _say_lines_left_out(selected, path)
+     if kind(path) == "brep" and doc is not None:
+         selected = _meshes_as_shapes(doc, selected, path)
+     elif os.path.splitext(path)[1].lower() in (".glb", ".gltf") and doc is not None:
+@@ -372,7 +543,22 @@ def export(module, path):
+     """Write `selected` to path with the exporter of module (a module name)"""
+     import importlib
+ 
++    ext = os.path.splitext(path)[1].lower().lstrip(".")
++    if module == "importSVG":
++        # a 3D model as the hidden-line view of --export-svg; a drawing by importSVG also without
++        # the GUI (it asked the 3D view for the size of texts: 'NoneType' has no 'RootNode')
++        import CliWriters
++
++        return CliWriters.write_svg(App.ActiveDocument, path)
++    if module == "Part" and ext in ("iges", "igs"):
++        # by Import, as STEP: the colours and the parts of an assembly, and solids as solids (Part
++        # wrote faces only: 0 solids read back; conversion survey 2026-12)
++        module = "Import"
+     m = importlib.import_module(module)
++    if module == "Import" and ext in ("iges", "igs"):
++        doc = App.ActiveDocument
++        return m.export(selected, path, keepPlacement=True, colors=colors(doc) if doc is not None else None,
++                        igesSolids=True)  # fmt: skip
+     if module == "Import":
+         # where the objects are in the model: an App::Part exported alone is a root of the STEP
+         # file, and its placement was dropped without keepPlacement (the parts 100 mm off)
+@@ -499,6 +685,21 @@ def check(path, given):
+     elif ext == "dxf":
+         if _dxf_entity_count(path) == 0:
+             return "it was written without drawing entities (nothing the DXF writer knows; a mesh is written by -o x.dwg as its outline)"
++    elif ext == "dae":
++        with open(path, "rb") as f:
++            data = f.read()
++        import re
++
++        counts = re.findall(rb'<(?:triangles|polylist|polygons)[^>]*count="(\d+)"', data)
++        if not sum(int(n) for n in counts):
++            if faces or tris:
++                return "it was written without triangles (%d faces were given)" % (faces or tris)
++            return "it was written without triangles: the objects have no faces (lines, texts) to make them from"
++    elif ext in ("wrl", "vrml"):
++        with open(path, "rb") as f:
++            data = f.read()
++        if b"coordIndex" not in data:
++            return "it was written without triangles: the objects have no faces (lines, texts) to make them from"
+     elif ext in ("ifc",):
+         with open(path, "rb") as f:
+             if b"IFCSHAPEREPRESENTATION" not in f.read().upper():
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+new file mode 100644
+index 000000000..c6d2e7773
+--- /dev/null
++++ b/src/Mod/Unified/CliWriters.py
+@@ -0,0 +1,431 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What `FreeCADCmd IN -o OUT` writes where no exporter of its own does (conversion survey 2026-12):
++
++- .FCStd: the document as it was read (a copy: the document keeps its own file name). Without the
++  GUI there are no view providers, so the colours the importer returned (a STEP, a glTF) are
++  written into the file's GuiDocument.xml (ShapeAppearance); the GUI shows them when it opens the
++  file. A .FCStd read keeps its own view data (KeepGuiData).
++- .pdf: a document with drawing pages writes its first page (--export-drawings writes them all);
++  a 3D model gets a drawing made for it: the front, top and right views at a standard scale that
++  fits the sheet, the front at the largest flat face, with the center lines, the outer sizes, the
++  holes and the title block of DrawingAuto (as Make Drawing in the GUI). A 2D drawing (DXF, DWG,
++  Jw_cad, SVG, Draft) is written as it is, 1:1 on a page of its size.
++- .svg: a 3D model as the hidden-line view of --export-svg (isometric, the faces in their colours);
++  a 2D drawing by importSVG, as the GUI writes it, also without the GUI.
++
++Each one says what the format could not take (texts of a drawing without the GUI, the pages after
++the first) in one line; nothing is left out without a word.
++"""
++
++import os
++import shutil
++import subprocess
++import tempfile
++
++import FreeCAD as App
++
++import CliExport
++
++
++def _ext(path):
++    return os.path.splitext(path)[1].lower().lstrip(".")
++
++
++def export(objects, path):
++    """Write path (.FCStd or .pdf) from the active document; objects: those -o chose (unused for
++    .FCStd, which is the whole document)"""
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("no document is open")
++    ext = _ext(path)
++    if ext == "fcstd":
++        return save_fcstd(doc, path)
++    if ext == "pdf":
++        return write_pdf(doc, path)
++    raise RuntimeError("CliWriters does not write .%s" % ext)
++
++
++# ---------------------------------------------------------------------------------------- FCStd
++def _material_list(colors):
++    """The bytes of a PropertyMaterialList file (version 3) with one material per colour"""
++    import struct
++
++    def packed(c):
++        r, g, b = (max(0, min(255, int(round(v * 255)))) for v in c[:3])
++        return (r << 24) | (g << 16) | (b << 8)  # alpha 0: opaque (the transparency is separate)
++
++    out = struct.pack("<I", len(colors))
++    for c in colors:
++        out += struct.pack("<IIIIff", packed((0.333, 0.333, 0.333)), packed(c), packed((0.533, 0.533, 0.533)),
++                           packed((0.0, 0.0, 0.0)), 0.9, 0.0)  # fmt: skip
++    for _ in colors:
++        out += struct.pack("<III", 0, 0, 0)  # image, image path, uuid: empty strings
++    return out
++
++
++def gui_document(colored):
++    """(GuiDocument.xml, {file name: bytes}) giving each object of colored [(object, colours)]
++    its colours"""
++    from xml.sax.saxutils import quoteattr
++
++    files = {}
++    lines = ["<?xml version='1.0' encoding='utf-8'?>", '<Document SchemaVersion="1" HasExpansion="0">',
++             '    <ViewProviderData Count="%d">' % len(colored)]  # fmt: skip
++    for i, (obj, cols) in enumerate(colored):
++        name = "ShapeAppearance" + (str(i) if i else "")
++        files[name] = _material_list(cols)
++        lines += ['        <ViewProvider name=%s expanded="0">' % quoteattr(obj.Name),
++                  '            <Properties Count="1" TransientCount="0">',
++                  '                <Property name="ShapeAppearance" type="App::PropertyMaterialList" status="1">',
++                  '                    <MaterialList file="%s" version="3"/>' % name,
++                  "                </Property>", "            </Properties>", "        </ViewProvider>"]  # fmt: skip
++    lines += ["    </ViewProviderData>", '    <Camera settings=""/>', "</Document>", ""]
++    return "\n".join(lines).encode("utf-8"), files
++
++
++def _save_copy(doc, path):
++    """doc.saveCopy without the design check on save: a conversion writes what was read, it is not
++    a change of the design (and the check of a large model takes long)"""
++    try:
++        import CheckOnSave
++    except ImportError:
++        CheckOnSave = None
++    was = CheckOnSave._off_here if CheckOnSave is not None else None
++    if CheckOnSave is not None:
++        CheckOnSave.set_enabled(False)
++    try:
++        doc.saveCopy(path)
++    finally:
++        if CheckOnSave is not None:
++            CheckOnSave._off_here = was
++
++
++def save_fcstd(doc, path):
++    """A copy of doc at path; the colours known without the GUI kept in its GuiDocument.xml"""
++    import zipfile
++
++    _save_copy(doc, path)
++    if App.GuiUp:
++        return path
++    with zipfile.ZipFile(path) as z:
++        if "GuiDocument.xml" in z.namelist():
++            return path  # the view data of the file read (KeepGuiData)
++    colored = CliExport.colors(doc)
++    if colored:
++        xml, files = gui_document(colored)
++        with zipfile.ZipFile(path, "a", compression=zipfile.ZIP_DEFLATED) as z:
++            z.writestr("GuiDocument.xml", xml)
++            for name, data in files.items():
++                z.writestr(name, data)
++    return path
++
++
++# ------------------------------------------------------------------------------- 2D or 3D
++def drawing_objects(doc):
++    """The objects of a drawing as the DXF writer gets them: the contents of groups one by one,
++    the texts too"""
++    return CliExport.objects(doc, "drawing.dxf")
++
++
++def is_drawing(doc):
++    """Whether the document is a 2D drawing (read from DXF, DWG or Jw_cad, or only flat lines and
++    regions): its PDF and SVG are the drawing seen from the top, 1:1"""
++    if CliExport.from_drawing():
++        return True
++    objs = [o for o in CliExport.top_level(doc) if CliExport.has_geometry(o)]
++    return bool(objs) and all(CliExport.is_2d(o) for o in objs)
++
++
++def _annotations(objs):
++    """The Draft texts and dimensions among objs"""
++    return [o for o in objs if _is_text(o) or _is_dimension(o)]
++
++
++def _is_text(o):
++    return type(getattr(o, "Proxy", None)).__name__ in ("Text", "DraftText", "Label")
++
++
++def _is_dimension(o):
++    return "Dimension" in type(getattr(o, "Proxy", None)).__name__
++
++
++# ---------------------------------------------------------------------------------------- SVG
++def write_svg(doc, path):
++    """SVG of the active document: a drawing by importSVG, a 3D model as --export-svg"""
++    if is_drawing(doc):
++        return _drawing_svg(doc, path)
++    import PartViews
++
++    data = PartViews.project(doc, view="iso", edges=True)
++    if not data.get("complete", True):
++        App.Console.PrintWarning("%s: %s\n" % (os.path.basename(path), data.get("warning", "incomplete")))
++    PartViews.export_svg(path=path, data=data, edges="all")
++    if not data["faces"] and not data["edges"]:
++        raise RuntimeError("nothing to draw: no object with a shape or a mesh")
++    App.Console.PrintMessage("%s: the hidden-line view from the isometric direction (%d faces, %d edges; "
++                             "--export-svg with --view chooses another)\n"
++                             % (os.path.basename(path), len(data["faces"]), len(data["edges"])))  # fmt: skip
++    return path
++
++
++def _bbox_without_gui(obj):
++    """The bounding box of an object without a shape (a text, a dimension) without the 3D view"""
++    b = App.BoundBox()
++    for name in ("Placement",):
++        p = getattr(obj, name, None)
++        if p is not None and hasattr(p, "Base"):
++            b.add(p.Base)
++    for name in ("Start", "End", "Dimline", "Position"):
++        v = getattr(obj, name, None)
++        if isinstance(v, App.Vector):
++            b.add(v)
++    lines = getattr(obj, "Text", None) or getattr(obj, "LabelText", None)
++    if b.isValid() and lines:
++        # draftfunctions/svg.py writes texts 6 units high (fontsize 12 / 2), the lines 1.5 apart
++        size = 6.0
++        lines = [lines] if isinstance(lines, str) else list(lines)
++        width = max(len(t) for t in lines) * size
++        base = App.Vector(b.XMin, b.YMin, b.ZMin)
++        b.add(base + App.Vector(width, size, 0))
++        b.add(base - App.Vector(0, (len(lines) - 1) * size * 1.5 + size * 0.3, 0))
++    return b
++
++
++def _drawing_svg(doc, path, label=None):
++    import importSVG
++
++    objs = [o for o in drawing_objects(doc)
++            if CliExport._shape(o) is not None or o in _annotations([o])]  # fmt: skip
++    if not objs:
++        raise RuntimeError("nothing to draw: the drawing has no lines")
++    left = [o for o in objs if _is_dimension(o)] if not App.GuiUp else []
++    if left:
++        # Draft draws dimensions only with the GUI (their arrows and texts are in the view)
++        objs = [o for o in objs if o not in left]
++    if not objs:
++        raise RuntimeError("nothing to draw: the drawing has dimensions only, and they are drawn only with "
++                           "the GUI")  # fmt: skip
++    from draftutils import gui_utils
++
++    get_bbox = gui_utils.get_bbox
++    if not App.GuiUp:
++        gui_utils.get_bbox = _bbox_without_gui  # importSVG asks the 3D view for it
++    try:
++        importSVG.export(objs, path)
++    finally:
++        gui_utils.get_bbox = get_bbox
++    if left:
++        App.Console.PrintWarning(
++            "%s: %d dimension%s not written: Draft draws dimensions only with the GUI (the lines and "
++            "texts are all there)\n" % (label or os.path.basename(path), len(left), "" if len(left) == 1 else "s"))
++    return path
++
++
++# ---------------------------------------------------------------------------------------- PDF
++def write_pdf(doc, path):
++    pages = [o for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawPage")]
++    if pages:
++        return _pages_pdf(doc, path, pages)
++    if is_drawing(doc):
++        return _drawing_pdf(doc, path)
++    return _model_pdf(doc, path)
++
++
++def _saved_copy(doc, folder):
++    f = os.path.join(folder, "document.FCStd")
++    _save_copy(doc, f)
++    return f
++
++
++def _pages_pdf(doc, path, pages):
++    import DrawingPdf
++
++    folder = tempfile.mkdtemp(prefix="fc-pdf-")
++    try:
++        written = DrawingPdf.export(_saved_copy(doc, folder), path, pages=[pages[0].Name])
++    finally:
++        shutil.rmtree(folder, ignore_errors=True)
++    if len(pages) > 1:
++        App.Console.PrintWarning(
++            "%s: the first of %d drawing pages (%s) is written; the others are not written to this "
++            "file: --export-drawings %s writes every page\n"
++            % (os.path.basename(path), len(pages), pages[0].Label, os.path.basename(path)))  # fmt: skip
++    return written
++
++
++def _template():
++    """The sheet: the template of the preferences, else the Japanese A4 of freecad-plus"""
++    grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Files")
++    chosen = grp.GetString("TemplateFile", "")
++    if chosen and os.path.isfile(chosen):
++        return chosen
++    for f in (os.path.join(App.getHomePath(), "Mod", "Unified", "A4_Landscape_JIS_ja.svg"),
++              os.path.join(App.getResourceDir(), "Mod", "TechDraw", "Templates", "ISO",
++                           "A4_Landscape_ISO5457_minimal.svg")):  # fmt: skip
++        if os.path.isfile(f):
++            return f
++    raise RuntimeError("no drawing template (sheet) was found")
++
++
++def front_direction(shapes):
++    """(view direction, X direction) of a front view looking at the largest flat face; from the
++    front (-Y) without one (as Make Drawing in the GUI)"""
++    V = App.Vector
++    best = (V(0, -1, 0), V(1, 0, 0))
++    best_area, best_score = 0.0, -2.0
++    preferred = V(0.3, -0.6, 0.9).normalize()
++    for shape in shapes:
++        for face in shape.Faces:
++            if face.Surface.TypeId != "Part::GeomPlane":
++                continue
++            area = face.Area
++            n = face.normalAt(0, 0)
++            score = n.dot(preferred)
++            larger = area > best_area * 1.01
++            same = not larger and area > best_area * 0.99
++            if larger or (same and score > best_score):
++                best_area, best_score = max(area, best_area), score
++                x = V(0, 0, 1).cross(n)
++                x = V(1, 0, 0) if x.Length < 1e-6 else x.normalize()
++                best = (V(n), x)
++    return best
++
++
++SCALES = (10.0, 5.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001)
++
++
++def fitting_scale(shapes, d, x, width, height):
++    """The largest standard scale at which the front view with the top view above and the right
++    view beside it fit on the sheet with its frame and title block"""
++    box = App.BoundBox()
++    for s in shapes:
++        box.add(s.BoundBox)
++    if not box.isValid():
++        return 1.0
++    y = d.cross(x)
++    corners = [App.Vector(a, b, c) for a in (box.XMin, box.XMax) for b in (box.YMin, box.YMax)
++               for c in (box.ZMin, box.ZMax)]  # fmt: skip
++
++    def extent(v):
++        values = [p.dot(v) for p in corners]
++        return max(values) - min(values)
++
++    w, h, depth = extent(x), extent(y), extent(d)
++    gap = 15.0
++    for scale in SCALES:
++        if (w + depth) * scale + 2 * gap <= width - 40 and (h + depth) * scale + 2 * gap <= height - 70:
++            return scale
++    return SCALES[-1]
++
++
++def _remove_new(doc, before):
++    """Remove the objects made for the drawing: the sizes and lines first, then the group (before
++    its views: "may be corrupt - Anchor deleted"), the views left, the page and its sheet"""
++
++    def rank(o):
++        if o.isDerivedFrom("TechDraw::DrawProjGroup"):
++            return 1
++        if o.isDerivedFrom("TechDraw::DrawProjGroupItem"):
++            return 2
++        if o.isDerivedFrom("TechDraw::DrawPage") or o.isDerivedFrom("TechDraw::DrawTemplate"):
++            return 3
++        return 0
++
++    made = sorted((o for o in doc.Objects if o.Name not in before), key=rank)
++    for n in [o.Name for o in made]:
++        if doc.getObject(n) is not None:
++            doc.removeObject(n)
++
++
++def _model_pdf(doc, path):
++    """A three-view drawing of the 3D model, written as PDF"""
++    import DrawingAuto
++    import DrawingPdf
++
++    objs = CliExport.objects(doc, "model.step")
++    objs = CliExport._meshes_as_shapes(doc, objs, path, notice=False)  # TechDraw draws shapes
++    shapes = [CliExport._shape(o) for o in objs]
++    shapes = [s for s in shapes if s is not None and (s.Faces or s.Edges)]
++    if not shapes:
++        raise RuntimeError("nothing to draw: no object with a shape or a mesh")
++    before = {o.Name for o in doc.Objects}
++    folder = tempfile.mkdtemp(prefix="fc-pdf-")
++    try:
++        page = doc.addObject("TechDraw::DrawPage", "Page")
++        tpl = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
++        tpl.Template = _template()
++        page.Template = tpl
++        group = doc.addObject("TechDraw::DrawProjGroup", "ProjGroup")
++        page.addView(group)
++        angle = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/General").GetInt("ProjectionAngle", 1)
++        group.ProjectionType = "First angle" if angle == 0 else "Third angle"
++        group.Source = objs
++        group.addProjection("Front")
++        d, x = front_direction(shapes)
++        group.Anchor.Direction = d
++        group.Anchor.XDirection = x
++        group.addProjection("Top")
++        group.addProjection("Right")
++        group.ScaleType = "Custom"
++        scale = fitting_scale(shapes, d, x, page.PageWidth, page.PageHeight)
++        group.Scale = scale
++        doc.recompute()
++        name = os.path.splitext(os.path.basename(CliExport._sources()[0]))[0] if CliExport._sources() else doc.Label
++        added = DrawingAuto.complete(page, group, name=name)
++        source = _saved_copy(doc, folder)
++    finally:
++        _remove_new(doc, before)
++    try:
++        written = DrawingPdf.export(source, path)
++    finally:
++        shutil.rmtree(folder, ignore_errors=True)
++    App.Console.PrintMessage(
++        "%s: a drawing made for the model: front, top and right views at %s, %d center lines, %d sizes "
++        "(the model has no drawing page; one made in the GUI is written as it is)\n"
++        % (os.path.basename(path), DrawingAuto.scale_text(scale), added.get("center_lines", 0),
++           added.get("dimensions", 0)))  # fmt: skip
++    return written
++
++
++def _drawing_pdf(doc, path):
++    """The 2D drawing 1:1 on a page of its size: the SVG of importSVG, drawn into a PDF by Qt in a
++    FreeCADCmd started for it (Qt draws only with a GUI application, which FreeCADCmd has not)"""
++    import DrawingPdf
++
++    folder = tempfile.mkdtemp(prefix="fc-pdf-")
++    try:
++        svg = os.path.join(folder, "drawing.svg")
++        _drawing_svg(doc, svg, label=os.path.basename(path))
++        code = ("import sys\n"
++                "from PySide import QtCore, QtGui, QtSvg\n"
++                "app = QtGui.QGuiApplication.instance() or QtGui.QGuiApplication(['pdf'])\n"
++                "svg, pdf = %r, %r\n"
++                "r = QtSvg.QSvgRenderer(svg)\n"
++                "if not r.isValid():\n"
++                "    raise SystemExit('the SVG of the drawing could not be read')\n"
++                "import re\n"
++                "head = open(svg, encoding='utf-8').read(2000)\n"
++                "w = float(re.search(r'width=\"([0-9.eE+-]+)mm\"', head).group(1))\n"
++                "h = float(re.search(r'height=\"([0-9.eE+-]+)mm\"', head).group(1))\n"
++                "writer = QtGui.QPdfWriter(pdf)\n"
++                "writer.setPageSize(QtGui.QPageSize(QtCore.QSizeF(w, h), QtGui.QPageSize.Millimeter))\n"
++                "writer.setPageMargins(QtCore.QMarginsF(0, 0, 0, 0))\n"
++                "writer.setResolution(1200)\n"
++                "writer.setTitle(%r)\n"
++                "p = QtGui.QPainter(writer)\n"
++                "r.render(p)\n"
++                "p.end()\n") % (svg, os.path.abspath(path), os.path.splitext(os.path.basename(path))[0])  # fmt: skip
++        env = dict(os.environ)
++        env["QT_QPA_PLATFORM"] = "offscreen"
++        script = os.path.join(folder, "svg_to_pdf.py")
++        with open(script, "w", encoding="utf-8") as f:
++            f.write(code)
++        proc = subprocess.run([DrawingPdf._freecadcmd(), script], env=env, stdout=subprocess.PIPE,
++                              stderr=subprocess.STDOUT, timeout=300, stdin=subprocess.DEVNULL)  # fmt: skip
++        if not os.path.isfile(path) or os.path.getsize(path) == 0:
++            said = proc.stdout.decode("utf-8", "replace").strip().splitlines()
++            raise RuntimeError("the PDF of the drawing was not written: " + " / ".join(said[-4:]))
++    finally:
++        shutil.rmtree(folder, ignore_errors=True)
++    App.Console.PrintMessage("%s: the drawing 1:1 on a page of its size\n" % os.path.basename(path))
++    return path
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 6f2cb697c..949025111 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -459,6 +459,198 @@ class GltfTest(unittest.TestCase):
+             self.assertAlmostEqual(mesh.BoundBox.XMax, 55, delta=1e-3)
+ 
+ 
++class NewOutputsTest(unittest.TestCase):
++    """-o .FCStd, .pdf, .wrl and .svg of a 3D model: "File format not supported" or "'NoneType' has
++    no 'RootNode'" before (conversion survey 2026-12)"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def save(self, make):
++        doc = App.newDocument("CliExportNew")
++        try:
++            make(doc)
++            path = os.path.join(self.tmp, "m.FCStd")
++            doc.saveAs(path)
++        finally:
++            App.closeDocument(doc.Name)
++        return path
++
++    def test_step_to_fcstd_keeps_the_colours(self):
++        import Import
++        import KeepGuiData
++
++        doc = App.newDocument("CliExportNewStep")
++        try:
++            box = doc.addObject("Part::Box", "Red")
++            doc.recompute()
++            src = os.path.join(self.tmp, "in.step")
++            faces = [(1.0, 0.0, 0.0)] * 5 + [(0.0, 0.0, 1.0)]
++            Import.export([box], src, colors=[(box, faces)])
++        finally:
++            App.closeDocument(doc.Name)
++        out = os.path.join(self.tmp, "out.FCStd")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertNotIn("design-check", log)  # a conversion, not a change of the design
++        doc = App.openDocument(out)
++        try:
++            shapes = [o.Shape for o in doc.Objects if o.isDerivedFrom("Part::Feature")]
++            self.assertEqual(sum(len(s.Solids) for s in shapes), 1)
++            self.assertAlmostEqual(sum(s.Volume for s in shapes), 1000, delta=1e-6)
++            cols = list(KeepGuiData.shape_colors(doc).values())
++            self.assertEqual(len(cols), 1)
++            self.assertEqual([tuple(round(x, 3) for x in c) for c in cols[0]], faces)
++        finally:
++            App.closeDocument(doc.Name)
++
++    def test_fcstd_to_fcstd(self):
++        src = self.save(make_body)
++        out = os.path.join(self.tmp, "copy.FCStd")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        doc = App.openDocument(out)
++        try:
++            self.assertIsNotNone(doc.getObject("Body"))
++            self.assertAlmostEqual(doc.getObject("Body").Shape.Volume, 60 * 40 * 20 - 3.141592653589793 * 25 * 20,
++                                   delta=1)  # fmt: skip
++        finally:
++            App.closeDocument(doc.Name)
++
++    def test_wrl(self):
++        src = self.save(lambda doc: (doc.addObject("Part::Box", "Box"), doc.recompute()))
++        out = os.path.join(self.tmp, "m.wrl")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8") as f:
++            text = f.read()
++        self.assertTrue(text.startswith("#VRML V2.0"))
++        self.assertEqual(text.count("-1"), 12)  # the 12 triangles of the box
++
++    def test_iges_has_solids(self):
++        # Part wrote faces: read back, 0 solids
++        src = self.save(make_body)
++        out = os.path.join(self.tmp, "m.iges")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        shape = Part.read(out)
++        self.assertEqual(len(shape.Solids), 1)
++        self.assertAlmostEqual(shape.Volume, 60 * 40 * 20 - 3.141592653589793 * 25 * 20, delta=1)
++
++    def test_svg_of_a_model(self):
++        src = self.save(make_body)
++        out = os.path.join(self.tmp, "m.svg")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("hidden-line view", log)
++        import xml.etree.ElementTree as ET
++
++        root = ET.parse(out).getroot()
++        self.assertGreaterEqual(len(root.findall(".//{http://www.w3.org/2000/svg}path")), 3)
++
++    def test_svg_and_pdf_of_a_drawing(self):
++        def make(doc):
++            import Draft
++
++            a = doc.addObject("Part::Feature", "Line")
++            a.Shape = Part.makeLine(V(0, 0, 0), V(100, 0, 0))
++            c = doc.addObject("Part::Feature", "Circle")
++            c.Shape = Part.makeCircle(10, V(50, 30, 0))
++            Draft.make_text(["部品図"], App.Placement(V(0, 50, 0), App.Rotation()))
++            doc.recompute()
++
++        src = self.save(make)
++        out = os.path.join(self.tmp, "d.svg")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8") as f:
++            text = f.read()
++        self.assertIn("部品図", text)  # without the GUI too: the texts were left out
++        import xml.etree.ElementTree as ET
++
++        ET.fromstring(text.encode("utf-8"))  # XML: the prefix freecad: is declared ("unbound prefix")
++        out = os.path.join(self.tmp, "d.pdf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("1:1", log)
++        with open(out, "rb") as f:
++            self.assertEqual(f.read(5), b"%PDF-")
++
++    def test_an_svg_written_before_the_prefix_was_declared_is_read(self):
++        # "unbound prefix": FreeCAD could not read the SVG it had written with texts
++        src = os.path.join(self.tmp, "old.svg")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write('<?xml version="1.0"?>\n<svg width="100mm" height="50mm" viewBox="0 0 100 50" '
++                    'xmlns="http://www.w3.org/2000/svg" version="1.1">\n'
++                    '<path d="M 0 0 L 100 0 L 100 50" stroke="#000000" fill="none"/>\n'
++                    '<text freecad:skip="1" x="10" y="10" font-size="5">A</text>\n</svg>\n')  # fmt: skip
++        out = os.path.join(self.tmp, "old.step")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertNotIn("unbound prefix", log)
++        self.assertGreaterEqual(len(Part.read(out).Edges), 2)
++
++    def test_pdf_of_a_model(self):
++        src = self.save(make_body)
++        out = os.path.join(self.tmp, "m.pdf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("a drawing made for the model", log)
++        self.assertNotIn("may be corrupt", log)
++        with open(out, "rb") as f:
++            data = f.read()
++        self.assertTrue(data.startswith(b"%PDF-"))
++        self.assertGreater(len(data), 5000)
++
++    def test_a_2d_drawing_to_a_mesh_says_what_is_left_out(self):
++        def make(doc):
++            a = doc.addObject("Part::Feature", "Line")
++            a.Shape = Part.makeLine(V(0, 0, 0), V(100, 0, 0))
++            r = doc.addObject("Part::Feature", "Region")
++            r.Shape = Part.Face(Part.Wire(Part.makeCircle(10, V(50, 30, 0))))
++            doc.recompute()
++
++        src = self.save(make)
++        out = os.path.join(self.tmp, "d.stl")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("1 object with lines only (lines, arcs, texts) not written", log)
++
++    def test_lines_to_dae_fail(self):
++        # written as a DAE without geometry, exit code 0
++        src = self.save(lambda doc: setattr(doc.addObject("Part::Feature", "Line"), "Shape",
++                                            Part.makeLine(V(0, 0, 0), V(10, 0, 0))))  # fmt: skip
++        out = os.path.join(self.tmp, "l.dae")
++        code, log = convert(src, out)
++        self.assertEqual(code, 1, log)
++        self.assertIn("without triangles", log)
++
++    def test_gltf_pieces_are_one_solid(self):
++        # a glTF is read as one shell of triangles per mesh: a STEP of it had no solid
++        import Import
++
++        doc = App.newDocument("CliExportNewGltf")
++        try:
++            box = doc.addObject("Part::Box", "Box")
++            box.Placement.Base = V(5, 0, 0)
++            doc.recompute()
++            src = os.path.join(self.tmp, "in.glb")
++            Import.export([box], src, keepPlacement=True)
++        finally:
++            App.closeDocument(doc.Name)
++        out = os.path.join(self.tmp, "out.step")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("joined into one solid", log)
++        shape = Part.read(out)
++        self.assertEqual(len(shape.Solids), 1)
++        self.assertAlmostEqual(shape.Volume, 1000, delta=0.1)
++        self.assertAlmostEqual(shape.BoundBox.XMin, 5, delta=1e-3)
++
++
+ class DwgPlanTest(unittest.TestCase):
+     """The DWG plan is given every object; it chooses itself"""
+ 
+-- 
+2.43.0
+

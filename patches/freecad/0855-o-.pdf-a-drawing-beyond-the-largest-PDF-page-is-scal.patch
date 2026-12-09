@@ -1,0 +1,135 @@
+From baf94815976c6fdea4143ca993b854fa8b106147 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 22:37:27 +0900
+Subject: [PATCH 855/866] -o .pdf: a drawing beyond the largest PDF page is
+ scaled down and said
+
+A drawing kilometres across (the LibreDWG example drawings) was written
+1:1 on a page of 9.9 million points, which PDF readers do not show. Above
+5080 mm (200 inches) a side, the drawing goes on the page at the first of
+1:2, 1:5, 1:10 ... that fits, and a warning gives the scale.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliWriters.py    | 38 +++++++++++++++++++++++++++-----
+ src/Mod/Unified/TestCliExport.py | 22 ++++++++++++++++++
+ 2 files changed, 54 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 600eb986a..52ec22003 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -18,6 +18,7 @@ the first) in one line; nothing is left out without a word.
+ """
+ 
+ import os
++import re
+ import shutil
+ import subprocess
+ import tempfile
+@@ -396,6 +397,11 @@ def _drawing_pdf(doc, path):
+     try:
+         svg = os.path.join(folder, "drawing.svg")
+         _drawing_svg(doc, svg, label=os.path.basename(path))
++        with open(svg, encoding="utf-8") as f:
++            head = f.read(2000)
++        width = float(re.search(r'width="([0-9.eE+-]+)mm"', head).group(1))
++        height = float(re.search(r'height="([0-9.eE+-]+)mm"', head).group(1))
++        ratio = _page_ratio(width, height)
+         code = ("import sys\n"
+                 "from PySide import QtCore, QtGui, QtSvg\n"
+                 "app = QtGui.QGuiApplication.instance() or QtGui.QGuiApplication(['pdf'])\n"
+@@ -403,10 +409,7 @@ def _drawing_pdf(doc, path):
+                 "r = QtSvg.QSvgRenderer(svg)\n"
+                 "if not r.isValid():\n"
+                 "    raise SystemExit('the SVG of the drawing could not be read')\n"
+-                "import re\n"
+-                "head = open(svg, encoding='utf-8').read(2000)\n"
+-                "w = float(re.search(r'width=\"([0-9.eE+-]+)mm\"', head).group(1))\n"
+-                "h = float(re.search(r'height=\"([0-9.eE+-]+)mm\"', head).group(1))\n"
++                "w, h = %r, %r\n"
+                 "writer = QtGui.QPdfWriter(pdf)\n"
+                 "writer.setPageSize(QtGui.QPageSize(QtCore.QSizeF(w, h), QtGui.QPageSize.Millimeter))\n"
+                 "writer.setPageMargins(QtCore.QMarginsF(0, 0, 0, 0))\n"
+@@ -414,7 +417,8 @@ def _drawing_pdf(doc, path):
+                 "writer.setTitle(%r)\n"
+                 "p = QtGui.QPainter(writer)\n"
+                 "r.render(p)\n"
+-                "p.end()\n") % (svg, os.path.abspath(path), os.path.splitext(os.path.basename(path))[0])  # fmt: skip
++                "p.end()\n") % (svg, os.path.abspath(path), width / ratio, height / ratio,
++                                 os.path.splitext(os.path.basename(path))[0])  # fmt: skip
+         env = dict(os.environ)
+         env["QT_QPA_PLATFORM"] = "offscreen"
+         script = os.path.join(folder, "svg_to_pdf.py")
+@@ -427,5 +431,27 @@ def _drawing_pdf(doc, path):
+             raise RuntimeError("the PDF of the drawing was not written: " + " / ".join(said[-4:]))
+     finally:
+         shutil.rmtree(folder, ignore_errors=True)
+-    App.Console.PrintMessage("%s: the drawing 1:1 on a page of its size\n" % os.path.basename(path))
++    if ratio == 1:
++        App.Console.PrintMessage("%s: the drawing 1:1 on a page of its size\n" % os.path.basename(path))
++    else:
++        App.Console.PrintWarning(
++            "%s: the drawing is %.0f x %.0f mm, beyond the largest PDF page (%d mm); it was written at "
++            "1:%s on a page of %.0f x %.0f mm\n" % (os.path.basename(path), width, height, PDF_PAGE_LIMIT,
++                                                    _number(ratio), width / ratio, height / ratio))  # fmt: skip
+     return path
++
++
++# PDF readers show pages up to 200 inches (14 400 points) a side.
++PDF_PAGE_LIMIT = 5080
++
++
++def _page_ratio(width, height):
++    """1 when the drawing fits a PDF page 1:1, else the smallest of 2, 5, 10, 20, 50 ... that fits it"""
++    ratio = 1
++    while max(width, height) / ratio > PDF_PAGE_LIMIT:
++        ratio *= 2.5 if str(ratio).startswith("2") else 2
++    return ratio
++
++
++def _number(ratio):
++    return ("%d" % ratio) if ratio == int(ratio) else ("%g" % ratio)
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 48c7e9239..f7d756d3c 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -3,6 +3,7 @@
+ #   FreeCADCmd -t TestCliExport
+ 
+ import os
++import re
+ import shutil
+ import subprocess
+ import tempfile
+@@ -605,6 +606,27 @@ class NewOutputsTest(unittest.TestCase):
+         with open(out, "rb") as f:
+             self.assertEqual(f.read(5), b"%PDF-")
+ 
++    def test_a_drawing_too_large_for_a_pdf_page_is_scaled_and_said(self):
++        # a drawing a few km across made a page PDF readers do not show
++        def make(doc):
++            a = doc.addObject("Part::Feature", "Line")
++            a.Shape = Part.makeLine(V(0, 0, 0), V(3000000, 0, 0))
++            b = doc.addObject("Part::Feature", "Line001")
++            b.Shape = Part.makeLine(V(0, 0, 0), V(0, 1000000, 0))
++            doc.recompute()
++
++        src = self.save(make)
++        out = os.path.join(self.tmp, "big.pdf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("beyond the largest PDF page", log)
++        self.assertIn("1:1000", log)
++        with open(out, "rb") as f:
++            data = f.read()
++        box = re.search(rb"/MediaBox \[0 0 ([0-9.]+) ([0-9.]+)\]", data)
++        self.assertIsNotNone(box)
++        self.assertLessEqual(max(float(box.group(1)), float(box.group(2))), 14400)
++
+     def test_an_svg_written_before_the_prefix_was_declared_is_read(self):
+         # "unbound prefix": FreeCAD could not read the SVG it had written with texts
+         src = os.path.join(self.tmp, "old.svg")
+-- 
+2.43.0
+

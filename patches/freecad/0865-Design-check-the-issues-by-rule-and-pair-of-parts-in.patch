@@ -1,0 +1,281 @@
+From 30df2299b00fa7c319c3bff51e62d8b735b13e1d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 22:55:39 +0900
+Subject: [PATCH 865/866] Design check: the issues by rule and pair of parts,
+ in the text and as "rule_groups"
+
+The field report's 40 thread_short warnings of one bolt in its T-nuts, a
+line each, hid the rest. Every run (all, interference, contact) now ends
+with a table of the issues by rule and pair of part symbols (B10_3 counted
+with B10, as the overlap groups), with the count and the worst value, and
+the JSON has it as "rule_groups". The errors and warnings are then listed a
+line each, at most 3 of one rule and pair; the rest are counted. The JSON's
+"issues" are as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py                | 102 ++++++++++++++++++
+ .../Gui/Resources/translations/Unified_ja.ts  |  36 +++++++
+ src/Mod/Unified/TestDesignCheck.py            |  32 ++++++
+ src/Mod/Unified/design-check.md               |   3 +
+ 4 files changed, 173 insertions(+)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index bd432292d..5e527e310 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -4514,6 +4514,96 @@ def merge_floating(issues):
+     return out, merged
+ 
+ 
++def _group_entry(i, doc):
++    """An issue as an entry of rule_groups: (severity, rule, [labels], worst key, worst text)"""
++    labels = []
++    for n in i.objects:
++        o = doc.getObject(n) if doc else None
++        labels.append(o.Label if o else n)
++    if i.worst is not None:
++        key, text = i.worst
++    elif i.volume is not None:
++        key, text = -i.volume, volume_text(i.volume) + " mm³"
++    else:
++        key, text = None, ""
++    return i.severity, i.rule, labels, key, text
++
++
++def rule_groups(entries):
++    """The issues grouped by rule and the pair of part symbols (part_symbol: B10_3 and B10_4 are
++    B10), from _group_entry's: [{"severity", "rule", "title", "parts", "count", "pairs" (the label
++    pairs, at most 10), "worst"}], errors first, the largest groups first. 40 warnings of one
++    bolt in its T-nuts, a line each, hid the rest of the list (2026-12-09)"""
++    order = {ERROR: 0, WARNING: 1, INFO: 2}
++    groups = {}
++    for severity, rule, labels, key, text in entries:
++        parts = sorted({part_symbol(x) for x in labels}) if len(labels) <= 2 else \
++            sorted({part_symbol(x) for x in labels})[:2] + ["..."]
++        g = groups.setdefault((severity, rule, tuple(parts)), {
++            "severity": severity, "rule": rule, "title": translate("DesignCheck", RULES.get(rule, rule)),
++            "parts": parts, "count": 0, "pairs": [], "worst": "", "_key": None})  # fmt: skip
++        g["count"] += 1
++        pair = sorted(labels)
++        if pair not in g["pairs"] and len(g["pairs"]) < 10:
++            g["pairs"].append(pair)
++        if key is not None and (g["_key"] is None or key < g["_key"]):
++            g["_key"], g["worst"] = key, text
++    out = sorted(groups.values(), key=lambda g: (order.get(g["severity"], 3), -g["count"], g["rule"], g["parts"]))
++    for g in out:
++        del g["_key"]
++    return out
++
++
++def _text_width(t):
++    import unicodedata
++
++    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in t)
++
++
++def rule_groups_table(groups, most=30):
++    """rule_groups as lines of text: the severity, the rule, the parts, the count, the worst"""
++    if not groups:
++        return []
++    names = {ERROR: translate("DesignCheck", "error"), WARNING: translate("DesignCheck", "warning"),
++             INFO: translate("DesignCheck", "note")}  # fmt: skip
++    rows = [(names.get(g["severity"], g["severity"]), g["title"], " x ".join(g["parts"]), str(g["count"]), g["worst"])
++            for g in groups[:most]]  # fmt: skip
++    head = (translate("DesignCheck", "kind"), translate("DesignCheck", "rule"), translate("DesignCheck", "parts"),
++            translate("DesignCheck", "count"), translate("DesignCheck", "worst"))  # fmt: skip
++    w = [max(_text_width(r[k]) for r in rows + [head]) for k in range(4)]
++    lines = [translate("DesignCheck", "issues by rule and parts:")]
++    for r in [head] + rows:
++        lines.append("  %s  %s  %s  %s  %s" % tuple(
++            [r[k] + " " * (w[k] - _text_width(r[k])) for k in range(3)] +
++            [" " * (w[3] - _text_width(r[3])) + r[3], r[4]]))  # fmt: skip
++    if len(groups) > most:
++        lines.append("  " + translate("DesignCheck", "... and {0} more groups (\"rule_groups\" in the JSON)").format(
++            len(groups) - most))
++    return lines
++
++
++def issue_lines(issues, doc, per_group=3, most=40):
++    """The errors and warnings a line each, at most per_group of one rule and pair of part symbols
++    (the rest counted): the list stays readable with 40 of the same warning"""
++    lines, shown, left = [], {}, {}
++    for i in issues:
++        if i.severity not in (ERROR, WARNING):
++            continue
++        severity, rule, labels, _, _ = _group_entry(i, doc)
++        key = (rule, tuple(sorted({part_symbol(x) for x in labels})))
++        if shown.get(key, 0) >= per_group or len(lines) >= most:
++            left[key] = left.get(key, 0) + 1
++            continue
++        shown[key] = shown.get(key, 0) + 1
++        lines.append("%s: %s" % (translate("DesignCheck", "error") if severity == ERROR else
++                                 translate("DesignCheck", "warning"), i.message))  # fmt: skip
++    more = sum(left.values())
++    if more:
++        lines.append(translate("DesignCheck", "... and {0} more of the same rule and parts (\"rule_groups\" and "
++                               "\"issues\" in the JSON)").format(more))  # fmt: skip
++    return lines
++
++
+ def summary(issues):
+     return {s: sum(1 for i in issues if i.severity == s) for s in (ERROR, WARNING, INFO)}
+ 
+@@ -4745,6 +4835,7 @@ def cli_main():
+     data["no_ignore"] = no_ignore
+     data["ignored"] = []
+     errors = False
++    grouped, listed = [], []  # rule_groups's entries, the issues to list a line each
+     for name in what:
+         start = time.perf_counter()
+         if name == "sweep":
+@@ -4768,6 +4859,10 @@ def cli_main():
+                                       ignore_regions=options.get("ignore_regions"), suggest_fixes=True)  # fmt: skip
+             fix_left += others.fix_left
+             data["ignored"] = rep["ignored"]
++            grouped += [(ERROR, "interference", [f["a"], f["b"]], -f["volume"], volume_text(f["volume"]) + " mm³")
++                        for f in rep["interferences"] if f["volume"] is not None]  # fmt: skip
++            grouped += [_group_entry(i, doc) for i in others]
++            listed += list(others)
+             for k in ("hidden", "groups", "hidden_groups", "allowed", "allowed_regions"):
+                 data[k] = rep[k]
+             lost = [doc.getObject(n).Label for n in shapes_not_loaded(doc)]
+@@ -4789,6 +4884,8 @@ def cli_main():
+         elif name == "contact":
+             found = contact_check(doc, **options)
+             data["contact"] = found.contact
++            grouped += [_group_entry(i, doc) for i in found]
++            listed += list(found)
+             data["issues"] = list(data.get("issues") or []) + grouped_dicts(found, doc)
+             data["ignored"] = list(data["ignored"]) + [excluded_dict(i, doc) for i in found.excluded]
+             checks.append({"check": "contact", "rules": CHECK_RULES["contact"],
+@@ -4810,6 +4907,8 @@ def cli_main():
+                     shown, last = r.message, time.monotonic()
+             counts = summary(issues)
+             found = _excluded_overlaps([i for i in issues if i.rule == "interference"], doc)
++            grouped += [_group_entry(i, doc) for i in issues]
++            listed += [i for i in issues if i.rule != "interference"]  # the overlaps: in their own table
+             data.update({"summary": counts, "issues": grouped_dicts(issues, doc),
+                          "not_checked": list(issues.not_checked),
+                          "ignored": [excluded_dict(i, doc) for i in issues.excluded],
+@@ -4852,6 +4951,7 @@ def cli_main():
+             data["floating_merged"] = merged
+     data["checks"] = checks
+     data["one_items"] = sorted(o.Label for o in one_item_containers(doc))
++    data["rule_groups"] = rule_groups(grouped)
+     # what is excluded is said, never silent (a green OK hid excluded overlaps, 2026-12-09); it
+     # does not fail the run, even with --strict: --no-ignore checks it as if nothing were excluded
+     said = []
+@@ -4875,6 +4975,8 @@ def cli_main():
+         said.append(translate("DesignCheck", "design-check: {0} overlaps allowed inside their regions, {1} mm³ "
+                               "(\"allowed\" in the JSON)").format(len(regions),
+                                                                    volume_text(sum(a["volume"] for a in regions))))
++    said += ["design-check: " + l for l in rule_groups_table(data["rule_groups"])]
++    said += ["design-check: " + l for l in issue_lines(listed, doc)]
+     said += ["design-check: " + l for l in groups_table(data.get("groups"), translate(
+         "DesignCheck", "overlaps by pair of parts:"))]
+     said += ["design-check: " + l for l in groups_table(data.get("hidden_groups"), translate(
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 9af948886..6d932db53 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -995,6 +995,42 @@
+         <source>{0:.2f} mm left</source>
+         <translation>残り {0:.2f} mm</translation>
+     </message>
++    <message>
++        <source>error</source>
++        <translation>エラー</translation>
++    </message>
++    <message>
++        <source>warning</source>
++        <translation>警告</translation>
++    </message>
++    <message>
++        <source>note</source>
++        <translation>情報</translation>
++    </message>
++    <message>
++        <source>kind</source>
++        <translation>種類</translation>
++    </message>
++    <message>
++        <source>rule</source>
++        <translation>規則</translation>
++    </message>
++    <message>
++        <source>worst</source>
++        <translation>最も悪い値</translation>
++    </message>
++    <message>
++        <source>issues by rule and parts:</source>
++        <translation>規則と部品ごとの指摘:</translation>
++    </message>
++    <message>
++        <source>... and {0} more groups ("rule_groups" in the JSON)</source>
++        <translation>…ほか {0} 組（JSON の "rule_groups"）</translation>
++    </message>
++    <message>
++        <source>... and {0} more of the same rule and parts ("rule_groups" and "issues" in the JSON)</source>
++        <translation>…同じ規則と部品でほか {0} 件（JSON の "rule_groups" と "issues"）</translation>
++    </message>
+     <message>
+         <source>... and {0} more pairs ("groups" in the JSON)</source>
+         <translation>…ほか {0} 組（JSON の "groups"）</translation>
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 884338ee6..2b6bd515d 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1828,3 +1828,35 @@ class DesignCheckNutEngagementTest(unittest.TestCase):
+         shorts, found = self.issues("thread_short", "Block", "Bolt")
+         self.assertEqual(len(shorts), 1, [i.message for i in found])
+         self.assertAlmostEqual(shorts[0].worst[0], 2.0 - 4.0, places=3)
++
++    def test_rule_groups(self):
++        # three bolts M5x16 in their T-nuts, two M5x18: one line each by rule and parts
++        for n in range(3):
++            tslot_case(self.doc, 60 * n, n + 1, 16)
++        for n in range(3, 5):
++            tslot_case(self.doc, 60 * n, n + 1, 18)
++        self.doc.recompute()
++        found = DesignCheck.run(self.doc)
++        groups = DesignCheck.rule_groups([DesignCheck._group_entry(i, self.doc) for i in found])
++        by = {(g["rule"], tuple(g["parts"])): g for g in groups}
++        short = by[("thread_short", ("Bolt", "TNut"))]
++        self.assertEqual((short["count"], short["severity"]), (3, DesignCheck.WARNING))
++        self.assertTrue(short["worst"].endswith("/ 3.3 mm"), short)
++        self.assertEqual(by[("thread_nut", ("Bolt", "TNut"))]["count"], 2)
++        self.assertEqual(by[("thread_fit", ("Bolt", "TNut"))]["count"], 5)
++        lines = DesignCheck.issue_lines(found, self.doc, per_group=2)
++        self.assertEqual(len([l for l in lines if "too short" in l]), 2)
++        self.assertIn("1 more", lines[-1])
++        tmp = tempfile.mkdtemp()
++        try:
++            path = os.path.join(tmp, "m.FCStd")
++            self.doc.saveAs(path)
++            code, data, log = design_check(path, "all")
++            by = {(g["rule"], tuple(g["parts"])): g for g in data["rule_groups"]}
++            self.assertEqual(by[("thread_short", ("Bolt", "TNut"))]["count"], 3, log)
++            self.assertIn("issues by rule and parts:", log)
++            code, data, log = design_check(path, "interference")
++            by = {(g["rule"], tuple(g["parts"])): g for g in data["rule_groups"]}
++            self.assertEqual(by[("thread_short", ("Bolt", "TNut"))]["count"], 3, log)
++        finally:
++            shutil.rmtree(tmp)
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index e82e3260e..c832c00b7 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -101,6 +101,9 @@ Belt, Pulley  | box 0 0 0 40 20 10                   # 最小の角 x y z、最
+ 「ねじを置く」・部品棚の六角ナットには高さが入っています。値は `run(doc, engagement_d=0.8, min_nut_engagement_d=0.5,
+ nut_like_d=1.0, nut_end_pitches=1.0, tip_clearance_mm=0.5)` で変えられます。
+ 
++コマンドラインの終わりの文と JSON の `"rule_groups"` に、指摘を「規則 × 部品の組（`B10_3` は `B10` にまとめる）」で
++数えた表（件数と一番悪い値）が出ます。1 件ずつの行は同じ規則と組で 3 件まで、残りは件数だけです。
++
+ ## 触れているか（contact）: 浮いた部品・島・ねじのかかり
+ 
+ 重なりの検査は「重なっているもの」しか見つけません。**どこにも触れていないもの**は見つかりません。
+-- 
+2.43.0
+
