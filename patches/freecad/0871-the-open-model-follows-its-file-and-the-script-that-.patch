@@ -1,0 +1,1214 @@
+From 8d2589439f3536e77552352c544db9993f32211a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 03:17:56 +0900
+Subject: [PATCH 871/873] =?UTF-8?q?=E5=A4=89=E6=9B=B4=E3=82=92=E8=A6=8B?=
+ =?UTF-8?q?=E5=BC=B5=E3=82=8B:=20the=20open=20model=20follows=20its=20file?=
+ =?UTF-8?q?=20and=20the=20script=20that=20builds=20it=20(--watch)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+LiveReload.py (no Qt, FreeCADCmd -t TestLiveReload): a debounce of the file events, a document
+read again in place (Document.restore, as Std_Revert) with its camera and selection kept, a
+script run again as FreeCADCmd runs it and the document it makes put in place of the one shown
+(or recomputed when it builds into the open one); on an error the traceback, the documents it
+made closed, the model left. The script is kept in the document (Meta WatchScript).
+
+LiveReloadGui.py: Unified_WatchChanges (a toggle, on the tool strip and the Check toolbar, Ctrl+K
+by 見張る, リロード...) and Unified_WatchScript (見張るスクリプトを選ぶ…). A QFileSystemWatcher on each
+file and its folder (a save by rename is watched again), 300 ms of quiet, a file whose signature
+we wrote or read left alone (FreeCAD's own save too), never over changes not saved (the status
+bar says so), not inside another event loop (a view's animation: reading there crashed in
+viewHome). --watch and --watch-script build.py turn it on at the start.
+FreeCAD -t TestLiveReloadGui (xvfb): the toggle, a rename-save read with the camera kept, the
+unsaved and own-save cases, a script run again and its error.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  10 +-
+ src/Mod/Unified/CMakeLists.txt                |   9 +-
+ src/Mod/Unified/CommandAliases.py             |   5 +
+ src/Mod/Unified/CommandCatalog.json           |  28 ++
+ .../translations/UnifiedWording_ja.ts         |  69 ++++
+ src/Mod/Unified/Gui/Workbench.cpp             |   4 +-
+ src/Mod/Unified/InitGui.py                    |   5 +
+ src/Mod/Unified/LiveReload.py                 | 221 ++++++++++
+ src/Mod/Unified/LiveReloadGui.py              | 380 ++++++++++++++++++
+ src/Mod/Unified/TestLiveReload.py             | 160 ++++++++
+ src/Mod/Unified/TestLiveReloadGui.py          | 161 ++++++++
+ 11 files changed, 1048 insertions(+), 4 deletions(-)
+ create mode 100644 src/Mod/Unified/LiveReload.py
+ create mode 100644 src/Mod/Unified/LiveReloadGui.py
+ create mode 100644 src/Mod/Unified/TestLiveReload.py
+ create mode 100644 src/Mod/Unified/TestLiveReloadGui.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 73cab398f..2cabf4ad6 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2665,7 +2665,9 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("check-update", "Say whether a newer release of freecad-plus is out: the newest, its file for this system, the address and the SHA256 (exit code 10 when newer)")
+     ("update", boost::program_options::value<std::string>(), "Download the newest release's file for this system into this folder and check its SHA256; on Linux it then becomes the version the launchers freecad-plus and freecadcmd-plus (~/.local/bin) start, and the launchers of earlier versions found there are pointed at it too (--no-launchers: download only)")
+     ("install-launchers", boost::program_options::value<std::string>()->implicit_value(""), "Linux: make the launchers freecad-plus and freecadcmd-plus in ~/.local/bin start this AppImage (or a given AppImage or squashfs-root folder), through one link so that they never start different versions; launchers of earlier versions found there are pointed at it too")
+-    ("no-launchers", "With --update: download only, leave the launchers as they are");
++    ("no-launchers", "With --update: download only, leave the launchers as they are")
++    ("watch", "GUI: watch the files opened (and the script of --watch-script, or the one kept in the document) and show them again when they change on disk; never over changes not saved")
++    ("watch-script", boost::program_options::value<std::string>(), "GUI: the Python script that builds the model: run again when it changes, its document put in place of the one shown (implies --watch)");
+     boost::program_options::options_description hidden("Hidden options");
+     hidden.add_options()
+     ("input-file", boost::program_options::value< std::vector<std::string> >(), "input file")
+@@ -3021,6 +3023,12 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if (vm.contains("force")) {
+         mConfig["OutputsForce"] = "1";
+     }
++    if (vm.contains("watch") || vm.contains("watch-script")) {
++        mConfig["Watch"] = "1";
++    }
++    if (vm.contains("watch-script")) {
++        mConfig["WatchScript"] = vm["watch-script"].as<std::string>();
++    }
+     // the progress of the long operations and the seconds of each step on stderr: on by default
+     // (field report 2026-12-09: 15 minutes without a word), --quiet turns it off
+     mConfig["RenderProgress"] = vm.contains("quiet") && !vm.contains("progress") ? "0" : "1";
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 8d6377e8c..d0412dd9a 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -166,8 +166,13 @@ list(APPEND Unified_Scripts HelpPages.py TestHelp.py help-index.md board.md mass
+     parts-shelf.md step-place-fit.md conversion.md update.md)
+ 
+ # Only the outputs that changed (--outputs-cache: what each output is made of, recorded in
+-# .freecad-plus/outputs.json beside the model): "FreeCADCmd -t TestOutputsCache"
+-list(APPEND Unified_Scripts OutputsCache.py TestOutputsCache.py)
++# .freecad-plus/outputs.json beside the model) and the window that follows its files and the
++# script that builds the model (変更を見張る, --watch): "FreeCADCmd -t TestOutputsCache",
++# "FreeCADCmd -t TestLiveReload", "FreeCAD -t TestLiveReloadGui"
++list(APPEND Unified_Scripts OutputsCache.py TestOutputsCache.py LiveReload.py TestLiveReload.py)
++if(BUILD_GUI)
++    list(APPEND Unified_Scripts LiveReloadGui.py TestLiveReloadGui.py)
++endif(BUILD_GUI)
+ 
+ # The A4 sheet with its title block in Japanese (the default sheet of new drawings)
+ list(APPEND Unified_Scripts A4_Landscape_JIS_ja.svg)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 339363991..1b6eb44e9 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -161,6 +161,11 @@ ALIASES = {
+     "Std_Redo": ["やり直し", "リドゥ", "Redo"],
+     "Unified_AIChat": ["AI", "チャット", "相談", "Claude"],
+     "Unified_DesignCheck": ["検査", "設計の検査", "チェック", "DRC", "Check"],
++    # 変更を見張る (LiveReloadGui.py): the file or the script that builds the model changed
++    "Unified_WatchChanges": ["変更を見張る", "見張る", "自動で読み直す", "読み直す", "開き直す", "再読み込み", "リロード",
++                             "ライブリロード", "ファイルの変更", "Watch", "Reload", "Live reload", "Auto reload"],
++    "Unified_WatchScript": ["見張るスクリプトを選ぶ", "スクリプトを見張る", "モデルを作るスクリプト", "スクリプトで作る",
++                            "Watch script", "Build script"],
+     "Unified_ImportBoard": ["基板を読み込む", "基板", "プリント基板", "KiCad", "kicad-plus", "mech", "基板と箱",
+                             "ケースと基板", "筐体", "Board", "PCB"],
+     "Unified_BoardHoles": ["基板の取付穴", "取付穴", "穴の位置合わせ", "ボス", "基板の穴", "Mounting holes"],
+diff --git a/src/Mod/Unified/CommandCatalog.json b/src/Mod/Unified/CommandCatalog.json
+index 3f517a479..ffbf2ef8b 100644
+--- a/src/Mod/Unified/CommandCatalog.json
++++ b/src/Mod/Unified/CommandCatalog.json
+@@ -52625,6 +52625,34 @@
+ "tip_en": "Puts one part against another, face to face. Click a face of the part to move, then a face of the other part (or pick both with Ctrl and press this). The first one moves",
+ "tip_ja": "部品を別の部品に面と面でくっつける。動かす部品の面をクリックし、次に相手の面をクリックする（Ctrl で 2 つ選んでから押してもよい）。先に選んだほうが動く",
+ "wb": ""
++},
++{
++"ctx": "Unified_WatchChanges",
++"en": "Watch Changes",
++"en_raw": "Watch Changes",
++"icon": "view-refresh",
++"ja": "変更を見張る",
++"module": "",
++"module_wb": "",
++"name": "Unified_WatchChanges",
++"places": [],
++"tip_en": "Show the model again when its file changes on disk, or the script that builds it (See Choose Script to Watch); never over changes not saved",
++"tip_ja": "ファイルがディスクで変わったら、またはモデルを作るスクリプトが変わったら、モデルを出し直します（「見張るスクリプトを選ぶ」）。保存していない変更の上には読み直しません",
++"wb": ""
++},
++{
++"ctx": "Unified_WatchScript",
++"en": "Choose Script to Watch...",
++"en_raw": "Choose Script to Watch...",
++"icon": "document-open",
++"ja": "見張るスクリプトを選ぶ…",
++"module": "",
++"module_wb": "",
++"name": "Unified_WatchScript",
++"places": [],
++"tip_en": "The Python script that builds this model: run again when it changes and its model shown in place of this one (kept in the document; watching is turned on)",
++"tip_ja": "このモデルを作る Python のスクリプト。変わったら実行し直し、できたモデルを今のモデルと入れ替えます（文書に覚え、見張りも始めます）",
++"wb": ""
+ }
+ ],
+ "workbenches": {
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index f414a9213..99f2b9fe4 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11950,6 +11950,75 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>先に選んだ部品を、後に選んだ部品に触れるまでまっすぐ動かします（食い込ませません）。向きはいちばん近い向き、先の部品の平らな面を選んでいればその面の外向き。重なっているときは、いちばん短い向きに出して触れたところで止めます。動かす部品、触れさせる相手の順に選んでから使います</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_WatchChanges</name>
++    <message>
++        <source>Watch Changes</source>
++        <translation>変更を見張る</translation>
++    </message>
++    <message>
++        <source>Show the model again when its file changes on disk, or the script that builds it (See Choose Script to Watch); never over changes not saved</source>
++        <translation>ファイルがディスクで変わったら、またはモデルを作るスクリプトが変わったら、モデルを出し直します（「見張るスクリプトを選ぶ」）。保存していない変更の上には読み直しません</translation>
++    </message>
++</context>
++<context>
++    <name>Unified_WatchScript</name>
++    <message>
++        <source>Choose Script to Watch...</source>
++        <translation>見張るスクリプトを選ぶ…</translation>
++    </message>
++    <message>
++        <source>The Python script that builds this model: run again when it changes and its model shown in place of this one (kept in the document; watching is turned on)</source>
++        <translation>このモデルを作る Python のスクリプト。変わったら実行し直し、できたモデルを今のモデルと入れ替えます（文書に覚え、見張りも始めます）</translation>
++    </message>
++</context>
++<context>
++    <name>LiveReload</name>
++    <message>
++        <source>{0} changed on disk; not read again: the document has changes not saved</source>
++        <translation>{0} がディスクで変わりましたが、保存していない変更があるので読み直しませんでした</translation>
++    </message>
++    <message>
++        <source>Reading {0} again failed: {1}</source>
++        <translation>{0} を読み直せませんでした: {1}</translation>
++    </message>
++    <message>
++        <source>{0} changed on disk and was read again</source>
++        <translation>{0} がディスクで変わったので読み直しました</translation>
++    </message>
++    <message>
++        <source>Running {0} again ...</source>
++        <translation>{0} を実行し直しています…</translation>
++    </message>
++    <message>
++        <source>The script {0} failed; the model shown is the one before:</source>
++        <translation>スクリプト {0} が失敗しました。表示しているのは前のモデルです:</translation>
++    </message>
++    <message>
++        <source>The script {0} failed (the report view says why)</source>
++        <translation>スクリプト {0} が失敗しました（理由はレポートビューに）</translation>
++    </message>
++    <message>
++        <source>{0} ran again</source>
++        <translation>{0} を実行し直しました</translation>
++    </message>
++    <message>
++        <source>Watching the open files for changes</source>
++        <translation>開いているファイルの変更を見張っています</translation>
++    </message>
++    <message>
++        <source>No longer watching the files</source>
++        <translation>ファイルの見張りをやめました</translation>
++    </message>
++    <message>
++        <source>The script that builds the model</source>
++        <translation>モデルを作るスクリプト</translation>
++    </message>
++    <message>
++        <source>The script {0} failed:</source>
++        <translation>スクリプト {0} が失敗しました:</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_PlaceFastener</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index 50ebf49fc..39178480b 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -368,7 +368,8 @@ Gui::ToolBarItem* Workbench::classicToolBars() const
+     check->setCommand("Unified Check");
+     *check << "Std_Measure"
+            << "Unified_DesignCheck"
+-           << "Unified_AIChat";
++           << "Unified_AIChat"
++           << "Unified_WatchChanges";
+ 
+     // Sketch tools: the toolbars of Sketcher, shown only while a sketch is edited
+     using Vis = Gui::ToolBarItem::DefaultVisibility;
+@@ -441,6 +442,7 @@ void addToolStrip(Gui::ToolBarItem& strip)
+           << "Unified_PartsShelf"
+           << "Unified_PlaceFastener"
+           << "Separator"
++          << "Unified_WatchChanges"
+           << "Unified_OtherTools";
+ }
+ }  // namespace
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 5b3aa5d3f..3fb3f935e 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -60,6 +60,11 @@ class UnifiedWorkbench(Workbench):
+         load_optional("FastenerGui")
+         # 基板を読み込む: kicad-plus の基板の機構データ（.mech.json）と、箱の穴・ボスとの位置合わせ
+         load_optional("BoardMechGui")
++        # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
++        if load_optional("LiveReloadGui"):
++            import LiveReloadGui
++
++            LiveReloadGui.start_from_command_line()
+         # AI チャット（右のドック）。AI が実行するコードは毎回、利用者の承認を取ってから
+         import AIChatGui  # noqa: F401  (Unified_AIChat, Unified_AIChatAsk)
+ 
+diff --git a/src/Mod/Unified/LiveReload.py b/src/Mod/Unified/LiveReload.py
+new file mode 100644
+index 000000000..0cb6f759b
+--- /dev/null
++++ b/src/Mod/Unified/LiveReload.py
+@@ -0,0 +1,221 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The model shown again when its file or the script that builds it changes (変更を見張る).
++
++The parts without Qt, tested headless ("FreeCADCmd -t TestLiveReload"): the debounce of the
++file events, the signature of a file, opening a document again in place (its camera and
++selection kept by the caller's view), running a script that builds a model and putting its
++document in place of the one shown. The watcher, the command and the status bar are in
++LiveReloadGui.py.
++
++A field report (2026-12): a pipeline that builds the model from a script; the user wanted the
++open window to follow the script and the .FCStd as they change.
++"""
++
++import os
++import sys
++import traceback
++
++import FreeCAD as App
++
++DELAY = 0.3  # seconds of quiet after the last event before the file is read (an editor saves
++# in several writes, or writes a copy and renames it over the file)
++META_SCRIPT = "WatchScript"  # the script kept in the document (doc.Meta), relative to its file
++
++
++class Debouncer:
++    """Events by key, let through once they have been quiet for `delay` seconds. The clock is
++    given (time.monotonic() in the GUI), so that it is tested without waiting"""
++
++    def __init__(self, delay=DELAY):
++        self.delay = delay
++        self.pending = {}  # key -> time of the last event
++
++    def poke(self, key, now):
++        self.pending[key] = now
++
++    def due(self, now):
++        """The keys quiet long enough, taken out of the pending ones (in the order poked)"""
++        ready = [k for k, t in sorted(self.pending.items(), key=lambda kv: kv[1]) if now - t >= self.delay - 1e-9]
++        for k in ready:
++            del self.pending[k]
++        return ready
++
++    def wait(self, now):
++        """Seconds until the next key is due, or None when nothing is pending"""
++        if not self.pending:
++            return None
++        return max(0.0, min(self.pending.values()) + self.delay - now)
++
++
++def signature(path):
++    """What tells that a file changed: (modification time in ns, size), None when it is not there"""
++    try:
++        st = os.stat(path)
++    except OSError:
++        return None
++    return (st.st_mtime_ns, st.st_size)
++
++
++# ------------------------------------------------------------------------------- the document
++
++
++def selection_names(selection):
++    """[(object name, [sub-element names])] of Gui.Selection.getSelectionEx(doc name)"""
++    return [(s.ObjectName, list(s.SubElementNames)) for s in selection]
++
++
++def reload_document(doc, view=None, select=None, selection=()):
++    """The document opened again from its file, in place (the same document, its window kept).
++    view: has getCamera()/setCamera() (the 3D view), or gives it when called (the window may make
++    its view again): the camera kept. select(doc, name, sub):
++    called for each (name, [subs]) of `selection` that is still in the document. Returns the
++    names selected again"""
++    if not doc.FileName or not os.path.isfile(doc.FileName):
++        raise RuntimeError("%s has no file to read again" % doc.Label)
++    current = view if callable(view) else (lambda: view)  # the GUI makes its view again
++    camera = None
++    if current() is not None:
++        try:
++            camera = current().getCamera()
++        except Exception:
++            camera = None
++    doc.restore()  # what Std_Revert does: the objects read again, in the same document
++    if camera and current() is not None:
++        try:
++            current().setCamera(camera)
++        except Exception:
++            pass
++    return _select_again(doc, select, selection)
++
++
++def _select_again(doc, select, selection):
++    kept = []
++    if select is None:
++        return kept
++    for name, subs in selection:
++        if doc.getObject(name) is None:
++            continue
++        for sub in subs or [""]:
++            try:
++                select(doc, name, sub)
++            except Exception:
++                continue
++        kept.append(name)
++    return kept
++
++
++class ScriptError(RuntimeError):
++    """The script that builds the model failed: the text has the traceback"""
++
++
++def run_script(path, argv=None):
++    """Run the script that builds the model, as FreeCADCmd runs it (__name__ "__main__",
++    sys.argv). Returns the documents it made (new ones; empty when it changed the open one).
++    On an error the documents it made are closed and ScriptError says why, with the traceback"""
++    path = os.path.abspath(path)
++    before = set(App.listDocuments())
++    with open(path, encoding="utf-8-sig") as f:
++        code = compile(f.read(), path, "exec")
++    saved_argv, saved_cwd = sys.argv, os.getcwd()
++    sys.argv = [path] + list(argv or [])
++    namespace = {"__name__": "__main__", "__file__": path, "__builtins__": __builtins__}
++    try:
++        os.chdir(os.path.dirname(path))  # the files it names are beside it
++        exec(code, namespace)
++    except SystemExit as e:
++        if e.code not in (None, 0):
++            _close_new(before)
++            raise ScriptError("%s: exit code %s" % (os.path.basename(path), e.code)) from None
++    except Exception:
++        text = traceback.format_exc()
++        _close_new(before)
++        raise ScriptError(text) from None
++    finally:
++        sys.argv = saved_argv
++        try:
++            os.chdir(saved_cwd)
++        except OSError:
++            pass
++    return [App.getDocument(n) for n in App.listDocuments() if n not in before]
++
++
++def _close_new(before):
++    for n in list(App.listDocuments()):
++        if n not in before:
++            try:
++                App.closeDocument(n)
++            except Exception:
++                pass
++
++
++def pick_new(docs):
++    """Of the documents a script made, the one it built the model in: the active one, else the
++    last one made"""
++    if not docs:
++        return None
++    active = App.ActiveDocument
++    for d in docs:
++        if active is not None and d.Name == active.Name:
++            return d
++    return docs[-1]
++
++
++def rebuild_from_script(path, old=None, view_of=None, select=None, selection=()):
++    """Run the script again and show what it made in place of `old`.
++    - It made a document: `old` is closed and the new one takes its place (its camera from the
++      old view when view_of(doc) gives the views); the script is kept in the new one.
++    - It made none: it built into the open document (it is recomputed).
++    Returns the document shown. ScriptError on an error (old untouched)"""
++    camera = None
++    if old is not None and view_of is not None:
++        try:
++            camera = view_of(old).getCamera()
++        except Exception:
++            camera = None
++    made = run_script(path)
++    new = pick_new(made)
++    if new is None:
++        target = old or App.ActiveDocument
++        if target is not None:
++            target.recompute()
++        return target
++    new.recompute()  # other documents it made (a library it opened) are left open
++    remember_script(new, path)
++    if old is not None and old.Name in App.listDocuments() and old is not new:
++        App.closeDocument(old.Name)
++    try:
++        App.setActiveDocument(new.Name)
++    except Exception:
++        pass
++    if camera and view_of is not None:
++        try:
++            view_of(new).setCamera(camera)
++        except Exception:
++            pass
++    _select_again(new, select, selection)
++    return new
++
++
++def remember_script(doc, path):
++    """The script kept in the document (doc.Meta, relative to its file when it has one) without
++    marking it changed when it is the same"""
++    stored = path
++    if doc.FileName:
++        try:
++            stored = os.path.relpath(os.path.abspath(path), os.path.dirname(doc.FileName))
++        except ValueError:
++            stored = os.path.abspath(path)
++    meta = dict(doc.Meta)
++    if meta.get(META_SCRIPT) != stored:
++        meta[META_SCRIPT] = stored
++        doc.Meta = meta
++
++
++def remembered_script(doc):
++    """The script kept in the document, as an absolute path, or None"""
++    stored = dict(doc.Meta).get(META_SCRIPT)
++    if not stored:
++        return None
++    if not os.path.isabs(stored) and doc.FileName:
++        stored = os.path.join(os.path.dirname(doc.FileName), stored)
++    return os.path.normpath(os.path.abspath(stored))
+diff --git a/src/Mod/Unified/LiveReloadGui.py b/src/Mod/Unified/LiveReloadGui.py
+new file mode 100644
+index 000000000..e980ae38a
+--- /dev/null
++++ b/src/Mod/Unified/LiveReloadGui.py
+@@ -0,0 +1,380 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""変更を見張る: the open documents follow their files and the scripts that build them.
++
++Commands: Unified_WatchChanges (a toggle; the tool strip and Ctrl+K) and Unified_WatchScript
++(見張るスクリプトを選ぶ: the script that builds the active document, kept in it). The start options
++--watch and --watch-script build.py turn it on (Application.cpp: the config Watch, WatchScript).
++
++A QFileSystemWatcher on each file and its folder (an editor that saves by writing a copy and
++renaming it over the file takes the file out of the watcher: it is put back from the folder's
++event), the events let through after 300 ms of quiet (LiveReload.Debouncer). A file whose
++signature is the one known (saved by FreeCAD itself, read already) is left alone. A document
++with changes not saved is never read over: the status bar says so.
++"""
++
++import os
++import time
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import LiveReload
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def tr(text):
++    return App.Qt.translate("LiveReload", text)
++
++
++def _status(text, ms=8000):
++    try:
++        Gui.getMainWindow().statusBar().showMessage(text, ms)
++    except Exception:
++        pass
++    App.Console.PrintMessage(text + "\n")
++
++
++def _view_of(doc):
++    gd = Gui.getDocument(doc.Name) if doc is not None else None
++    view = gd.ActiveView if gd is not None else None
++    return view if view is not None and hasattr(view, "getCamera") else None
++
++
++def _modified(doc):
++    gd = Gui.getDocument(doc.Name)
++    return bool(gd is not None and gd.Modified)
++
++
++def _select(doc, name, sub):
++    Gui.Selection.addSelection(doc.Name, name, sub)
++
++
++class Watcher(QtCore.QObject):
++    """The files watched: {path: ("file" | "script", document name)}"""
++
++    def __init__(self, parent=None):
++        super().__init__(parent)
++        self.fs = QtCore.QFileSystemWatcher(self)
++        self.fs.fileChanged.connect(self._changed)
++        self.fs.directoryChanged.connect(self._folder_changed)
++        self.debounce = LiveReload.Debouncer()
++        self.timer = QtCore.QTimer(self)
++        self.timer.setSingleShot(True)
++        self.timer.timeout.connect(self._fire)
++        self.poll = QtCore.QTimer(self)  # documents opened or saved under another name meanwhile
++        self.poll.setInterval(1000)
++        self.poll.timeout.connect(self.refresh)
++        self.watched = {}  # path -> [kind, document name]
++        self.known = {}  # path -> signature last read or written by us
++        self.scripts = {}  # document name -> script given for it (--watch-script, the command)
++        self.active = False
++        self.busy = False
++        self.reloads = 0  # what was done, for the tests
++        self.skipped = 0
++
++    # --------------------------------------------------------------------- on and off
++    def start(self):
++        self.active = True
++        App.addDocumentObserver(self._observer())
++        self.refresh()
++        self.poll.start()
++
++    def stop(self):
++        self.active = False
++        self.poll.stop()
++        self.timer.stop()
++        self.debounce.pending.clear()
++        paths = self.fs.files() + self.fs.directories()
++        if paths:
++            self.fs.removePaths(paths)
++        self.watched.clear()
++        try:
++            App.removeDocumentObserver(self._observer())
++        except Exception:
++            pass
++
++    def _observer(self):
++        if not hasattr(self, "_obs"):
++            self._obs = _SaveObserver(self)
++        return self._obs
++
++    def set_script(self, doc, path):
++        """The script that builds this document: watched, and kept in the document"""
++        path = os.path.abspath(path)
++        self.scripts[doc.Name] = path
++        gd = Gui.getDocument(doc.Name)
++        was = gd.Modified if gd is not None else False
++        try:
++            LiveReload.remember_script(doc, path)
++        except Exception:
++            pass
++        if gd is not None and not was:
++            gd.Modified = False  # kept with the next save; not a change that stops the reading
++        if self.active:
++            self.refresh()
++
++    def refresh(self):
++        """The files of the open documents and their scripts put under watch"""
++        if not self.active:
++            return
++        want = {}
++        for name in App.listDocuments():
++            doc = App.getDocument(name)
++            if doc.FileName:
++                want[os.path.abspath(doc.FileName)] = ["file", name]
++            script = self.scripts.get(name) or LiveReload.remembered_script(doc)
++            if script:
++                want[script] = ["script", name]
++        for path in list(self.watched):
++            if path not in want:
++                self.fs.removePath(path)
++                del self.watched[path]
++        for path, entry in want.items():
++            if path not in self.watched:
++                self.known.setdefault(path, LiveReload.signature(path))
++            self.watched[path] = entry
++            self._watch(path)
++
++    def _watch(self, path):
++        if os.path.exists(path) and path not in self.fs.files():
++            self.fs.addPath(path)
++        folder = os.path.dirname(path)
++        if os.path.isdir(folder) and folder not in self.fs.directories():
++            self.fs.addPath(folder)
++
++    # --------------------------------------------------------------------- the events
++    def _changed(self, path):
++        if path in self.watched:
++            self.debounce.poke(path, time.monotonic())
++            self._arm()
++
++    def _folder_changed(self, folder):
++        # a save by rename: the new file is not watched any more; put it back, and look at it
++        for path in self.watched:
++            if os.path.dirname(path) == folder and LiveReload.signature(path) != self.known.get(path):
++                self._watch(path)
++                self.debounce.poke(path, time.monotonic())
++        self._arm()
++
++    def _arm(self):
++        wait = self.debounce.wait(time.monotonic())
++        if wait is not None:
++            self.timer.start(int(wait * 1000) + 10)
++
++    def _fire(self):
++        if QtCore.QThread.currentThread().loopLevel() > 1:
++            # inside another event loop: a view's animation (ViewHome waits for it in a loop of its
++            # own; reading the document there pulled the view from under it: a crash) or a dialog.
++            # Read once it is over
++            self.timer.start(300)
++            return
++        for path in self.debounce.due(time.monotonic()):
++            self.handle(path)
++        self._arm()
++
++    def handle(self, path):
++        """A watched file changed (after the quiet time): read again or run again"""
++        entry = self.watched.get(path)
++        if entry is None or self.busy:
++            return
++        sig = LiveReload.signature(path)
++        if sig is None or sig == self.known.get(path):
++            return  # gone for a moment (a rename), or what we read or saved ourselves
++        kind, name = entry
++        doc = App.listDocuments().get(name)
++        if doc is not None and _modified(doc):
++            self.skipped += 1
++            _status(tr("{0} changed on disk; not read again: the document has changes not saved").format(
++                os.path.basename(path)))
++            return
++        self.known[path] = sig
++        self.busy = True
++        try:
++            if kind == "file" and doc is not None:
++                self._reload(doc)
++            elif kind == "script":
++                self._rerun(path, doc)
++        finally:
++            self.busy = False
++        self.refresh()
++
++    def _reload(self, doc):
++        selection = LiveReload.selection_names(Gui.Selection.getSelectionEx(doc.Name))
++        Gui.Selection.clearSelection()
++        try:
++            LiveReload.reload_document(doc, view=lambda: _view_of(doc))
++            # the window makes its objects again after the reading: the selection put back after it
++            QtWidgets.QApplication.processEvents()
++            Gui.Selection.clearSelection()
++            LiveReload._select_again(doc, _select, selection)
++        except Exception as e:
++            App.Console.PrintError(tr("Reading {0} again failed: {1}").format(doc.FileName, e) + "\n")
++            return
++        self.known[os.path.abspath(doc.FileName)] = LiveReload.signature(doc.FileName)
++        self.reloads += 1
++        _status(tr("{0} changed on disk and was read again").format(os.path.basename(doc.FileName)))
++
++    def _rerun(self, path, doc):
++        selection = LiveReload.selection_names(Gui.Selection.getSelectionEx(doc.Name)) if doc else []
++        old_name = doc.Name if doc is not None else None
++        _status(tr("Running {0} again ...").format(os.path.basename(path)), 0)
++        QtWidgets.QApplication.processEvents()
++        try:
++            new = LiveReload.rebuild_from_script(path, old=doc, view_of=_view_of, select=_select,
++                                                 selection=selection)  # fmt: skip
++        except LiveReload.ScriptError as e:
++            App.Console.PrintError(tr("The script {0} failed; the model shown is the one before:").format(path)
++                                   + "\n" + str(e) + "\n")  # fmt: skip
++            _status(tr("The script {0} failed (the report view says why)").format(os.path.basename(path)))
++            return
++        except Exception as e:  # a bug here: said, the window goes on
++            App.Console.PrintError("LiveReload: %s\n" % e)
++            return
++        if new is not None:
++            if old_name and new.Name != old_name:
++                self.scripts.pop(old_name, None)
++            self.scripts[new.Name] = path
++            if new.FileName:  # the script saved it: that file is what it wrote, not a change to read
++                self.known[os.path.abspath(new.FileName)] = LiveReload.signature(new.FileName)
++            gd = Gui.getDocument(new.Name)
++            if gd is not None:
++                gd.Modified = False  # what the script made: a change by hand after it stops the next run
++        self.reloads += 1
++        _status(tr("{0} ran again").format(os.path.basename(path)))
++
++    def saved(self, filename):
++        """FreeCAD wrote this file: not a change from outside"""
++        path = os.path.abspath(filename)
++        self.known[path] = LiveReload.signature(path)
++
++
++class _SaveObserver:
++    def __init__(self, watcher):
++        self.watcher = watcher
++
++    def slotFinishSaveDocument(self, doc, filename):
++        self.watcher.saved(filename)
++
++    def slotDeletedDocument(self, doc):
++        QtCore.QTimer.singleShot(0, self.watcher.refresh)
++
++
++_watcher = None
++
++
++def watcher():
++    global _watcher
++    if _watcher is None:
++        _watcher = Watcher(Gui.getMainWindow())
++    return _watcher
++
++
++def set_watching(on):
++    """Turn watching on or off (the command's check mark follows)"""
++    w = watcher()
++    if on and not w.active:
++        w.start()
++        _status(tr("Watching the open files for changes"))
++    elif not on and w.active:
++        w.stop()
++        _status(tr("No longer watching the files"))
++    action = _action()
++    if action is not None and action.isChecked() != bool(on):
++        action.blockSignals(True)
++        action.setChecked(bool(on))
++        action.blockSignals(False)
++
++
++def _action():
++    try:
++        cmd = Gui.Command.get("Unified_WatchChanges")
++        action = cmd.getAction()
++        return action[0] if action else None
++    except Exception:
++        return None
++
++
++class WatchChangesCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "view-refresh",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_WatchChanges", "Watch Changes"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_WatchChanges",
++                "Show the model again when its file changes on disk, or the script that builds it "
++                "(See Choose Script to Watch); never over changes not saved",
++            ),
++            "Checkable": False,
++        }
++
++    def IsActive(self):
++        return True
++
++    def Activated(self, checked=None):
++        # a checkable command gets the new state; from Gui.runCommand without one: switched
++        set_watching(not watcher().active if checked is None else bool(checked))
++
++
++class WatchScriptCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "document-open",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_WatchScript", "Choose Script to Watch..."),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_WatchScript",
++                "The Python script that builds this model: run again when it changes and its model shown in "
++                "place of this one (kept in the document; watching is turned on)",
++            ),
++        }
++
++    def IsActive(self):
++        return App.ActiveDocument is not None
++
++    def Activated(self):
++        doc = App.ActiveDocument
++        start = LiveReload.remembered_script(doc) or os.path.dirname(doc.FileName or "") or os.getcwd()
++        path, _ = QtWidgets.QFileDialog.getOpenFileName(Gui.getMainWindow(), tr("The script that builds the model"),
++                                                        start, "Python (*.py *.FCMacro)")  # fmt: skip
++        if not path:
++            return
++        watcher().set_script(doc, path)
++        set_watching(True)
++
++
++Gui.addCommand("Unified_WatchChanges", WatchChangesCommand())
++Gui.addCommand("Unified_WatchScript", WatchScriptCommand())
++
++
++def start_from_command_line():
++    """--watch, --watch-script build.py: on at the start; the script run once when no model is
++    open (it shows the model)"""
++    if App.ConfigGet("Watch") != "1":
++        return
++    script = App.ConfigGet("WatchScript")
++
++    def go():
++        w = watcher()
++        if script:
++            path = os.path.abspath(script)
++            doc = App.ActiveDocument
++            if doc is None:
++                try:
++                    doc = LiveReload.rebuild_from_script(path)
++                except LiveReload.ScriptError as e:
++                    App.Console.PrintError(tr("The script {0} failed:").format(path) + "\n" + str(e) + "\n")
++                    doc = None
++            w.known[path] = LiveReload.signature(path)
++            if doc is not None:
++                w.scripts[doc.Name] = path
++                gd = Gui.getDocument(doc.Name)
++                if gd is not None and not doc.FileName:
++                    gd.Modified = False
++        set_watching(True)
++
++    QtCore.QTimer.singleShot(0, go)
+diff --git a/src/Mod/Unified/TestLiveReload.py b/src/Mod/Unified/TestLiveReload.py
+new file mode 100644
+index 000000000..9fc6c6d43
+--- /dev/null
++++ b/src/Mod/Unified/TestLiveReload.py
+@@ -0,0 +1,160 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# 変更を見張る without the GUI (LiveReload.py): the debounce of the file events, a document read
++# again in place with its camera and selection, a script run again and its document put in place:
++#   FreeCADCmd -t TestLiveReload
++
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++
++import LiveReload
++
++
++class DebounceTest(unittest.TestCase):
++    def test_a_burst_of_events_goes_through_once_after_the_quiet_time(self):
++        d = LiveReload.Debouncer(0.3)
++        self.assertIsNone(d.wait(0.0))
++        for t in (0.0, 0.1, 0.2, 0.35):  # an editor writing in several steps
++            d.poke("a.FCStd", t)
++        self.assertEqual(d.due(0.5), [])  # 0.15 s after the last one
++        self.assertAlmostEqual(d.wait(0.5), 0.15)
++        self.assertEqual(d.due(0.65), ["a.FCStd"])
++        self.assertEqual(d.due(2.0), [])  # once
++        self.assertIsNone(d.wait(2.0))
++
++    def test_keys_are_apart(self):
++        d = LiveReload.Debouncer(0.3)
++        d.poke("a", 0.0)
++        d.poke("b", 0.2)
++        self.assertEqual(d.due(0.3), ["a"])
++        self.assertAlmostEqual(d.wait(0.3), 0.2)
++        d.poke("b", 0.4)  # poked again: waits again
++        self.assertEqual(d.due(0.6), [])
++        self.assertEqual(d.due(0.7), ["b"])
++
++
++class _View:
++    def __init__(self):
++        self.camera = "#Inventor V2.1 ascii\nOrthographicCamera { position 1 2 3 }"
++        self.set = []
++
++    def getCamera(self):
++        return self.camera
++
++    def setCamera(self, camera):
++        self.set.append(camera)
++        self.camera = camera
++
++
++class ReloadTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.path = os.path.join(self.tmp, "m.FCStd")
++        doc = App.newDocument("LRSource")
++        doc.addObject("Part::Box", "Box")
++        doc.recompute()
++        doc.saveAs(self.path)
++        App.closeDocument(doc.Name)
++
++    def tearDown(self):
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _write_other(self, length):
++        """The file written by someone else: another document saved and renamed over it"""
++        other = App.newDocument("LROther")
++        box = other.addObject("Part::Box", "Box")
++        box.Length = length
++        other.addObject("Part::Cylinder", "Cylinder")
++        other.recompute()
++        tmp = os.path.join(self.tmp, "other.FCStd")
++        other.saveAs(tmp)
++        App.closeDocument(other.Name)
++        os.replace(tmp, self.path)
++
++    def test_read_again_in_place_camera_and_selection_kept(self):
++        doc = App.openDocument(self.path)
++        sig = LiveReload.signature(self.path)
++        self._write_other(42)
++        self.assertNotEqual(LiveReload.signature(self.path), sig)
++        view, picked = _View(), []
++        camera = view.camera
++        kept = LiveReload.reload_document(doc, view=view, select=lambda d, n, s: picked.append((n, s)),
++                                          selection=[("Box", ["Face6"]), ("Gone", [""])])  # fmt: skip
++        self.assertIn(doc.Name, App.listDocuments())  # the same document
++        self.assertEqual(doc.Box.Length.Value, 42)
++        self.assertIsNotNone(doc.getObject("Cylinder"))
++        self.assertEqual(view.camera, camera)
++        self.assertEqual(view.set, [camera])
++        self.assertEqual(kept, ["Box"])
++        self.assertEqual(picked, [("Box", "Face6")])
++
++    def test_script_makes_a_new_document_in_place_of_the_old(self):
++        script = os.path.join(self.tmp, "build.py")
++        with open(script, "w", encoding="utf-8") as f:
++            f.write("import FreeCAD as App\nd = App.newDocument('Built')\nb = d.addObject('Part::Box', 'Box')\n"
++                    "b.Length = 7\nd.recompute()\n")  # fmt: skip
++        old = App.openDocument(self.path)
++        view = _View()
++        new = LiveReload.rebuild_from_script(script, old=old, view_of=lambda d: view)
++        self.assertNotIn("LRSource", [App.getDocument(n).Label for n in App.listDocuments()])
++        self.assertEqual(new.Box.Length.Value, 7)
++        self.assertEqual(LiveReload.remembered_script(new), os.path.abspath(script))
++        self.assertEqual(view.set, [view.camera])
++        # run again after a change: the document it made replaces the one shown
++        with open(script, "a", encoding="utf-8") as f:
++            f.write("b.Length = 9\nd.recompute()\n")
++        newer = LiveReload.rebuild_from_script(script, old=new)
++        self.assertEqual(newer.Box.Length.Value, 9)
++        self.assertEqual(len(App.listDocuments()), 1)
++
++    def test_script_that_builds_into_the_open_document(self):
++        script = os.path.join(self.tmp, "into.py")
++        with open(script, "w", encoding="utf-8") as f:
++            f.write("import FreeCAD as App\nd = App.ActiveDocument\nfor o in d.Objects:\n    d.removeObject(o.Name)\n"
++                    "d.addObject('Part::Sphere', 'Ball')\n")  # fmt: skip
++        doc = App.openDocument(self.path)
++        App.setActiveDocument(doc.Name)
++        shown = LiveReload.rebuild_from_script(script, old=doc)
++        self.assertIs(shown, doc)
++        self.assertEqual([o.Name for o in doc.Objects], ["Ball"])
++
++    def test_a_failing_script_leaves_the_model_and_closes_what_it_made(self):
++        script = os.path.join(self.tmp, "bad.py")
++        with open(script, "w", encoding="utf-8") as f:
++            f.write("import FreeCAD as App\nApp.newDocument('Half')\nraise ValueError('broken on line 3')\n")
++        doc = App.openDocument(self.path)
++        names = set(App.listDocuments())
++        with self.assertRaises(LiveReload.ScriptError) as cm:
++            LiveReload.rebuild_from_script(script, old=doc)
++        self.assertIn("ValueError: broken on line 3", str(cm.exception))
++        self.assertIn("line 3", str(cm.exception))
++        self.assertEqual(set(App.listDocuments()), names)
++        self.assertIsNotNone(doc.getObject("Box"))
++
++
++class SearchTest(unittest.TestCase):
++    """Ctrl+K finds 変更を見張る and 見張るスクリプトを選ぶ by the words people use"""
++
++    def test_words(self):
++        import CommandAliases
++        import CommandSearchCore as core
++
++        entries = core.prepare(core.load_catalog()["commands"], CommandAliases.ALIASES)
++        placed = {"Unified_WatchChanges"}
++        for query in ("変更を見張る", "見張る", "リロード", "再読み込み", "自動で読み直す", "Live reload", "Watch"):
++            found = core.search(query, entries, placed=placed)
++            self.assertTrue(found, query)
++            self.assertEqual(found[0]["name"], "Unified_WatchChanges", query)
++        for query in ("見張るスクリプトを選ぶ", "スクリプトを見張る", "Watch script"):
++            found = core.search(query, entries, placed=placed)
++            self.assertTrue(found, query)
++            self.assertEqual(found[0]["name"], "Unified_WatchScript", query)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/TestLiveReloadGui.py b/src/Mod/Unified/TestLiveReloadGui.py
+new file mode 100644
+index 000000000..32d0fff6c
+--- /dev/null
++++ b/src/Mod/Unified/TestLiveReloadGui.py
+@@ -0,0 +1,161 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# 変更を見張る in the window (LiveReloadGui.py): the toggle command, a file changed on disk read
++# again with the camera kept (also when written by rename), never over changes not saved, and a
++# script run again. Needs the GUI (a screen, or xvfb):
++#   FreeCAD -t TestLiveReloadGui
++
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import LiveReloadGui
++
++
++def wait_for(test, ms=5000):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++        if test():
++            return True
++    return test()
++
++
++def _placed(camera):
++    """Where the camera is and where it looks (the clipping planes follow the model)"""
++    return [l.strip() for l in camera.splitlines() if l.strip().split(" ")[0] in ("position", "orientation")]
++
++
++def wait(ms):
++    wait_for(lambda: False, ms)
++
++
++class WatchGuiTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.path = os.path.join(self.tmp, "watched.FCStd")
++        try:
++            import CheckOnSave
++
++            CheckOnSave.set_enabled(False)
++        except Exception:
++            pass
++        doc = App.newDocument("Watched")
++        doc.addObject("Part::Box", "Box")
++        doc.recompute()
++        doc.saveAs(self.path)
++        App.closeDocument(doc.Name)
++        Gui.getMainWindow().showMaximized()
++        self.doc = App.openDocument(self.path)
++        wait(1000)  # the home view of a file just opened (ViewOnOpen) done before the test
++
++    def tearDown(self):
++        LiveReloadGui.set_watching(False)
++        for name in list(App.listDocuments()):
++            gd = Gui.getDocument(name)
++            if gd is not None:
++                gd.Modified = False
++            App.closeDocument(name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _write_other(self, length, by_rename=True):
++        other = App.newDocument("Other")
++        box = other.addObject("Part::Box", "Box")
++        box.Length = length
++        other.addObject("Part::Cylinder", "Cylinder")
++        other.recompute()
++        tmp = os.path.join(self.tmp, "other.FCStd") if by_rename else self.path
++        if by_rename:
++            other.saveAs(tmp)
++        else:
++            other.saveCopy(tmp)
++        App.closeDocument(other.Name)
++        if by_rename:
++            os.replace(tmp, self.path)  # as an editor that saves by rename
++
++    def test_the_toggle_command(self):
++        self.assertIn("Unified_WatchChanges", Gui.listCommands())
++        self.assertIn("Unified_WatchScript", Gui.listCommands())
++        action = Gui.Command.get("Unified_WatchChanges").getAction()[0]
++        self.assertTrue(action.isCheckable())
++        self.assertFalse(action.isChecked())
++        action.trigger()
++        self.assertTrue(action.isChecked())
++        self.assertTrue(LiveReloadGui.watcher().active)
++        self.assertIn(os.path.abspath(self.path), LiveReloadGui.watcher().fs.files())
++        action.trigger()
++        self.assertFalse(action.isChecked())
++        self.assertFalse(LiveReloadGui.watcher().active)
++        self.assertEqual(LiveReloadGui.watcher().fs.files(), [])
++
++    def test_a_file_changed_on_disk_is_read_again_camera_kept(self):
++        view = Gui.getDocument(self.doc.Name).ActiveView
++        view.viewTop()
++        view.fitAll()
++        camera = view.getCamera()
++        LiveReloadGui.set_watching(True)
++        w = LiveReloadGui.watcher()
++        before = w.reloads
++        self._write_other(42)  # (closing its document here clears the selection: picked after)
++        Gui.Selection.addSelection(self.doc.Name, "Box", "Face1")
++        self.assertTrue(wait_for(lambda: w.reloads > before), "not read again")
++        self.assertEqual(self.doc.Box.Length.Value, 42)
++        self.assertIsNotNone(self.doc.getObject("Cylinder"))
++        self.assertEqual(_placed(Gui.getDocument(self.doc.Name).ActiveView.getCamera()), _placed(camera))
++        self.assertEqual([s.ObjectName for s in Gui.Selection.getSelectionEx(self.doc.Name)], ["Box"])
++        # still watched after the rename: a second change is read too
++        before = w.reloads
++        self._write_other(55)
++        self.assertTrue(wait_for(lambda: w.reloads > before), "the file was lost after a rename")
++        self.assertEqual(self.doc.Box.Length.Value, 55)
++
++    def test_never_over_changes_not_saved_nor_its_own_save(self):
++        LiveReloadGui.set_watching(True)
++        w = LiveReloadGui.watcher()
++        self.doc.Box.Length = 21
++        self.doc.recompute()
++        Gui.getDocument(self.doc.Name).Modified = True
++        reloads, skipped = w.reloads, w.skipped
++        self._write_other(42)
++        self.assertTrue(wait_for(lambda: w.skipped > skipped), "no notice")
++        self.assertEqual(w.reloads, reloads)
++        self.assertEqual(self.doc.Box.Length.Value, 21)
++        self.doc.save()  # FreeCAD's own save: not read again
++        Gui.getDocument(self.doc.Name).Modified = False
++        wait(1200)
++        self.assertEqual(w.reloads, reloads)
++        self.assertEqual(self.doc.Box.Length.Value, 21)
++
++    def test_a_script_run_again_when_it_changes(self):
++        script = os.path.join(self.tmp, "build.py")
++        with open(script, "w", encoding="utf-8") as f:
++            f.write("import FreeCAD as App\nd = App.newDocument('Built')\nb = d.addObject('Part::Box', 'Box')\n"
++                    "b.Length = 7\nd.recompute()\n")  # fmt: skip
++        w = LiveReloadGui.watcher()
++        w.set_script(self.doc, script)
++        LiveReloadGui.set_watching(True)
++        before = w.reloads
++        with open(script, "a", encoding="utf-8") as f:
++            f.write("b.Length = 9\nd.recompute()\n")
++        self.assertTrue(wait_for(lambda: w.reloads > before), "the script was not run again")
++        shown = App.ActiveDocument
++        self.assertEqual(shown.Label, "Built")
++        self.assertEqual(shown.Box.Length.Value, 9)
++        self.assertNotIn("Watched", App.listDocuments())
++        # an error: said, the model stays
++        before = w.reloads
++        with open(script, "a", encoding="utf-8") as f:
++            f.write("raise ValueError('broken')\n")
++        wait(1500)
++        self.assertEqual(w.reloads, before)
++        self.assertIn(shown.Name, App.listDocuments())
++        self.assertEqual(App.getDocument(shown.Name).Box.Length.Value, 9)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

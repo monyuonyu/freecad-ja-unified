@@ -23,6 +23,7 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも�
 | ページ | 何をするか | `--help` の話題 |
 |---|---|---|
 | [部品の棚](parts-shelf.md) | ねじ・ナット・座金（JIS）、アルミフレーム、会社の部品をクリックで入れる | — |
+| [部品表と購入の情報](bom.md) | 部品表を CSV に。品番・型番・購入先・URL・単価を部品に持ち、通貨ごとの合計と足りない欄 | `bom` |
 | [ねじを置く](fasteners.md) | ボルト・座金・ナットを置き、キリ穴とタップ穴を開ける。JIS の長さ、穴の表と部品表 | `fasteners` |
 | [メーカーの STEP を調べて置く](step-place-fit.md) | STEP の形の情報、面と軸で置く、密着させる、収まりの確認 | `step` |
 
@@ -30,7 +31,9 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも�
 
 | ページ | 何をするか | `--help` の話題 |
 |---|---|---|
+| [図面を作る](drawings.md) | 3D のモデルから部品図: 中心線、全体・穴の位置・段・長穴の寸法、穴の表の記号、重ならない並べ方 | `drawings` |
 | [形式の変換と書き出し](conversion.md) | `-o` で形式を変える、DWG の平面図、ブラウザの 3D、SVG・PowerPoint、図面の PDF、板の切断図 | `export`・`drawings` |
+| [変わった分だけ作り直す・変更を見張る](rebuild-watch.md) | 変わった出力だけを作り直す（`--outputs-cache`）、ファイルやスクリプトが変わったら画面に出し直す（`--watch`） | `rebuild` |
 | [更新とランチャー](update.md) | 新しい版の確認と取得、`freecad-plus`・`freecadcmd-plus` のランチャー | `update` |
 
 スクリプトから使う関数の一覧は `FreeCADCmd --help scripts`、そのまま貼って使える流れは `FreeCADCmd --help examples` にあります。
@@ -47,8 +50,12 @@ FreeCADCmd model.FCStd --design-check --design-check-out check1.json
 # 直したら前回と比べる
 FreeCADCmd model.FCStd --design-check --compare check1.json --design-check-out check2.json
 
-# 図面を PDF に、絵を PNG に
+# 図面を PDF に（ページが無ければ寸法つきの図面を作る）、絵を PNG に
 FreeCADCmd model.FCStd --export-drawings sheet.pdf --check-layout
+FreeCADCmd part.step -o part.pdf
+
+# 部品表（品番・購入先・URL・単価と足りない欄）
+FreeCADCmd model.FCStd --bom-fields buy.json --bom 部品表.csv
 FreeCADCmd model.FCStd --render iso.png --view iso
 ```
 

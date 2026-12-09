@@ -1,0 +1,1182 @@
+From b3d8155ac73e3528c2e560888a43220b30f8906e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 03:17:45 +0900
+Subject: [PATCH 870/873] --outputs-cache: only the outputs whose model,
+ options or release changed are made again
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Field report: a script-built model, then its drawings, STL, 3D page and pictures, 15 minutes
+each time. Each output a run writes is recorded in .freecad-plus/outputs.json beside the model
+(OutputsCache.py): a key of the objects it is made of (type, properties, the BRep of the shape
+without triangles or flags, the colours saved with the file; the drawing pages left out of the
+3D outputs), the options that shape it (and the bytes of the files they name) and the release,
+and the digest of each file written. With --outputs-cache (or Mod/Unified/OutputsCache) an
+output whose key is the same and whose files are there as written is skipped:
+"変わっていないので飛ばした: x.png". --force makes everything again.
+
+Covered: -o (key made before the export, which tessellates), --render, --render-list a picture
+at a time, --export-svg/-polygons/-pptx, --export-web, --export-drawings (with
+--no-dimensions in the key), --export-plates a plate at a time, --mass file, --bom (with the
+bytes of --bom-fields) and --design-check-out (its exit code kept).
+
+Synthetic model, 120 plates with holes and fillets, 4 pictures 1600x1200, web page, SVG, mass,
+STL and plates: 17.5 s, unchanged 1.0 s (128 skipped); the digests take 0.16 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp             |  40 ++-
+ src/Mod/Part/PartViews.py           |  83 +++++-
+ src/Mod/Unified/Bom.py              |  12 +
+ src/Mod/Unified/CMakeLists.txt      |   4 +
+ src/Mod/Unified/DesignCheck.py      |  26 ++
+ src/Mod/Unified/MassReport.py       |  17 +-
+ src/Mod/Unified/OutputsCache.py     | 408 ++++++++++++++++++++++++++++
+ src/Mod/Unified/PlateCut.py         |  65 ++++-
+ src/Mod/Unified/TestOutputsCache.py | 253 +++++++++++++++++
+ 9 files changed, 879 insertions(+), 29 deletions(-)
+ create mode 100644 src/Mod/Unified/OutputsCache.py
+ create mode 100644 src/Mod/Unified/TestOutputsCache.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 5bfcce9f3..73cab398f 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2609,7 +2609,9 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("export-plates", boost::program_options::value<std::string>(), "Write full-size cutting drawings of the flat plates (a solid with two large flat faces as far apart as it is thick, thin beside its other sizes) into this folder: <name>.dxf (mm) and <name>.svg (1:1, to print at 100 %) of each, and plates.json (thickness, size, holes)")
+     ("export-mjcf", boost::program_options::value<std::string>(), "Write a rough MuJoCo model (MJCF): the parts as bodies with mass, centre of mass and inertia (material density, else 7850 kg/m3), a box each for contacts, the assembly's joints as hinges and slides (loops as equality constraints)")
+     ("mjcf-density", boost::program_options::value<std::string>(), "With --export-mjcf: a JSON file of densities and masses by part name: {\"density\": {\"Floor_*\": 2700}, \"mass\": {\"PSU_*\": 0.3}}")
+-    ("mjcf-mesh", "With --export-mjcf: also each part's mesh (STL next to the file) for the looks");
++    ("mjcf-mesh", "With --export-mjcf: also each part's mesh (STL next to the file) for the looks")
++    ("outputs-cache", "Make again only the outputs whose model, options or release changed (-o, --render, --render-list a picture each, --export-*, --export-plates a plate each, --mass, --bom, --design-check-out): the others are left as they are, \"skipped, unchanged\". Each run records what each output is made of in .freecad-plus/outputs.json beside the model (also the preference Mod/Unified/OutputsCache)")
++    ("force", "With --outputs-cache: make every output again (and record it)");
+     boost::program_options::options_description unified_checks("Checks of the design (freecad-plus)");
+     unified_checks.add_options()
+     ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlap check alone: overlaps, and parts floating or screws as 'all' says them), sweep (parts turned, --sweep), contact (parts touching nothing, clusters not joined to the ground --ground, screws in no thread; also in all); several with commas: interference,sweep")
+@@ -3013,6 +3015,12 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if (vm.contains("no-dimensions")) {
+         mConfig["DrawingNoDimensions"] = "1";
+     }
++    if (vm.contains("outputs-cache") || vm.contains("force")) {
++        mConfig["OutputsCache"] = "1";  // --force: made again, and recorded for the next run
++    }
++    if (vm.contains("force")) {
++        mConfig["OutputsForce"] = "1";
++    }
+     // the progress of the long operations and the seconds of each step on stderr: on by default
+     // (field report 2026-12-09: 15 minutes without a word), --quiet turns it off
+     mConfig["RenderProgress"] = vm.contains("quiet") && !vm.contains("progress") ? "0" : "1";
+@@ -4104,6 +4112,26 @@ void Application::processCmdLineFiles()
+         // selects them in the GUI (Mod/Unified/CliExport.py). Every object of the document was
+         // given: the features of a body were written next to it (4 solids, 4.1 times the volume)
+         // and the parts of an App::Part twice, once 100 mm off (conversion survey 2026-12-08)
++        // --outputs-cache: the file left as it is when what it is made of did not change
++        // (Mod/Unified/OutputsCache.py); the key is made before the export, which may tessellate
++        bool unchanged = false;
++        if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
++            try {
++                Base::PyGILStateLocker lock;
++                const Py::Object result = Base::Interpreter().runStringObject(
++                    ("__import__('OutputsCache').cli_output_unchanged('" + output + "')").c_str());
++                unchanged = result.isTrue();
++            }
++            catch (const Base::PyException& e) {
++                if (std::string(e.getErrorType()).find("ModuleNotFoundError") == std::string::npos) {
++                    reportScriptError("OutputsCache", e);  // a bug: the file is written, as without
++                }
++            }
++        }
++        if (unchanged) {
++            exported = true;
++            mods.clear();
++        }
+         bool chosen = false;
+         if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+             try {
+@@ -4177,6 +4205,14 @@ void Application::processCmdLineFiles()
+                 exported = false;
+             }
+         }
++        if (exported && !unchanged) {
++            try {
++                Base::Interpreter().runString(
++                    ("__import__('OutputsCache').cli_output_written('" + output + "')").c_str());
++            }
++            catch (const Base::PyException&) {  // without the Unified module: nothing recorded
++            }
++        }
+         if (!exported) {
+             failed.push_back(it->second);
+             for (const auto& folder : madeFolders) {  // the deepest first; only while empty
+@@ -4185,7 +4221,7 @@ void Application::processCmdLineFiles()
+                 }
+             }
+         }
+-        else if (cfg.contains("RenderProgress") && cfg.at("RenderProgress") == "1") {
++        else if (cfg.contains("RenderProgress") && cfg.at("RenderProgress") == "1" && !unchanged) {
+             // the file and its size in one line (nothing was said on success, 2026-12); on stderr
+             // with the progress, so that stdout stays the output's (a pipe, --json); not with --quiet
+             std::cerr << "書き出した: " << it->second << "（" << sizeText(fs::file_size(target, ec)) << "）"
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 82216a5c4..dedfe2917 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1427,10 +1427,12 @@ def cli_colors(doc, spec):
+ RENDER_LIST_KEYS = {"name", "view", "section", "region", "focus", "size", "style", "up", "section_color"}
+ 
+ 
+-def render_many(doc, spec, **base):
++def render_many(doc, spec, cache=None, cache_options=None, **base):
+     """Several pictures from one opened file (--render-list): a JSON file or list of
+     {"name": "out.png", "view", "section", "region", "focus", "size", "style", "up", "section_color"};
+-    what an entry leaves out comes from the other options. Returns the files written"""
++    what an entry leaves out comes from the other options. Returns the files written.
++    cache: an OutputsCache.Run; an entry whose picture is unchanged is not drawn again (its key:
++    the entry, cache_options and the document)"""
+     import os
+ 
+     if isinstance(spec, str):
+@@ -1477,7 +1479,15 @@ def render_many(doc, spec, **base):
+             u = e["up"]
+             kw["up"] = App.Vector(*(u if isinstance(u, (list, tuple)) else _numbers(u, 3, "up")))
+         path = e["name"] if os.path.isabs(e["name"]) else os.path.join(here, e["name"])
+-        written += render(doc, path, view=view, **kw)
++        if cache is None:
++            written += render(doc, path, view=view, **kw)
++            continue
++        key = cache.key("--render-list", dict(cache_options or {}, entry=json.dumps(e, sort_keys=True)))
++        if cache.skip(path, key):
++            continue
++        files = render(doc, path, view=view, **kw)
++        cache.record(path, key, files=files)
++        written += files
+     return written
+ 
+ 
+@@ -1547,6 +1557,38 @@ def _step(label):
+         return contextlib.nullcontext()
+ 
+ 
++# The options that shape each output, in the key of --outputs-cache (OutputsCache.py)
++_RENDER_KEYS = ("RenderView", "RenderSize", "RenderStyle", "RenderUp", "RenderRegion", "RenderFocus",
++                "RenderSection", "RenderSectionColor", "RenderColors", "RenderDeflection",
++                "RenderHighlightInterference", "DesignCheckNoIgnore")  # fmt: skip
++_PROJECT_KEYS = ("RenderView", "RenderUp", "RenderRegion", "RenderFocus", "RenderSection", "RenderSectionColor",
++                 "RenderColors", "RenderDeflection", "RenderMaxSeconds", "ExportEdges")  # fmt: skip
++_WEB_KEYS = ("RenderDeflection", "RenderColors", "WebExclude", "WebSimplify", "WebSmall")
++_DRAWING_KEYS = ("DrawingLineWidth", "DrawingCheckLayout", "DrawingNoDimensions")
++
++
++class _NoCache:
++    """Without the Unified module: everything written, nothing recorded"""
++
++    def key(self, *args, **kw):
++        return ""
++
++    def skip(self, *args, **kw):
++        return False
++
++    def record(self, *args, **kw):
++        pass
++
++
++def _outputs_cache(doc):
++    try:
++        import OutputsCache
++
++        return OutputsCache.run(doc), OutputsCache.config_options
++    except ImportError:
++        return _NoCache(), lambda *names: {}
++
++
+ def cli_main():
+     """Run the command line options of this module (see the module docstring)."""
+     doc = App.ActiveDocument
+@@ -1554,6 +1596,7 @@ def cli_main():
+         raise RuntimeError("No document is open (give a .FCStd, .step, .stl ... file)")
+     _check_extensions()
+     doc.recompute()
++    cache, options = _outputs_cache(doc)
+     view = _config("RenderView") or "iso"
+     size = _config("RenderSize") or None
+     _parse_size(size)  # a wrong size said before anything is drawn
+@@ -1575,18 +1618,27 @@ def cli_main():
+     if render_list:
+         with _OptionErrors("--render-list", render_list), _step("絵 %s" % render_list):
+             for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
+-                                   colors=colors, replaced=replaced, **view_kw):  # fmt: skip
++                                   colors=colors, replaced=replaced, cache=cache,
++                                   cache_options=options(*_RENDER_KEYS), **view_kw):  # fmt: skip
+                 print(_wrote(out, replaced, detail))
+-    if png:
++    png_key = cache.key("--render", options(*_RENDER_KEYS)) if png else None
++    if png and not cache.skip(png, png_key):
+         views = [_view_arg(v) for v in _split_views(view)]
+         with _OptionErrors("--render", png), _step("絵 %s" % png):
+-            for out in render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
+-                              deflection=deflection, colors=colors, replaced=replaced, **view_kw):  # fmt: skip
++            files = render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
++                           deflection=deflection, colors=colors, replaced=replaced, **view_kw)  # fmt: skip
++            for out in files:
+                 print(_wrote(out, replaced, detail))
++        cache.record(png, png_key, files=files)
+     view_kw.pop("highlight", None)
+     svg = _config("ExportSvg")
+     poly = _config("ExportPolygons")
+     pptx = _config("ExportPptx")
++    flat_keys = {}
++    for option, out in (("--export-svg", svg), ("--export-polygons", poly), ("--export-pptx", pptx)):
++        if out:
++            flat_keys[out] = cache.key(option, options(*_PROJECT_KEYS))
++    svg, poly, pptx = (None if p and cache.skip(p, flat_keys[p]) else p for p in (svg, poly, pptx))
+     if svg or poly or pptx:
+         edges = _config("ExportEdges") or None
+         modes = {"svg": _edge_mode(edges, "all"), "poly": _edge_mode(edges, "all"),
+@@ -1614,8 +1666,13 @@ def cli_main():
+             with _OptionErrors("--export-pptx", pptx):
+                 export_pptx(path=pptx, data=data, edges=modes["pptx"])
+             print(_wrote(pptx, replaced, "edges: %s" % modes["pptx"]))
++        if data.get("complete", True):  # a projection stopped by --max-seconds: made again next time
++            for p in (svg, poly, pptx):
++                if p:
++                    cache.record(p, flat_keys[p])
+     web = _config("ExportWeb")
+-    if web:
++    web_key = cache.key("--export-web", options(*_WEB_KEYS)) if web else None
++    if web and not cache.skip(web, web_key):
+         import PartWebView
+ 
+         split = lambda v: [x.strip() for x in (v or "").split(",") if x.strip()]  # noqa: E731
+@@ -1626,15 +1683,19 @@ def cli_main():
+                                simplify=split(_config("WebSimplify")), colors=colors,
+                                small=PartWebView.parse_small(_config("WebSmall")))  # fmt: skip
+         print(_wrote(web, replaced, PartWebView.last_summary()))
++        cache.record(web, web_key)
+     drawings = _config("ExportDrawings")
+-    if drawings:
++    drawings_key = cache.key("--export-drawings", options(*_DRAWING_KEYS), kind="all") if drawings else None
++    if drawings and not cache.skip(drawings, drawings_key):
+         import DrawingPdf
+ 
+         width = _config("DrawingLineWidth")
+         with _OptionErrors("--export-drawings", drawings), _step("図面 %s" % drawings):
+-            for name in DrawingPdf.export(doc, drawings, line_width=float(width) if width else None,
+-                                          check_layout=bool(_config("DrawingCheckLayout"))):  # fmt: skip
++            files = DrawingPdf.export(doc, drawings, line_width=float(width) if width else None,
++                                      check_layout=bool(_config("DrawingCheckLayout")))  # fmt: skip
++            for name in files:
+                 print("Wrote %s" % name)
++        cache.record(drawings, drawings_key, files=files)
+     report = _config("InterferenceReport")
+     if report:
+         found, st = interference(doc, stats=True)
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index 7ab722cd1..73448f8bd 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -364,6 +364,16 @@ def cli_main():
+     ext = os.path.splitext(out)[1].lower()
+     if ext not in (".csv", ".json"):
+         raise ValueError("--bom: %s: the parts list is written as .csv (or .json); xlsx is not written" % out)
++    # --outputs-cache: the list left as it is when the parts and their fields did not change
++    try:
++        import OutputsCache
++
++        cache = OutputsCache.run(doc)
++        key = cache.key("--bom", OutputsCache.config_options("BomFields"))
++    except ImportError:
++        cache = key = None
++    if cache is not None and cache.skip(out, key):
++        return
+     lines = rows(doc)
+     if not lines:
+         raise RuntimeError("--bom: no parts in %s" % doc.Label)
+@@ -376,3 +386,5 @@ def cli_main():
+         write_csv(doc, out, lines)
+     for line in summary(lines, out):
+         print(line)
++    if cache is not None:
++        cache.record(out, key)
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 5291e77b0..8d6377e8c 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -165,6 +165,10 @@ list(APPEND Unified_Scripts EstimateTools.py ThermalEstimate.py QuickStrength.py
+ list(APPEND Unified_Scripts HelpPages.py TestHelp.py help-index.md board.md mass.md fasteners.md
+     parts-shelf.md step-place-fit.md conversion.md update.md)
+ 
++# Only the outputs that changed (--outputs-cache: what each output is made of, recorded in
++# .freecad-plus/outputs.json beside the model): "FreeCADCmd -t TestOutputsCache"
++list(APPEND Unified_Scripts OutputsCache.py TestOutputsCache.py)
++
+ # The A4 sheet with its title block in Japanese (the default sheet of new drawings)
+ list(APPEND Unified_Scripts A4_Landscape_JIS_ja.svg)
+ 
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 5e527e310..145617bfc 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -4828,6 +4828,24 @@ def cli_main():
+         if not isinstance(spec, dict):
+             raise RuntimeError("--sweep: %s is not a JSON object {\"moving\": ..., \"axis\": ...}" % spec_file)
+     doc.recompute()
++    # --outputs-cache: the report file left as it is when nothing it comes from changed (its exit
++    # status as recorded); not with a video of the sweep, a second output
++    cache = cache_key = None
++    if out_file and not video:
++        try:
++            import OutputsCache
++        except ImportError:
++            OutputsCache = None
++        if OutputsCache is not None:
++            cache = OutputsCache.run(doc)
++            cache_key = cache.key("--design-check", OutputsCache.config_options(*_CACHE_OPTIONS), kind="all")
++            if cache.skip(out_file, cache_key):
++                if cache.status(out_file):
++                    print("design-check: the report says errors (exit code %d, as when it was written)"
++                          % cache.status(out_file))  # fmt: skip
++                    sys.stdout.flush()
++                    sys.exit(cache.status(out_file))
++                return
+ 
+     data, lines, checks = {}, [], []
+     fix_left = 0
+@@ -5009,10 +5027,18 @@ def cli_main():
+             sys.stderr.write(line + "\n")
+     sys.stdout.flush()
+     sys.stderr.flush()
++    if cache is not None:
++        cache.record(out_file, cache_key, status=1 if errors else 0)
+     if errors:
+         sys.exit(1)
+ 
+ 
++# The options of the check, in the key of --outputs-cache (a file named: its contents too)
++_CACHE_OPTIONS = ("DesignCheck", "DesignCheckStrict", "DesignCheckNoIgnore", "DesignCheckIgnorePairs",
++                  "DesignCheckCompare", "DesignCheckGround", "DesignCheckContactTolerance", "BoardMech",
++                  "BoardPlacement", "DesignCheckSweep", "DesignCheckSweepLinear")  # fmt: skip
++
++
+ def _merge_floating_dicts(entries, contact):
+     """merge_floating on the issues of the JSON (--design-check interference,contact)"""
+     reported = {n for f in contact.get("floating", []) for n in f.get("names", [])} | \
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index 6dcd1ff69..c19aeab9d 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -352,6 +352,20 @@ def cli_main():
+         raise RuntimeError("--mass: no document is open (give a .FCStd or .step file)")
+     doc.recompute()
+     dmap = App.ConfigGet("MassDensity")
++    out = App.ConfigGet("MassReport")
++    cache = key = None
++    if out and out not in ("-", "1") and App.ConfigGet("CliJson") != "1":
++        # --outputs-cache: the JSON file left as it is when nothing it comes from changed (the
++        # table on stdout is not printed then: the file has it)
++        try:
++            import OutputsCache
++
++            cache = OutputsCache.run(doc)
++            key = cache.key("--mass", OutputsCache.config_options("MassDensity"))
++            if cache.skip(out, key):
++                return
++        except ImportError:
++            pass
+     try:
+         given = load_given(dmap) if dmap else None
+     except OSError as e:
+@@ -359,7 +373,6 @@ def cli_main():
+     rep = report(doc, given)
+     if not rep["parts"]:
+         raise RuntimeError("--mass: no solid parts in %s" % doc.Label)
+-    out = App.ConfigGet("MassReport")
+     if out and out not in ("-", "1"):
+         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+         with open(out, "w", encoding="utf-8") as f:
+@@ -370,3 +383,5 @@ def cli_main():
+         print(text(rep))
+         if out and out not in ("-", "1"):
+             print("Wrote %s" % out)
++    if cache is not None:
++        cache.record(out, key)
+diff --git a/src/Mod/Unified/OutputsCache.py b/src/Mod/Unified/OutputsCache.py
+new file mode 100644
+index 000000000..516a474f6
+--- /dev/null
++++ b/src/Mod/Unified/OutputsCache.py
+@@ -0,0 +1,408 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The outputs of a command-line run made again only when what they come from changed.
++
++A field report (2026-12): a model built by a script, then its BOM, drawings, STL, the 3D page and
++the pictures, about 15 minutes each time, though most of them came out the same. Each output a run
++writes is recorded in .freecad-plus/outputs.json beside the model:
++
++  - the key: a digest of what the output is made of - each object of the document (its type, its
++    properties, the BRep of its shape, the colours saved with the file), the options that shape
++    the output (and the contents of the files they name), and the release of freecad-plus;
++  - the files written and the digest of each.
++
++With --outputs-cache (or the preference Mod/Unified/OutputsCache), an output whose key is the same
++and whose files are still there as written is not made again:
++「変わっていないので飛ばした: x.png」. --force makes everything again (and records it).
++
++In a script:
++    cache = OutputsCache.Run(doc)
++    key = cache.key("--render", {"view": "iso", "size": "800x600"})
++    if not cache.skip("iso.png", key):
++        ...write iso.png...
++        cache.record("iso.png", key)
++"""
++
++import hashlib
++import json
++import os
++import re
++import sys
++import time
++
++import FreeCAD as App
++
++CACHE_DIR = ".freecad-plus"
++CACHE_FILE = "outputs.json"
++FORMAT = 1
++PARAM = "User parameter:BaseApp/Preferences/Mod/Unified"
++
++# The objects an output of the 3D shapes does not depend on: the drawing pages and their views
++# (a new dimension on a sheet does not make the pictures, the STL or the web page again)
++DRAWING_TYPES = ("TechDraw::",)
++# Properties that change without the object changing: when it was touched, its place in the tree
++SKIP_PROPERTIES = {"Shape", "Proxy", "ExpressionEngine_", "Label2_", "Visibility_", "_LinkTouched",
++                   "_GroupTouched", "_ChildCache", "_ElementMapVersion", "_Version"}  # fmt: skip
++_ADDRESS = re.compile(r" at 0x[0-9A-Fa-f]+")
++# The flags of each shape in a BRep (free, modified, checked...): a tessellation or a check sets
++# them without changing the shape
++_FLAGS = re.compile(r"^[01]{7}$", re.M)
++
++
++def _hasher():
++    return hashlib.blake2b(digest_size=16)
++
++
++def file_digest(path):
++    """The digest of a file's bytes, or None when it cannot be read"""
++    h = _hasher()
++    try:
++        with open(path, "rb") as f:
++            for block in iter(lambda: f.read(1 << 20), b""):
++                h.update(block)
++    except OSError:
++        return None
++    return h.hexdigest()
++
++
++# ------------------------------------------------------------------------------- the digests
++
++
++_SHAPES = {}  # hashCode -> [(shape, digest)]: one BRep a shape a run (the shape kept, so that
++# its address is not used again by another)
++
++
++def shape_digest(shape):
++    """A stable digest of a shape: its BRep without the triangles (the same shape read again or
++    built again by the same script gives the same digest; a tessellation made for a picture does
++    not change it)"""
++    if shape is None or shape.isNull():
++        return "null"
++    seen = _SHAPES.setdefault(shape.hashCode(), [])
++    for other, digest in seen:
++        if other.isSame(shape):
++            return digest
++    try:
++        text = shape.copy(True, False).exportBrepToString()  # the geometry, not the triangles
++    except Exception:
++        text = shape.exportBrepToString()
++    digest = _digest_text(_FLAGS.sub("", text))
++    seen.append((shape, digest))
++    return digest
++
++
++def _value_text(obj, name, value):
++    """A property's value as text for the digest: links by name, shapes by their BRep, files by
++    their bytes, no memory addresses"""
++    try:
++        kind = obj.getTypeIdOfProperty(name)
++    except Exception:
++        kind = ""
++    if kind == "App::PropertyFileIncluded":  # a copy under a folder of the run: its contents
++        return "file:%s" % (file_digest(value) if value else "")
++    return _text(value)
++
++
++def _text(value):
++    if isinstance(value, App.DocumentObject):
++        return "<%s>" % value.Name
++    if isinstance(value, (list, tuple)):
++        return "[%s]" % ",".join(_text(v) for v in value)
++    if isinstance(value, dict):
++        return "{%s}" % ",".join("%s:%s" % (_text(k), _text(v)) for k, v in sorted(value.items(), key=lambda kv: str(kv[0])))
++    try:
++        import Part
++
++        if isinstance(value, Part.Shape):
++            return "shape:" + shape_digest(value)
++    except ImportError:
++        pass
++    if type(value).__name__ == "Mesh":
++        try:
++            pts, facets = value.Topology
++            return "mesh:%s" % _digest_text(repr((pts, facets)))
++        except Exception:
++            pass
++    return _ADDRESS.sub("", repr(value))
++
++
++def _digest_text(text):
++    h = _hasher()
++    h.update(text.encode("utf-8", "replace"))
++    return h.hexdigest()
++
++
++def object_digest(obj, colors=None):
++    """The digest of one object: its type, name, label, properties and shape (and the colours
++    saved with the file, which the headless pictures use)"""
++    h = _hasher()
++    h.update(("%s|%s|%s\n" % (obj.TypeId, obj.Name, obj.Label)).encode("utf-8"))
++    for name in sorted(obj.PropertiesList):
++        if name in SKIP_PROPERTIES:
++            continue
++        try:
++            value = obj.getPropertyByName(name)
++        except Exception:
++            continue
++        h.update(("%s=%s\n" % (name, _value_text(obj, name, value))).encode("utf-8", "replace"))
++    shape = getattr(obj, "Shape", None) if "Shape" in obj.PropertiesList else None
++    if shape is not None:
++        h.update(("shape=%s\n" % shape_digest(shape)).encode("utf-8"))
++    if colors:
++        h.update(("colors=%s\n" % _text(colors)).encode("utf-8"))
++    return h.hexdigest()
++
++
++def document_digests(doc):
++    """{object name: digest} of every object of the document"""
++    try:
++        import PartViews
++
++        stored = PartViews._stored_colors(doc)
++    except Exception:
++        stored = {}
++    return {o.Name: object_digest(o, stored.get(o.Name)) for o in doc.Objects}
++
++
++def release():
++    """What the outputs are made with: the release of freecad-plus and of FreeCAD"""
++    try:
++        import Update
++
++        rel = Update.running()
++    except Exception:
++        rel = "dev"
++    return "%s %s" % (rel, " ".join(str(v) for v in App.Version()[:4]))
++
++
++# ------------------------------------------------------------------------------- the cache
++
++
++def enabled():
++    """Outputs not changed are skipped: --outputs-cache, or the preference"""
++    return App.ConfigGet("OutputsCache") == "1" or App.ParamGet(PARAM).GetBool("OutputsCache", False)
++
++
++def forced():
++    return App.ConfigGet("OutputsForce") == "1"
++
++
++def _model_folder(doc):
++    """Where the cache is kept: beside the model (the document's file, else the first file of the
++    command line, else the folder the command runs in)"""
++    path = getattr(doc, "FileName", "") if doc is not None else ""
++    if not path:
++        for i in range(int(App.ConfigGet("OpenFileCount") or 0)):
++            f = App.ConfigGet("OpenFile%d" % i)
++            if f and os.path.exists(f):
++                path = f
++                break
++    return os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
++
++
++def say(text):
++    print(text)
++    sys.stdout.flush()
++
++
++class Run:
++    """The outputs of one run: their keys, what is skipped and what is recorded"""
++
++    def __init__(self, doc, folder=None, use=None, force=None):
++        self.doc = doc
++        self.folder = folder or _model_folder(doc)
++        self.path = os.path.join(self.folder, CACHE_DIR, CACHE_FILE)
++        self.use = enabled() if use is None else use
++        self.force = forced() if force is None else force
++        self._digests = None
++        self.seconds = 0.0  # spent on the digests of the document
++        self.skipped = []
++        self.entries = self._load()
++
++    # the digests of the document: once a run (the outputs are made from the same document)
++    def digests(self):
++        if self._digests is None:
++            t = time.perf_counter()
++            self._digests = document_digests(self.doc) if self.doc is not None else {}
++            self.seconds += time.perf_counter() - t
++        return self._digests
++
++    def refresh(self):
++        """The document changed during the run (a script, --place): its digests made again"""
++        self._digests = None
++
++    def key(self, option, options=None, kind="3d", objects=None):
++        """The key of an output: the option, the values that shape it (a value naming a file:
++        also the file's bytes), the objects it is made of (kind "3d": all but the drawing pages;
++        "all": every object; or the names given) and the release"""
++        digests = self.digests() if objects is None or objects else {}
++        if objects is None:
++            if kind == "all":
++                objects = list(digests)
++            else:
++                objects = [n for n in digests if not self._is_drawing(n)]
++        parts = {"option": option, "release": release(), "options": {}, "objects": {}}
++        for k, v in sorted((options or {}).items()):
++            text = _text(v) if not isinstance(v, str) else v
++            if isinstance(v, str) and v and len(v) < 4096 and os.path.isfile(v):
++                text += "|file:%s" % file_digest(v)
++            parts["options"][k] = text
++        for n in sorted(objects):
++            parts["objects"][n] = digests.get(n) or "?"
++        return Key(_digest_text(json.dumps(parts, sort_keys=True, ensure_ascii=False)), parts["objects"], option)
++
++    def _is_drawing(self, name):
++        o = self.doc.getObject(name) if self.doc is not None else None
++        return o is not None and o.TypeId.startswith(DRAWING_TYPES)
++
++    def _rel(self, path):
++        path = os.path.abspath(path)
++        try:
++            rel = os.path.relpath(path, self.folder)
++        except ValueError:  # another drive (Windows)
++            return path
++        return rel
++
++    def _abs(self, rel):
++        return rel if os.path.isabs(rel) else os.path.normpath(os.path.join(self.folder, rel))
++
++    def _load(self):
++        try:
++            with open(self.path, encoding="utf-8") as f:
++                data = json.load(f)
++            if data.get("format") == FORMAT and isinstance(data.get("outputs"), dict):
++                return data["outputs"]
++        except (OSError, ValueError, AttributeError):
++            pass
++        return {}
++
++    def unchanged(self, path, key):
++        """The entry of this output has the key, and its files are there as written"""
++        entry = self.entries.get(self._rel(path))
++        if not entry or entry.get("key") != str(key):
++            return False
++        files = entry.get("files") or {}
++        return bool(files) and all(file_digest(self._abs(f)) == h for f, h in files.items())
++
++    def skip(self, path, key, quiet=False):
++        """True (and the line 「変わっていないので飛ばした」) when the output can be left as it is:
++        --outputs-cache, not --force, and unchanged"""
++        if not self.use or self.force or not self.unchanged(path, key):
++            return False
++        self.skipped.append(path)
++        if not quiet:
++            say("変わっていないので飛ばした: %s" % path)
++        return True
++
++    def status(self, path):
++        """The exit status recorded with an output (the design check's 1 on an error)"""
++        return int((self.entries.get(self._rel(path)) or {}).get("status") or 0)
++
++    def changed_objects(self, path, key):
++        """The objects whose digest is not the one recorded for this output (for the message)"""
++        before = (self.entries.get(self._rel(path)) or {}).get("objects") or {}
++        return sorted(n for n, d in key.objects.items() if before.get(n) != d) + \
++            sorted(n for n in before if n not in key.objects)
++
++    def data(self, path):
++        """What was recorded with an output (record(data=...)), or None"""
++        return (self.entries.get(self._rel(path)) or {}).get("data")
++
++    def record(self, path, key, files=None, status=0, data=None):
++        """After writing: the key and the digest of each file written (files: all of them when
++        the output is several files, default the path itself; the path may then name the output
++        only, as "cut/#Plate001"), the exit status and data to give back when it is skipped.
++        Never fails the run"""
++        files = [path] if files is None else list(files)
++        entry = {"key": str(key), "option": getattr(key, "option", ""),
++                 "files": {self._rel(f): file_digest(f) for f in files if os.path.isfile(f)},
++                 "objects": dict(getattr(key, "objects", {})), "status": int(status),
++                 "time": time.strftime("%Y-%m-%dT%H:%M:%S")}  # fmt: skip
++        if data is not None:
++            entry["data"] = data
++        if not entry["files"]:
++            return
++        self.entries[self._rel(path)] = entry
++        self.save()
++
++    def save(self):
++        try:
++            os.makedirs(os.path.dirname(self.path), exist_ok=True)
++            # the entries of other runs kept: read again, ours over them
++            merged = self._load()
++            merged.update(self.entries)
++            tmp = self.path + ".%d.tmp" % os.getpid()
++            with open(tmp, "w", encoding="utf-8") as f:
++                json.dump({"format": FORMAT, "outputs": merged}, f, ensure_ascii=False, indent=1, sort_keys=True)
++            os.replace(tmp, self.path)
++            self.entries = merged
++        except OSError as e:  # a folder that cannot be written: the outputs are there all the same
++            App.Console.PrintLog("outputs cache: cannot write %s: %s\n" % (self.path, e))
++
++
++class Key(str):
++    """The key of an output (a str) with the digests of the objects it was made of"""
++
++    def __new__(cls, value, objects, option=""):
++        k = str.__new__(cls, value)
++        k.objects = objects
++        k.option = option
++        return k
++
++
++# ------------------------------------------------------------------------------- one run
++
++
++_RUN = {}
++
++
++def run(doc=None):
++    """The Run of this process for the document (the command line's outputs share one). The
++    digests of its objects are made again at each call (a step before may have changed the
++    document); a shape's BRep only once"""
++    doc = doc or App.ActiveDocument
++    name = doc.Name if doc is not None else ""
++    r = _RUN.get(name)
++    if r is None or r.doc is not doc:
++        r = _RUN[name] = Run(doc)
++    else:
++        r.refresh()
++    return r
++
++
++def config_options(*names):
++    """{name: value} of the command-line options (mConfig keys) that are set"""
++    return {n: App.ConfigGet(n) for n in names if App.ConfigGet(n)}
++
++
++# -o: called from Application.cpp around the export
++
++_3D_FORMATS = {"step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "3mf", "amf", "ply", "off", "glb",
++               "gltf", "wrl", "vrml", "x3d", "dae", "smf", "ast", "bms"}  # fmt: skip
++_OUTPUT_KEYS = ("ExportWith2d", "DrawingNoDimensions")  # -o x.pdf: the drawing made for a model
++
++
++def _output_key(r, path):
++    ext = os.path.splitext(path)[1].lower().lstrip(".")
++    return r.key("-o", dict(config_options(*_OUTPUT_KEYS), ext=ext), kind="3d" if ext in _3D_FORMATS else "all")
++
++
++_OUTPUT = {}
++
++
++def cli_output_unchanged(path):
++    """-o, before the export: its key (made before the export, which may tessellate the shapes);
++    True when the file can be left as it is (and said so)"""
++    doc = App.ActiveDocument
++    if doc is None:
++        return False
++    r = run(doc)
++    _OUTPUT[path] = key = _output_key(r, path)
++    return r.skip(path, key)
++
++
++def cli_output_written(path):
++    """-o: the file written, recorded"""
++    doc = App.ActiveDocument
++    key = _OUTPUT.pop(path, None)
++    if doc is not None and key is not None:
++        run(doc).record(path, key)
+diff --git a/src/Mod/Unified/PlateCut.py b/src/Mod/Unified/PlateCut.py
+index d290009c3..4e4628705 100644
+--- a/src/Mod/Unified/PlateCut.py
++++ b/src/Mod/Unified/PlateCut.py
+@@ -117,19 +117,25 @@ def _leaves(doc):
+         return {o.Name: o.Shape for o in doc.Objects if o.isDerivedFrom("Part::Feature") and o.Visibility}
+ 
+ 
+-def plates(doc=None, thin=0.2):
+-    """The plates of the visible parts: [Plate]. A part of several solids gives one per solid"""
+-    doc = doc or App.ActiveDocument
+-    out = []
++def _solids(doc):
++    """(name, label, solid) of each solid of the visible parts"""
+     for n, shape in _leaves(doc).items():
+         o = doc.getObject(n)
+         solids = shape.Solids
+         for k, s in enumerate(solids):
+-            got = plate_of(s, thin)
+-            if got:
+-                name = n if len(solids) == 1 else "%s_%d" % (n, k + 1)
+-                label = o.Label if len(solids) == 1 else "%s_%d" % (o.Label, k + 1)
+-                out.append(Plate(name, label, s, got[0], got[1]))
++            name = n if len(solids) == 1 else "%s_%d" % (n, k + 1)
++            label = o.Label if len(solids) == 1 else "%s_%d" % (o.Label, k + 1)
++            yield name, label, s
++
++
++def plates(doc=None, thin=0.2):
++    """The plates of the visible parts: [Plate]. A part of several solids gives one per solid"""
++    doc = doc or App.ActiveDocument
++    out = []
++    for name, label, s in _solids(doc):
++        got = plate_of(s, thin)
++        if got:
++            out.append(Plate(name, label, s, got[0], got[1]))
+     return out
+ 
+ 
+@@ -204,21 +210,44 @@ def _file_name(label):
+     return s or "plate"
+ 
+ 
+-def export(doc=None, out_dir="plates", thin=0.2):
+-    """Write <name>.dxf and <name>.svg of each plate and plates.json into out_dir; returns the list"""
++def export(doc=None, out_dir="plates", thin=0.2, cache=None):
++    """Write <name>.dxf and <name>.svg of each plate and plates.json into out_dir; returns the list.
++    cache: an OutputsCache.Run; a plate whose solid, label and thickness limit are as when its
++    files were written is not worked out and written again (part by part)"""
+     doc = doc or App.ActiveDocument
+     os.makedirs(out_dir, exist_ok=True)
+     found, used = [], set()
+-    for p in plates(doc, thin):
++    for solid_name, label, s in _solids(doc):
++        key = entry = None
++        if cache is not None:
++            import OutputsCache
++
++            entry = os.path.join(out_dir, "#" + solid_name)  # the output of this solid: two files
++            key = cache.key("--export-plates", {"thin": repr(thin), "label": label,
++                                                "solid": OutputsCache.shape_digest(s)}, objects=[])  # fmt: skip
++            done = cache.data(entry) if cache.skip(entry, key, quiet=True) else None
++            if done and done.get("name") not in used:
++                used.add(done["name"])
++                found.append(done["summary"])
++                OutputsCache.say("変わっていないので飛ばした: %s" % ", ".join(
++                    os.path.join(out_dir, f) for f in done["summary"]["files"]))
++                continue
++        got = plate_of(s, thin)
++        if not got:
++            continue
++        p = Plate(solid_name, label, s, got[0], got[1])
+         base = _file_name(p.label)
+         k, name = 2, base
+         while name in used:
+             name = "%s_%d" % (base, k)
+             k += 1
+         used.add(name)
+-        write_dxf(p.flat, os.path.join(out_dir, name + ".dxf"))
+-        write_svg(p, os.path.join(out_dir, name + ".svg"))
++        files = [os.path.join(out_dir, name + ".dxf"), os.path.join(out_dir, name + ".svg")]
++        write_dxf(p.flat, files[0])
++        write_svg(p, files[1])
+         found.append(dict(p.summary(), files=[name + ".dxf", name + ".svg"]))
++        if cache is not None:
++            cache.record(entry, key, files=files, data={"name": name, "summary": found[-1]})
+     with open(os.path.join(out_dir, "plates.json"), "w", encoding="utf-8") as f:
+         json.dump({"plates": found}, f, ensure_ascii=False, indent=1)
+     return found
+@@ -230,7 +259,13 @@ def cli_main():
+         raise RuntimeError("--export-plates: no document is open (give a .FCStd or .step file)")
+     doc.recompute()
+     out_dir = App.ConfigGet("ExportPlates")
+-    found = export(doc, out_dir)
++    try:
++        import OutputsCache
++
++        cache = OutputsCache.run(doc)
++    except ImportError:
++        cache = None
++    found = export(doc, out_dir, cache=cache)
+     for p in found:
+         print("%s: t=%g, %g x %g mm, %d holes -> %s" % (p["label"], p["thickness"], p["size"][0], p["size"][1],
+                                                         p["holes"], ", ".join(p["files"])))  # fmt: skip
+diff --git a/src/Mod/Unified/TestOutputsCache.py b/src/Mod/Unified/TestOutputsCache.py
+new file mode 100644
+index 000000000..3ce700141
+--- /dev/null
++++ b/src/Mod/Unified/TestOutputsCache.py
+@@ -0,0 +1,253 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# Only the outputs that changed (--outputs-cache, OutputsCache.py): the digests of a document,
++# the record beside the model, and the command line skipping what did not change:
++#   FreeCADCmd -t TestOutputsCache
++
++import json
++import os
++import shutil
++import subprocess
++import tempfile
++import time
++import unittest
++
++import FreeCAD as App
++import Part
++
++import DrawingPdf
++import OutputsCache
++
++SKIPPED = "変わっていないので飛ばした"
++
++
++def _model(path, length=10.0, plates=2):
++    doc = App.newDocument("OCModel")
++    box = doc.addObject("Part::Box", "Box")
++    box.Length = length
++    for i in range(plates):
++        p = doc.addObject("Part::Feature", "Plate%d" % i)
++        p.Shape = Part.makeBox(60, 40, 2)
++        p.Placement.Base = App.Vector(0, 0, 20 + 10 * i)
++    doc.recompute()
++    doc.saveAs(path)
++    App.closeDocument(doc.Name)
++
++
++class DigestTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.path = os.path.join(self.tmp, "m.FCStd")
++        _model(self.path)
++
++    def tearDown(self):
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def test_same_document_same_digests_a_change_changes_one(self):
++        doc = App.openDocument(self.path)
++        first = OutputsCache.document_digests(doc)
++        OutputsCache._SHAPES.clear()
++        self.assertEqual(OutputsCache.document_digests(doc), first)
++        App.closeDocument(doc.Name)
++        OutputsCache._SHAPES.clear()
++        doc = App.openDocument(self.path)  # read again: the same
++        self.assertEqual(OutputsCache.document_digests(doc), first)
++        doc.Box.Length = 12
++        doc.recompute()
++        after = OutputsCache.document_digests(doc)
++        self.assertNotEqual(after["Box"], first["Box"])
++        self.assertEqual(after["Plate0"], first["Plate0"])
++        self.assertEqual(after["Plate1"], first["Plate1"])
++
++    def test_a_tessellation_does_not_change_the_shape_digest(self):
++        doc = App.openDocument(self.path)
++        before = OutputsCache.shape_digest(doc.Plate0.Shape)
++        doc.Plate0.Shape.tessellate(0.01)
++        OutputsCache._SHAPES.clear()
++        self.assertEqual(OutputsCache.shape_digest(doc.Plate0.Shape), before)
++        moved = doc.Plate0.Shape.copy()
++        moved.translate(App.Vector(1, 0, 0))
++        self.assertNotEqual(OutputsCache.shape_digest(moved), before)
++
++    def test_record_skip_force_and_the_files(self):
++        doc = App.openDocument(self.path)
++        out = os.path.join(self.tmp, "out", "a.txt")
++        os.makedirs(os.path.dirname(out))
++        run = OutputsCache.Run(doc, use=True, force=False)
++        key = run.key("--test", {"size": "10"})
++        self.assertFalse(run.skip(out, key))  # nothing recorded
++        with open(out, "w") as f:
++            f.write("one")
++        run.record(out, key, status=1, data={"n": 3})
++        self.assertTrue(os.path.isfile(os.path.join(self.tmp, ".freecad-plus", "outputs.json")))
++        again = OutputsCache.Run(doc, use=True, force=False)  # the next run reads the record
++        self.assertEqual(again.key("--test", {"size": "10"}), key)
++        self.assertTrue(again.skip(out, key, quiet=True))
++        self.assertEqual(again.status(out), 1)
++        self.assertEqual(again.data(out), {"n": 3})
++        self.assertFalse(again.skip(out, again.key("--test", {"size": "11"}), quiet=True))  # an option
++        self.assertFalse(OutputsCache.Run(doc, use=True, force=True).skip(out, key, quiet=True))  # --force
++        self.assertFalse(OutputsCache.Run(doc, use=False).skip(out, key, quiet=True))  # not asked
++        with open(out, "w") as f:  # the file changed since
++            f.write("two")
++        self.assertFalse(OutputsCache.Run(doc, use=True, force=False).skip(out, key, quiet=True))
++        os.remove(out)
++        self.assertFalse(OutputsCache.Run(doc, use=True, force=False).skip(out, key, quiet=True))
++
++    def test_a_file_named_by_an_option_is_part_of_the_key(self):
++        doc = App.openDocument(self.path)
++        spec = os.path.join(self.tmp, "views.json")
++        with open(spec, "w") as f:
++            f.write("[1]")
++        run = OutputsCache.Run(doc, use=True)
++        k1 = run.key("--x", {"spec": spec})
++        with open(spec, "w") as f:
++            f.write("[2]")
++        self.assertNotEqual(run.key("--x", {"spec": spec}), k1)
++
++    def test_the_drawings_are_not_in_the_key_of_the_3d_outputs(self):
++        try:
++            import TechDraw  # noqa: F401
++        except ImportError:
++            self.skipTest("TechDraw is not built")
++        doc = App.openDocument(self.path)
++        run = OutputsCache.Run(doc, use=True)
++        k3d, kall = run.key("--render"), run.key("--export-drawings", kind="all")
++        doc.addObject("TechDraw::DrawPage", "Page")
++        run.refresh()
++        self.assertEqual(run.key("--render"), k3d)
++        self.assertNotEqual(run.key("--export-drawings", kind="all"), kall)
++
++
++def _cli(*args, cwd=None):
++    proc = subprocess.run([DrawingPdf._freecadcmd()] + list(args), capture_output=True, text=True, timeout=300,
++                          stdin=subprocess.DEVNULL, cwd=cwd)  # fmt: skip
++    return proc.returncode, proc.stdout + proc.stderr
++
++
++class CommandLineTest(unittest.TestCase):
++    """The outputs of FreeCADCmd made again only when the model or the options changed"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.path = os.path.join(self.tmp, "m.FCStd")
++        _model(self.path)
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _mtimes(self, *names):
++        return [os.stat(os.path.join(self.tmp, n)).st_mtime_ns for n in names]
++
++    def test_render_web_mass_and_o_skipped_when_unchanged(self):
++        args = [self.path, "--outputs-cache", "--quiet", "--render", "iso.png", "--size", "200x150",
++                "--export-web", "m.html", "--mass", "mass.json", "-o", "m.stl"]  # fmt: skip
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertNotIn(SKIPPED, out)
++        names = ("iso.png", "m.html", "mass.json", "m.stl")
++        first = self._mtimes(*names)
++        time.sleep(0.05)
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        for n in names:
++            self.assertIn("%s: %s" % (SKIPPED, n), out)
++        self.assertEqual(self._mtimes(*names), first)
++        # another size: the picture alone made again
++        code, out = _cli(*[a if a != "200x150" else "220x150" for a in args], cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertNotIn("%s: iso.png" % SKIPPED, out)
++        self.assertIn("%s: m.html" % SKIPPED, out)
++        # --force: everything
++        code, out = _cli(*(args + ["--force"]), cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertNotIn(SKIPPED, out)
++        # the model changed: everything made again
++        doc = App.openDocument(self.path)
++        doc.Box.Length = 15
++        doc.recompute()
++        doc.save()
++        App.closeDocument(doc.Name)
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertNotIn(SKIPPED, out)
++        with open(os.path.join(self.tmp, ".freecad-plus", "outputs.json"), encoding="utf-8") as f:
++            record = json.load(f)["outputs"]
++        self.assertIn("iso.png", record)
++        self.assertIn("m.stl", record)
++
++    def test_render_list_a_picture_at_a_time(self):
++        spec = os.path.join(self.tmp, "views.json")
++        entries = [{"name": "a.png", "view": "top", "size": "120x90"}, {"name": "b.png", "view": "front", "size": "120x90"}]
++        with open(spec, "w") as f:
++            json.dump(entries, f)
++        code, out = _cli(self.path, "--outputs-cache", "--quiet", "--render-list", spec, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        entries[1]["view"] = "right"
++        with open(spec, "w") as f:
++            json.dump(entries, f)
++        code, out = _cli(self.path, "--outputs-cache", "--quiet", "--render-list", spec, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertIn("%s: %s" % (SKIPPED, os.path.join(self.tmp, "a.png")), out)
++        self.assertNotIn("b.png" + "\n", out.replace(SKIPPED, ""))  # b written, not skipped
++        self.assertIn("Wrote %s" % os.path.join(self.tmp, "b.png"), out)
++
++    def test_plates_one_by_one(self):
++        code, out = _cli(self.path, "--outputs-cache", "--quiet", "--export-plates", "cut", cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        doc = App.openDocument(self.path)
++        doc.Plate1.Shape = Part.makeBox(70, 40, 2)  # one plate changed
++        doc.save()
++        App.closeDocument(doc.Name)
++        code, out = _cli(self.path, "--outputs-cache", "--quiet", "--export-plates", "cut", cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertEqual(out.count(SKIPPED), 1, out)
++        with open(os.path.join(self.tmp, "cut", "plates.json"), encoding="utf-8") as f:
++            self.assertEqual(len(json.load(f)["plates"]), 2)
++
++    def test_drawings_again_when_no_dimensions_changes(self):
++        args = [self.path, "--outputs-cache", "--quiet", "--export-drawings", "d.pdf"]
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertIn("%s: d.pdf" % SKIPPED, out)
++        code, out = _cli(*(args + ["--no-dimensions"]), cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertNotIn(SKIPPED, out)
++
++    def test_bom_again_when_its_fields_change(self):
++        fields = os.path.join(self.tmp, "fields.json")
++        with open(fields, "w", encoding="utf-8") as f:
++            json.dump({"Plate*": {"PartNumber": "P-1"}}, f)
++        args = [self.path, "--outputs-cache", "--quiet", "--bom", "bom.csv", "--bom-fields", fields]
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertIn("%s: bom.csv" % SKIPPED, out)
++        with open(fields, "w", encoding="utf-8") as f:
++            json.dump({"Plate*": {"PartNumber": "P-2"}}, f)
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 0, out)
++        self.assertNotIn(SKIPPED, out)
++        with open(os.path.join(self.tmp, "bom.csv"), encoding="utf-8-sig") as f:
++            self.assertIn("P-2", f.read())
++
++    def test_the_design_check_keeps_its_exit_code(self):
++        # the box and the first plate overlap? No: make an overlap
++        doc = App.openDocument(self.path)
++        doc.Box.Height = 30  # into both plates
++        doc.recompute()
++        doc.save()
++        App.closeDocument(doc.Name)
++        args = [self.path, "--outputs-cache", "--quiet", "--design-check", "interference", "--design-check-out",
++                "check.json"]  # fmt: skip
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 1, out)
++        code, out = _cli(*args, cwd=self.tmp)
++        self.assertEqual(code, 1, out)
++        self.assertIn("%s: check.json" % SKIPPED, out)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

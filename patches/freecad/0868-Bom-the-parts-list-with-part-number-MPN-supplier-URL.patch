@@ -1,0 +1,640 @@
+From 87a825f81438156a74b1661e8bc59ede64670b21 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 02:47:21 +0900
+Subject: [PATCH 868/873] Bom: the parts list with part number, MPN, supplier,
+ URL and unit price kept on the parts
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Bom.rows counts the parts the design check sees, the links of one original together
+(FastenerQuantity counted), with the purchase fields read from the part or its original:
+PartNumber, MPN, Supplier, URL, UnitPrice, Currency (group Purchase). set_purchase puts them on
+a link's original; prices are read from '¥1,200', '120円', '$0.35'. write_csv writes the rows,
+subtotals, a total per currency and the fields each row lacks (品番か型番・購入先・URL・単価);
+summary lists them at the end as kicad-plus bom export does. merge_fields reads a JSON or a CSV
+keyed by part name (globs), also the CSV of the list filled in. No shop page is read; no xlsx.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/Bom.py     | 378 +++++++++++++++++++++++++++++++++++++
+ src/Mod/Unified/TestBom.py | 222 ++++++++++++++++++++++
+ 2 files changed, 600 insertions(+)
+ create mode 100644 src/Mod/Unified/Bom.py
+ create mode 100644 src/Mod/Unified/TestBom.py
+
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+new file mode 100644
+index 000000000..7ab722cd1
+--- /dev/null
++++ b/src/Mod/Unified/Bom.py
+@@ -0,0 +1,378 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The parts list (部品表, BOM) of a model with what buying needs: the part number, the maker's
++part number (MPN), the supplier, the URL of the shop and the unit price with its currency, kept on
++the parts themselves (no second file to keep in step; field report 2026-12, as kicad-plus's
++`bom export` reads them from the symbols' fields).
++
++    FreeCADCmd model.FCStd --bom 部品表.csv
++    FreeCADCmd model.FCStd --bom 部品表.csv --bom-fields 購入情報.json
++    FreeCADCmd model.FCStd --bom-fields 購入情報.csv -o model.FCStd      # kept in the file
++
++    import Bom
++    Bom.set_purchase(obj, part_number="HFS5-2020-300", supplier="MISUMI",
++                     url="https://example.com/hfs5", unit_price=520, currency="JPY")
++    Bom.rows(doc); Bom.write_csv(doc, "部品表.csv"); Bom.merge_fields(doc, "購入情報.json")
++
++The parts are those the design check counts (DesignCheck.parts: the visible bodies, the shapes
++outside bodies and the links); the links of one original (a screw of the parts shelf, a part
++put many times) are one row with their number, FastenerQuantity counted. The fields are read from
++the part, else from the original it links to (set_purchase puts them on the original, so every
++link has them). The same original with other fields on some links is a row of its own.
++
++Properties (group "Purchase"): PartNumber, MPN, Supplier, URL (strings), UnitPrice (a number),
++Currency (JPY when a price is given without one). The parts shelf's company parts have their
++PartNumber already. Assembly's parts list (BomObject) shows them as columns too (".Supplier").
++
++The CSV (UTF-8 with BOM, opens in Excel): one row a part, the subtotal of each priced row, a row
++of the total for each currency at the end and the missing fields of each row (品番か型番・購入先
++・URL・単価); the run lists the rows missing each field at the end. xlsx is not written (CSV only).
++Shop pages are never fetched: the prices are those written on the parts.
++"""
++
++import csv
++import fnmatch
++import json
++import os
++import re
++
++import FreeCAD as App
++
++GROUP = "Purchase"
++# property, its kind, its text in the table and in --bom-fields (Japanese and English names)
++FIELDS = (
++    ("PartNumber", "App::PropertyString", "品番", ("PartNumber", "part_number", "Part Number", "P/N", "品番")),
++    ("MPN", "App::PropertyString", "型番", ("MPN", "mpn", "型番", "メーカー型番", "Manufacturer Part Number")),
++    ("Supplier", "App::PropertyString", "購入先", ("Supplier", "supplier", "購入先", "Vendor", "仕入先")),
++    ("URL", "App::PropertyString", "URL", ("URL", "url", "購入URL", "Link", "リンク")),
++    ("UnitPrice", "App::PropertyFloat", "単価", ("UnitPrice", "unit_price", "Unit Price", "Price", "単価", "価格")),
++    ("Currency", "App::PropertyString", "通貨", ("Currency", "currency", "通貨")),
++)
++NAME_KEYS = ("name", "Name", "part", "Part", "品名", "部品", "部品名", "Label")
++# the columns of a parts list written here that are not fields: its CSV, filled in, can be read back
++TABLE_ONLY = ("No", "数量", "呼び", "規格", "小計", "足りない欄")
++DEFAULT_CURRENCY = "JPY"
++HEADER = ["No", "品名", "数量", "品番", "型番", "呼び", "規格", "購入先", "URL", "単価", "通貨", "小計", "足りない欄"]
++# what a row needs to be bought: (its label, the fields any of which will do)
++NEED = (("品番か型番", ("PartNumber", "MPN")), ("購入先", ("Supplier",)), ("URL", ("URL",)), ("単価", ("UnitPrice",)))
++
++
++def parse_price(value):
++    """'¥1,200' '120円' '$0.35' '0.35 USD' 12.5 → (number, currency); (None, '') if there is none"""
++    if value is None:
++        return None, ""
++    if isinstance(value, (int, float)):
++        return float(value), ""
++    t = str(value).replace(",", "").replace("，", "").strip()
++    if not t:
++        return None, ""
++    cur = ""
++    if re.search(r"[¥￥]|円|JPY", t, re.I):
++        cur = "JPY"
++    elif re.search(r"\$|USD", t, re.I):
++        cur = "USD"
++    elif re.search(r"€|EUR", t, re.I):
++        cur = "EUR"
++    elif re.search(r"CNY|RMB|元", t, re.I):
++        cur = "CNY"
++    else:
++        m = re.search(r"\b([A-Z]{3})\b", t)
++        cur = m.group(1) if m else ""
++    m = re.search(r"-?\d+(?:\.\d+)?", t)
++    if not m:
++        raise ValueError("単価が数ではない: %r" % value)
++    return float(m.group(0)), cur
++
++
++def _original(obj):
++    try:
++        if obj.isDerivedFrom("App::Link") or hasattr(obj, "LinkedObject"):
++            t = obj.getLinkedObject(True)
++            if t is not None:
++                return t
++    except Exception:
++        pass
++    return obj
++
++
++def _set(obj, name, kind, value):
++    if name not in obj.PropertiesList:
++        obj.addProperty(kind, name, GROUP, "For the parts list (Bom.py): " + name)
++    setattr(obj, name, value)
++
++
++def set_purchase(obj, part_number=None, mpn=None, supplier=None, url=None, unit_price=None, currency=None,
++                 on_original=True):
++    """Keep what buying the part needs on it (None leaves a field as it is, "" clears it). A link
++    passes them to its original (on_original), so every link of it has them. unit_price: a number
++    or a text with its currency ('¥1,200', '$0.35'); the currency is JPY unless said. Returns the
++    object that has them."""
++    target = _original(obj) if on_original else obj
++    values = {"PartNumber": part_number, "MPN": mpn, "Supplier": supplier, "URL": url}
++    for name, kind, _label, _keys in FIELDS:
++        if name in values and values[name] is not None:
++            _set(target, name, kind, str(values[name]).strip())
++    if unit_price is not None:
++        if unit_price == "":
++            if "UnitPrice" in target.PropertiesList:
++                target.removeProperty("UnitPrice")
++        else:
++            price, cur = parse_price(unit_price)
++            if price < 0:
++                raise ValueError("単価が負: %r" % unit_price)
++            _set(target, "UnitPrice", "App::PropertyFloat", price)
++            currency = currency or cur or getattr(target, "Currency", "") or DEFAULT_CURRENCY
++    if currency is not None:
++        _set(target, "Currency", "App::PropertyString", str(currency).strip().upper())
++    return target
++
++
++def purchase_of(obj):
++    """{PartNumber, MPN, Supplier, URL, UnitPrice (float or None), Currency} of a part: each field
++    from the part, else from its original"""
++    out = {}
++    for o in (obj, _original(obj)):
++        for name, _kind, _label, _keys in FIELDS:
++            if out.get(name) not in (None, ""):
++                continue
++            if name not in o.PropertiesList:
++                continue
++            v = getattr(o, name)
++            if name == "UnitPrice":
++                out[name] = float(v)
++            elif str(v).strip():
++                out[name] = str(v).strip()
++    out.setdefault("UnitPrice", None)
++    for name in ("PartNumber", "MPN", "Supplier", "URL", "Currency"):
++        out.setdefault(name, "")
++    if out["UnitPrice"] is not None and not out["Currency"]:
++        out["Currency"] = DEFAULT_CURRENCY
++    return out
++
++
++def _name_of(original):
++    return str(getattr(original, "PartName", "") or "").strip() or original.Label
++
++
++def _parts(doc):
++    import DesignCheck
++
++    return [doc.getObject(n) for n in DesignCheck.parts(doc)]
++
++
++def rows(doc):
++    """The rows of the parts list: [{"name", "objects" (labels), "quantity", PartNumber, MPN,
++    Supplier, URL, UnitPrice, Currency, "size", "standard", "subtotal", "missing" [labels]}]"""
++    groups = {}
++    order = []
++    for obj in _parts(doc):
++        if obj is None:
++            continue
++        orig = _original(obj)
++        p = purchase_of(obj)
++        key = (orig.Name,) + tuple(p[n] for n, *_ in FIELDS)
++        if key not in groups:
++            size = str(getattr(orig, "Size", "") or getattr(orig, "FastenerSize", "") or "")
++            length = getattr(orig, "FastenerLength", None)
++            if length is not None and size and "Size" not in orig.PropertiesList:
++                try:
++                    if float(length) > 0:
++                        size = "{}×{:g}".format(size, float(length))
++                except (TypeError, ValueError):
++                    pass
++            groups[key] = dict(p, name=_name_of(orig), original=orig.Name, objects=[], quantity=0, size=size,
++                               standard=str(getattr(orig, "Standard", "") or getattr(orig, "FastenerStandard", "")
++                                            or ""))  # fmt: skip
++            order.append(key)
++        g = groups[key]
++        g["objects"].append(obj.Label)
++        try:
++            g["quantity"] += max(1, int(getattr(obj, "FastenerQuantity", 1) or 1))
++        except (TypeError, ValueError):
++            g["quantity"] += 1
++    out = []
++    for key in order:
++        g = groups[key]
++        g["subtotal"] = round(g["UnitPrice"] * g["quantity"], 4) if g["UnitPrice"] is not None else None
++        g["missing"] = [label for label, names in NEED
++                        if not any(g[n] not in (None, "") for n in names)]  # fmt: skip
++        out.append(g)
++    out.sort(key=lambda g: g["name"])
++    return out
++
++
++def totals(lines):
++    """{currency: the sum of the subtotals}"""
++    t = {}
++    for g in lines:
++        if g["subtotal"] is not None:
++            t[g["Currency"]] = round(t.get(g["Currency"], 0.0) + g["subtotal"], 4)
++    return t
++
++
++def missing(lines):
++    """{field label: [names of the rows without it]}, every field of NEED"""
++    return {label: [g["name"] for g in lines if label in g["missing"]] for label, _names in NEED}
++
++
++def _num(v):
++    if v is None:
++        return ""
++    return "{:g}".format(v) if abs(v) < 1e15 else str(v)
++
++
++def table(lines):
++    """The rows of the CSV: the header, a row a part, a total a currency"""
++    out = [list(HEADER)]
++    for i, g in enumerate(lines, 1):
++        out.append([i, g["name"], g["quantity"], g["PartNumber"], g["MPN"], g["size"], g["standard"],
++                    g["Supplier"], g["URL"], _num(g["UnitPrice"]), g["Currency"] if g["UnitPrice"] is not None else "",
++                    _num(g["subtotal"]), "・".join(g["missing"])])  # fmt: skip
++    for cur, v in totals(lines).items():
++        out.append(["", "合計", "", "", "", "", "", "", "", "", cur, _num(v), ""])
++    return out
++
++
++def write_csv(doc, path, lines=None):
++    """Write the parts list as CSV (UTF-8 with BOM); returns the rows of parts"""
++    lines = rows(doc) if lines is None else lines
++    folder = os.path.dirname(os.path.abspath(path))
++    os.makedirs(folder, exist_ok=True)
++    with open(path, "w", encoding="utf-8-sig", newline="") as f:
++        csv.writer(f).writerows(table(lines))
++    return lines
++
++
++def read_csv(path):
++    """The rows of a parts list CSV written by write_csv: [{header: value}] without the totals"""
++    with open(path, encoding="utf-8-sig", newline="") as f:
++        data = list(csv.reader(f))
++    head = data[0]
++    return [dict(zip(head, r)) for r in data[1:] if r and r[1] != "合計"]
++
++
++# --------------------------------------------------------------------------- --bom-fields
++def load_fields(path):
++    """{part name or pattern: {field: value}} from a JSON file ({"name": {...}} or [{"name", ...}])
++    or a CSV with a column of names (name・品名・部品) and columns of fields (PartNumber or 品番,
++    MPN or 型番, Supplier or 購入先, URL, UnitPrice or 単価, Currency or 通貨)"""
++    ext = os.path.splitext(path)[1].lower()
++    with open(path, encoding="utf-8-sig", newline="") as f:
++        if ext == ".csv":
++            records = list(csv.DictReader(f))
++        else:
++            try:
++                data = json.load(f)
++            except ValueError as e:
++                raise ValueError("--bom-fields: %s is not JSON (%s); a .csv file is read as CSV" % (path, e)) from None
++            if isinstance(data, dict):
++                records = [dict(v, name=k) for k, v in data.items() if isinstance(v, dict)]
++                if len(records) != len(data):
++                    raise ValueError("--bom-fields: %s: each part's value must be an object {\"Supplier\": ...}" % path)
++            elif isinstance(data, list):
++                records = data
++            else:
++                raise ValueError("--bom-fields: %s is not {\"part\": {...}} nor a list" % path)
++    out = {}
++    for r in records:
++        if not isinstance(r, dict):
++            raise ValueError("--bom-fields: %s: a row is not an object: %r" % (path, r))
++        if str(r.get("品名", "")).strip() == "合計":
++            continue  # a total of a parts list written by write_csv
++        name = next((str(r[k]).strip() for k in NAME_KEYS if k in r and str(r[k]).strip()), "")
++        if not name:
++            raise ValueError("--bom-fields: %s: a row without a part name (name・品名): %r" % (path, r))
++        fields = {}
++        for prop, _kind, _label, keys in FIELDS:
++            for k in keys:
++                if k in r and r[k] is not None and str(r[k]).strip() != "":
++                    fields[prop] = r[k]
++                    break
++        unknown = [k for k in r if k not in NAME_KEYS and k not in TABLE_ONLY
++                   and not any(k in keys for *_x, keys in FIELDS)]
++        if unknown:
++            raise ValueError("--bom-fields: %s: unknown fields %s (known: %s)" % (
++                path, ", ".join(unknown), ", ".join(f[0] for f in FIELDS)))
++        out[name] = fields
++    return out
++
++
++def _matches(obj, pattern):
++    orig = _original(obj)
++    names = {obj.Label, obj.Name, orig.Label, orig.Name, _name_of(orig)}
++    return any(fnmatch.fnmatchcase(n, pattern) for n in names)
++
++
++def merge_fields(doc, source):
++    """Put the fields of a JSON or CSV (a path, or {name: {field: value}}) on the parts named
++    (label or name of the part, of its original, or the name in the parts list; * and ? match).
++    Returns {"set": {name: [labels of the originals]}, "unmatched": [names]}"""
++    data = load_fields(source) if isinstance(source, str) else source
++    parts = _parts(doc)
++    result = {"set": {}, "unmatched": []}
++    for name, fields in data.items():
++        hits = [o for o in parts if o is not None and _matches(o, name)]
++        if not hits:
++            result["unmatched"].append(name)
++            continue
++        done = []
++        for o in hits:
++            orig = _original(o)
++            if orig.Name in done:
++                continue
++            set_purchase(o, part_number=fields.get("PartNumber"), mpn=fields.get("MPN"),
++                         supplier=fields.get("Supplier"), url=fields.get("URL"),
++                         unit_price=fields.get("UnitPrice"), currency=fields.get("Currency"))  # fmt: skip
++            done.append(orig.Name)
++        result["set"][name] = [doc.getObject(n).Label for n in done]
++    return result
++
++
++# --------------------------------------------------------------------------- command line
++def summary(lines, written=None):
++    """The lines said after --bom (as kicad-plus bom export says them)"""
++    out = ["部品表: %d 行（部品 %d 個）" % (len(lines), sum(g["quantity"] for g in lines))]
++    tot = totals(lines)
++    if tot:
++        priced = sum(1 for g in lines if g["subtotal"] is not None)
++        out.append("合計: " + "、".join("{:,.2f} {}".format(v, cur) for cur, v in tot.items())
++                   + ("（単価のある %d 行だけ）" % priced if priced < len(lines) else ""))
++    for label, names in missing(lines).items():
++        if names:
++            out.append("  欄が無い（%s）: %d 行: " % (label, len(names)) + " / ".join(names[:10])
++                       + (" …" if len(names) > 10 else ""))
++    if written:
++        out.append("→ %s" % written)
++    return out
++
++
++def cli_main():
++    """--bom out.csv and --bom-fields fields.json|csv (before -o: what -o writes has them)"""
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--bom: no document is open (give a .FCStd or .step file)")
++    fields = App.ConfigGet("BomFields")
++    out = App.ConfigGet("BomFile")
++    if fields:
++        res = merge_fields(doc, fields)
++        n = sum(len(v) for v in res["set"].values())
++        print("--bom-fields: %d 部品に入れた（%s）" % (n, os.path.basename(fields)))
++        for name in res["unmatched"]:
++            App.Console.PrintWarning("--bom-fields: 該当する部品が無い: %s\n" % name)
++        doc.recompute()
++    if not out:
++        return
++    ext = os.path.splitext(out)[1].lower()
++    if ext not in (".csv", ".json"):
++        raise ValueError("--bom: %s: the parts list is written as .csv (or .json); xlsx is not written" % out)
++    lines = rows(doc)
++    if not lines:
++        raise RuntimeError("--bom: no parts in %s" % doc.Label)
++    if ext == ".json":
++        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++        with open(out, "w", encoding="utf-8") as f:
++            json.dump({"lines": lines, "totals": totals(lines), "missing": missing(lines)}, f,
++                      ensure_ascii=False, indent=1)  # fmt: skip
++    else:
++        write_csv(doc, out, lines)
++    for line in summary(lines, out):
++        print(line)
+diff --git a/src/Mod/Unified/TestBom.py b/src/Mod/Unified/TestBom.py
+new file mode 100644
+index 000000000..a61066842
+--- /dev/null
++++ b/src/Mod/Unified/TestBom.py
+@@ -0,0 +1,222 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Tests of the parts list with the purchase fields (Bom.py), without the GUI:
++
++    FreeCADCmd -t TestBom
++"""
++
++import csv
++import json
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++import FreeCAD as App
++import Part
++
++import Bom
++
++
++def _model(doc):
++    """A plate, a rail put three times (links to a hidden original) and a cover without fields"""
++    V = App.Vector
++    plate = doc.addObject("Part::Feature", "Plate")
++    plate.Shape = Part.makeBox(80, 50, 5)
++    rail = doc.addObject("Part::Feature", "Rail")
++    rail.Shape = Part.makeBox(20, 20, 300)
++    rail.Visibility = False
++    links = []
++    for i in range(3):
++        link = doc.addObject("App::Link", "RailLink")
++        link.LinkedObject = rail
++        link.Placement.Base = V(i * 30, 0, 10)
++        links.append(link)
++    cover = doc.addObject("Part::Feature", "Cover")
++    cover.Shape = Part.makeBox(80, 50, 2, V(0, 0, 400))
++    doc.recompute()
++    return plate, rail, links, cover
++
++
++class TestBom(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("BomTest")
++        self.plate, self.rail, self.links, self.cover = _model(self.doc)
++        self.folder = tempfile.mkdtemp()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.folder, ignore_errors=True)
++
++    def test_price_texts(self):
++        self.assertEqual(Bom.parse_price("¥1,200"), (1200.0, "JPY"))
++        self.assertEqual(Bom.parse_price("120円"), (120.0, "JPY"))
++        self.assertEqual(Bom.parse_price("$0.35"), (0.35, "USD"))
++        self.assertEqual(Bom.parse_price("0.35 EUR"), (0.35, "EUR"))
++        self.assertEqual(Bom.parse_price(12.5), (12.5, ""))
++        self.assertEqual(Bom.parse_price(""), (None, ""))
++        with self.assertRaises(ValueError):
++            Bom.parse_price("ask the shop")
++
++    def test_set_on_a_link_goes_to_its_original(self):
++        target = Bom.set_purchase(self.links[1], part_number="HFS5-2020-300", supplier="MISUMI",
++                                  url="https://example.com/hfs5", unit_price="¥520")  # fmt: skip
++        self.assertIs(target, self.rail)
++        self.assertEqual(self.rail.Supplier, "MISUMI")
++        self.assertEqual(self.rail.UnitPrice, 520.0)
++        self.assertEqual(self.rail.Currency, "JPY")
++        self.assertEqual(self.rail.getGroupOfProperty("URL"), "Purchase")
++        for link in self.links:  # every link has them, read through to the original
++            p = Bom.purchase_of(link)
++            self.assertEqual((p["PartNumber"], p["URL"], p["UnitPrice"]),
++                             ("HFS5-2020-300", "https://example.com/hfs5", 520.0))
++        # None leaves a field, "" clears it
++        Bom.set_purchase(self.rail, supplier=None, url="")
++        self.assertEqual(Bom.purchase_of(self.links[0])["Supplier"], "MISUMI")
++        self.assertEqual(Bom.purchase_of(self.links[0])["URL"], "")
++
++    def test_rows_totals_and_missing(self):
++        Bom.set_purchase(self.links[0], part_number="HFS5-2020-300", supplier="MISUMI",
++                         url="https://example.com/hfs5", unit_price=520)  # fmt: skip
++        Bom.set_purchase(self.plate, mpn="A5052P-5", unit_price="$12.5")
++        lines = {g["name"]: g for g in Bom.rows(self.doc)}
++        self.assertEqual(sorted(lines), ["Cover", "Plate", "Rail"])
++        rail = lines["Rail"]
++        self.assertEqual(rail["quantity"], 3)
++        self.assertEqual(sorted(rail["objects"]), sorted(link.Label for link in self.links))
++        self.assertEqual(rail["subtotal"], 1560.0)
++        self.assertEqual(rail["missing"], [])
++        self.assertEqual(lines["Plate"]["Currency"], "USD")
++        self.assertEqual(lines["Plate"]["missing"], ["購入先", "URL"])
++        self.assertEqual(lines["Cover"]["missing"], ["品番か型番", "購入先", "URL", "単価"])
++        self.assertIsNone(lines["Cover"]["subtotal"])
++        self.assertEqual(Bom.totals(lines.values()), {"JPY": 1560.0, "USD": 12.5})
++        missing = Bom.missing(list(lines.values()))
++        self.assertEqual(missing["URL"], ["Cover", "Plate"])
++        text = "\n".join(Bom.summary(Bom.rows(self.doc)))
++        self.assertIn("部品表: 3 行（部品 5 個）", text)
++        self.assertIn("1,560.00 JPY", text)
++        self.assertIn("（単価のある 2 行だけ）", text)
++        self.assertIn("欄が無い（URL）: 2 行: Cover / Plate", text)
++
++    def test_csv_written_and_read_back(self):
++        Bom.set_purchase(self.rail, part_number="HFS5-2020-300", supplier="MISUMI",
++                         url="https://example.com/hfs5", unit_price=520)  # fmt: skip
++        path = os.path.join(self.folder, "部品表.csv")
++        Bom.write_csv(self.doc, path)
++        with open(path, encoding="utf-8-sig", newline="") as f:
++            data = list(csv.reader(f))
++        self.assertEqual(data[0], Bom.HEADER)
++        rows = {r[1]: r for r in data[1:]}
++        self.assertEqual(rows["Rail"][2], "3")
++        self.assertEqual(rows["Rail"][9:12], ["520", "JPY", "1560"])
++        self.assertEqual(data[-1][1:2] + data[-1][10:12], ["合計", "JPY", "1560"])
++        self.assertEqual(rows["Plate"][12], "品番か型番・購入先・URL・単価")
++        # the other way: the CSV filled in (as in Excel) and read back onto the parts
++        for r in data[1:]:
++            if r[1] == "Plate":
++                r[3], r[7], r[8], r[9], r[10] = "PL-80-50-5", "Shop A", "https://example.com/pl", "¥1,980", ""
++        with open(path, "w", encoding="utf-8-sig", newline="") as f:
++            csv.writer(f).writerows(data)
++        res = Bom.merge_fields(self.doc, path)
++        self.assertEqual(res["unmatched"], [])
++        self.assertEqual(self.plate.PartNumber, "PL-80-50-5")
++        self.assertEqual(self.plate.UnitPrice, 1980.0)
++        self.assertEqual(self.plate.Currency, "JPY")
++        Bom.write_csv(self.doc, path)
++        again = {r["品名"]: r for r in Bom.read_csv(path)}
++        self.assertEqual(again["Plate"]["足りない欄"], "")
++        self.assertEqual(again["Plate"]["小計"], "1980")
++
++    def test_fields_from_json(self):
++        path = os.path.join(self.folder, "buy.json")
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump({"Rail*": {"PartNumber": "HFS5-2020-300", "Supplier": "MISUMI", "URL": "https://example.com/r",
++                                 "UnitPrice": 520, "Currency": "jpy"},
++                       "Cover": {"MPN": "PC-2", "UnitPrice": "$3"},
++                       "Nothing": {"Supplier": "X"}}, f)  # fmt: skip
++        res = Bom.merge_fields(self.doc, path)
++        self.assertEqual(res["set"]["Rail*"], ["Rail"])  # once, on the original of the three links
++        self.assertEqual(res["unmatched"], ["Nothing"])
++        self.assertEqual(self.rail.Currency, "JPY")
++        self.assertEqual((self.cover.MPN, self.cover.UnitPrice, self.cover.Currency), ("PC-2", 3.0, "USD"))
++        # a list of rows does as well; a field it does not know is an error
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump([{"name": "Plate", "購入先": "Shop B"}], f, ensure_ascii=False)
++        Bom.merge_fields(self.doc, path)
++        self.assertEqual(self.plate.Supplier, "Shop B")
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump({"Plate": {"Colour": "red"}}, f)
++        with self.assertRaises(ValueError):
++            Bom.merge_fields(self.doc, path)
++
++    def test_fields_are_kept_in_the_file(self):
++        Bom.set_purchase(self.links[2], supplier="MISUMI", unit_price=520)
++        path = os.path.join(self.folder, "kept.FCStd")
++        self.doc.saveAs(path)
++        copy = os.path.join(self.folder, "copy.FCStd")
++        shutil.copy(path, copy)
++        again = App.openDocument(copy)
++        try:
++            lines = {g["name"]: g for g in Bom.rows(again)}
++            self.assertEqual((lines["Rail"]["Supplier"], lines["Rail"]["subtotal"]), ("MISUMI", 1560.0))
++        finally:
++            App.closeDocument(again.Name)
++
++
++class TestBomCommandLine(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.folder = tempfile.mkdtemp()
++        doc = App.newDocument("BomCli")
++        try:
++            _model(doc)
++            cls.model = os.path.join(cls.folder, "model.FCStd")
++            doc.saveAs(cls.model)
++        finally:
++            App.closeDocument(doc.Name)
++        cls.fields = os.path.join(cls.folder, "buy.json")
++        with open(cls.fields, "w", encoding="utf-8") as f:
++            json.dump({"Rail": {"PartNumber": "HFS5-2020-300", "Supplier": "MISUMI", "URL": "https://example.com/r",
++                                "UnitPrice": 520}}, f)  # fmt: skip
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.folder, ignore_errors=True)
++
++    def run_cmd(self, *args):
++        import DrawingPdf
++
++        proc = subprocess.run([DrawingPdf._freecadcmd()] + list(args), capture_output=True, timeout=300,
++                              stdin=subprocess.DEVNULL)  # fmt: skip
++        return proc.returncode, proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
++
++    def test_bom_with_fields(self):
++        out = os.path.join(self.folder, "bom.csv")
++        code, text = self.run_cmd(self.model, "--bom-fields", self.fields, "--bom", out)
++        self.assertEqual(code, 0, text)
++        self.assertIn("--bom-fields: 1 部品に入れた", text)
++        self.assertIn("部品表: 3 行（部品 5 個）", text)
++        self.assertIn("合計: 1,560.00 JPY", text)
++        self.assertIn("欄が無い（購入先）: 2 行: Cover / Plate", text)
++        rows = {r["品名"]: r for r in Bom.read_csv(out)}
++        self.assertEqual((rows["Rail"]["数量"], rows["Rail"]["小計"]), ("3", "1560"))
++
++    def test_fields_saved_with_o(self):
++        saved = os.path.join(self.folder, "with_fields.FCStd")
++        code, text = self.run_cmd(self.model, "--bom-fields", self.fields, "-o", saved)
++        self.assertEqual(code, 0, text)
++        doc = App.openDocument(saved)
++        try:
++            self.assertEqual(doc.getObject("Rail").Supplier, "MISUMI")
++        finally:
++            App.closeDocument(doc.Name)
++
++    def test_xlsx_is_refused(self):
++        code, text = self.run_cmd(self.model, "--bom", os.path.join(self.folder, "bom.xlsx"))
++        self.assertEqual(code, 1, text)
++        self.assertIn("xlsx is not written", text)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

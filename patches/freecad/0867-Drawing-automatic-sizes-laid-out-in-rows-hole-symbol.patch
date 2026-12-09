@@ -1,0 +1,1415 @@
+From fb609bace7a685dd6e9f49a4de611ff8640ef503 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 02:47:21 +0900
+Subject: [PATCH 867/873] Drawing: automatic sizes laid out in rows, hole
+ symbols tied to the hole table, steps and slots
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+DrawingAuto.complete now places what it makes with a layout pass:
+- sizes along x below their view and along y at its left, a row each (10 mm apart), the
+  shortest nearest the view; callouts and balloons beside their holes where their text is
+  clear of the other texts, views and holes;
+- the whole drawing inside the frame and off the title block, whose upper row (材料・普通公差・
+  尺度) and projection symbol are taken in (the hole positions were written over 材料:); the
+  hole table in a corner clear of it; a custom scale that does not fit goes to the next smaller
+  standard scale;
+- the holes made by Place Fastener get balloons A1, A2... as the hole table names them, instead
+  of the diameter callout; the table names its rows "A1〜A4";
+- slots (two half circles joined by straight edges): a width callout and the centres of their
+  ends placed from the edges as holes; steps of one part (flat faces open to the outside) along
+  the front's x and y and along the depth on the side view, from the larger end face;
+- hole callouts with %.2w (a 5.5 mm hole read 6); the anchor's group offset counted once.
+complete(..., dimensions=False) leaves the sizes out. -o x.pdf and --export-drawings of a 3D
+model without drawing pages make the drawing (DrawingPdf.export delegates to CliWriters), the
+sizes off with --no-dimensions (config DrawingNoDimensions).
+
+Tests: a plate with four screw holes (overall, depth, positions from the edges, symbols on
+their holes), the sizes after save, reload and recompute, no estimated text box overlapping and
+all inside the frame, steps, a slot, and the command line with the words of the PDF checked
+for overlaps by pdftotext.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliWriters.py                 |  30 +-
+ src/Mod/Unified/DrawingAuto.py                | 799 ++++++++++++++++--
+ src/Mod/Unified/DrawingPdf.py                 |  10 +-
+ src/Mod/Unified/Fastener.py                   |   4 +-
+ .../translations/UnifiedWording_ja.ts         |   4 +
+ src/Mod/Unified/TestDrawingAuto.py            | 319 ++++++-
+ 6 files changed, 1103 insertions(+), 63 deletions(-)
+
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 3f2b23949..61c9bcde4 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -346,8 +346,18 @@ def _remove_new(doc, before):
+             doc.removeObject(n)
+ 
+ 
+-def _model_pdf(doc, path):
+-    """A three-view drawing of the 3D model, written as PDF"""
++def dimensions_wanted():
++    """The automatic sizes of a drawing made for a 3D model: on, unless --no-dimensions"""
++    return App.ConfigGet("DrawingNoDimensions") != "1"
++
++
++def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
++    """A three-view drawing of the 3D model, written as PDF (-o x.pdf, and --export-drawings of a
++    model without drawing pages). dimensions: the automatic sizes (default: unless
++    --no-dimensions); the center lines, the symbols and table of the holes and the title block
++    are there anyway. Returns the files written."""
++    if dimensions is None:
++        dimensions = dimensions_wanted()
+     import DrawingAuto
+     import DrawingPdf
+ 
+@@ -380,19 +390,25 @@ def _model_pdf(doc, path):
+         group.Scale = scale
+         doc.recompute()
+         name = os.path.splitext(os.path.basename(CliExport._sources()[0]))[0] if CliExport._sources() else doc.Label
+-        added = DrawingAuto.complete(page, group, name=name)
++        added = DrawingAuto.complete(page, group, name=name, dimensions=dimensions)
++        scale = float(group.Scale)  # smaller when the views and their sizes did not fit
+         source = _saved_copy(doc, folder)
+     finally:
+         _remove_new(doc, before)
+     try:
+-        written = DrawingPdf.export(source, path)
++        written = DrawingPdf.export(source, path, line_width=line_width, check_layout=check_layout)
+     finally:
+         shutil.rmtree(folder, ignore_errors=True)
++    sizes = ("%d sizes" % added.get("dimensions", 0)) if dimensions else "no sizes (--no-dimensions)"
++    marks = (", %d hole symbols with the hole table" % added["symbols"]) if added.get("symbols") else ""
+     App.Console.PrintMessage(
+-        "%s: a drawing made for the model: front, top and right views at %s, %d center lines, %d sizes "
++        "%s: a drawing made for the model: front, top and right views at %s, %d center lines, %s%s "
+         "(the model has no drawing page; one made in the GUI is written as it is)\n"
+-        % (os.path.basename(path), DrawingAuto.scale_text(scale), added.get("center_lines", 0),
+-           added.get("dimensions", 0)))  # fmt: skip
++        % (os.path.basename(path), DrawingAuto.scale_text(scale), added.get("center_lines", 0), sizes,
++           marks))  # fmt: skip
++    if not added.get("fits", True):
++        App.Console.PrintWarning("%s: the views and their sizes do not fit the sheet at the smallest scale\n"
++                                 % os.path.basename(path))
+     return written
+ 
+ 
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index b1d827c67..5db423c25 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -219,7 +219,22 @@ def extent(view):
+     return (min(p.x for p in pts), min(p.y for p in pts), max(p.x for p in pts), max(p.y for p in pts))
+ 
+ 
+-def outer_sizes(page, view, horizontal=True, vertical=True):
++class Placed:
++    """A size, callout or symbol made for a view, with what its place is worked out from: a
++    distance along x laid below (or above) the view, along y at its left (or right), a callout
++    or symbol beside a hole. The places are set by arrange(); they are in page mm from the
++    view's centre (a dimension) or in model mm (a balloon, as TechDraw keeps it)."""
++
++    def __init__(self, obj, view, kind, side=None, lo=0.0, hi=0.0, at=None, r=0.0, text=""):
++        self.obj, self.view, self.kind, self.side = obj, view, kind, side
++        self.lo, self.hi, self.at, self.r, self.text = lo, hi, at, r, text
++
++
++def _number(v):
++    return "{:g}".format(round(v, 2))
++
++
++def outer_sizes(page, view, horizontal=True, vertical=True, items=None):
+     """The overall width and height, between the outermost points of the view, placed below
+     and at the left of the view"""
+     verts = vertices_of(view)
+@@ -243,6 +258,9 @@ def outer_sizes(page, view, horizontal=True, vertical=True):
+             if _on_title_block(page, view, d.Y):
+                 d.Y = box[3] * scale + 8  # above the view instead
+             made.append(d)
++            if items is not None:
++                items.append(Placed(d, view, "x", "below", left[1].x, right[1].x,
++                                    text=_number(right[1].x - left[1].x)))
+     if vertical:
+         low = min(verts, key=lambda t: (t[1].y, t[1].x))
+         high = min(verts, key=lambda t: (-t[1].y, t[1].x))
+@@ -250,6 +268,8 @@ def outer_sizes(page, view, horizontal=True, vertical=True):
+             d = add_dimension(page, view, "DistanceY", ["Vertex%d" % low[0], "Vertex%d" % high[0]])
+             d.X, d.Y = box[0] * scale - 8, 0
+             made.append(d)
++            if items is not None:
++                items.append(Placed(d, view, "y", "left", low[1].y, high[1].y, text=_number(high[1].y - low[1].y)))
+     return made
+ 
+ 
+@@ -260,7 +280,8 @@ def _page_xy(view):
+         return float(getattr(q, "Value", q))
+ 
+     x, y = mm(view.X), mm(view.Y)
+-    for parent in view.InList:
++    # once: the anchor is in the group's InList twice (Anchor and Views)
++    for parent in {p.Name: p for p in view.InList}.values():
+         if parent.isDerivedFrom("TechDraw::DrawProjGroup"):
+             x += mm(parent.X)
+             y += mm(parent.Y)
+@@ -274,12 +295,20 @@ def _on_title_block(page, view, y):
+     return vy + float(getattr(y, "Value", y)) < 58 and vx > 100
+ 
+ 
+-def hole_positions(page, view, groups=None):
++def _center_vertex(verts, c):
++    for i, p in verts:
++        if abs(p.x - c.x) < 1e-3 and abs(p.y - c.y) < 1e-3:
++            return i
++    return None
++
++
++def hole_positions(page, view, groups=None, items=None, extra=()):
+     """Where the holes are: from the left edge to each column of holes and from the bottom edge
+     to each row (usability test 0.6.9: a click on a hole's circle picked its center lines, so
+-    its position could not be dimensioned). Below and left of the view, after the overall sizes."""
++    its position could not be dimensioned). Below and left of the view, after the overall sizes.
++    extra: more round edges whose centres are placed so (the round ends of a slot)."""
+     groups = hole_groups(view) if groups is None else groups
+-    circles = [e for c in groups.values() for _, e in c]
++    circles = [e for c in groups.values() for _, e in c] + list(extra)
+     if not circles:
+         return []
+     verts = vertices_of(view)
+@@ -294,49 +323,695 @@ def hole_positions(page, view, groups=None):
+     upright = [(i, e) for i, e in lines if e.BoundBox.XLength < 1e-6 and abs(e.BoundBox.XMin - box[0]) < tol]
+     level = [(i, e) for i, e in lines if e.BoundBox.YLength < 1e-6 and abs(e.BoundBox.YMin - box[1]) < tol]
+ 
+-    def center_vertex(e):
+-        c = e.Curve.Location
+-        for i, p in verts:
+-            if abs(p.x - c.x) < 1e-3 and abs(p.y - c.y) < 1e-3:
+-                return i
+-        return None
+-
+     made = []
+     xs, ys = {}, {}
+     for e in circles:
+         c = e.Curve.Location
+         xs.setdefault(round(c.x, 3), e)
+         ys.setdefault(round(c.y, 3), e)
+-    columns = [(x, e, center_vertex(e)) for x, e in sorted(xs.items())]
+-    rows = [(y, e, center_vertex(e)) for y, e in sorted(ys.items())]
++    columns = [(x, e, _center_vertex(verts, e.Curve.Location)) for x, e in sorted(xs.items())]
++    rows = [(y, e, _center_vertex(verts, e.Curve.Location)) for y, e in sorted(ys.items())]
+     columns = [t for t in columns if t[2] is not None]
+     rows = [t for t in rows if t[2] is not None]
++
++    def note(d, kind, side, lo, hi):
++        made.append(d)
++        if items is not None:
++            items.append(Placed(d, view, kind, side, min(lo, hi), max(lo, hi), text=_number(abs(hi - lo))))
++
+     if upright:
+         left = upright[0]
+-        for k, (x, e, v) in enumerate(t for t in columns if abs(t[0] - left[1].BoundBox.XMin) > 1e-6):
++        x0 = left[1].BoundBox.XMin
++        for k, (x, e, v) in enumerate(t for t in columns if abs(t[0] - x0) > 1e-6):
+             d = add_dimension(page, view, "DistanceX", ["Edge%d" % left[0], "Vertex%d" % v])
+-            d.X, d.Y = ((left[1].BoundBox.XMin + x) / 2) * scale, box[1] * scale - 16 - 7 * k
+-            made.append(d)
++            d.X, d.Y = ((x0 + x) / 2) * scale, box[1] * scale - 16 - 7 * k
++            note(d, "x", "below", x0, x)
+     else:
+         # no straight left side: from the first column of holes to the others
+         for k, (x, e, v) in enumerate(columns[1:]):
+             d = add_dimension(page, view, "DistanceX", ["Vertex%d" % columns[0][2], "Vertex%d" % v])
+             d.X, d.Y = ((columns[0][0] + x) / 2) * scale, box[1] * scale - 16 - 7 * k
+-            made.append(d)
++            note(d, "x", "below", columns[0][0], x)
+     if level:
+         bottom = level[0]
+-        for k, (y, e, v) in enumerate(t for t in rows if abs(t[0] - bottom[1].BoundBox.YMin) > 1e-6):
++        y0 = bottom[1].BoundBox.YMin
++        for k, (y, e, v) in enumerate(t for t in rows if abs(t[0] - y0) > 1e-6):
+             d = add_dimension(page, view, "DistanceY", ["Edge%d" % bottom[0], "Vertex%d" % v])
+-            d.X, d.Y = box[0] * scale - 16 - 7 * k, ((bottom[1].BoundBox.YMin + y) / 2) * scale
+-            made.append(d)
++            d.X, d.Y = box[0] * scale - 16 - 7 * k, ((y0 + y) / 2) * scale
++            note(d, "y", "left", y0, y)
+     else:
+         for k, (y, e, v) in enumerate(rows[1:]):
+             d = add_dimension(page, view, "DistanceY", ["Vertex%d" % rows[0][2], "Vertex%d" % v])
+             d.X, d.Y = box[0] * scale - 16 - 7 * k, ((rows[0][0] + y) / 2) * scale
+-            made.append(d)
++            note(d, "y", "left", rows[0][0], y)
+     return made
+ 
+ 
++# --------------------------------------------------------------------------- features
++def _solid_of(view):
++    """The one solid the view draws (global coordinates), else None: the sizes of features are
++    only read from a single part (several give steps and slots of one part against another)"""
++    try:
++        sources = list(getattr(view, "Source", []) or []) + list(getattr(view, "XSource", []) or [])
++    except Exception:
++        return None
++    solids = []
++    for src in sources:
++        try:
++            solids += Part.getShape(src).Solids
++        except Exception:
++            return None
++    return solids[0] if len(solids) == 1 else None
++
++
++def slots(view):
++    """The slots (長穴) seen in the view: two half circles of a hole's radius joined by two
++    straight edges as long as their centres are apart. [(radius, arc a, arc b, index a)]"""
++    import math
++
++    radii = hole_radii(view) or []
++    # half circles, also in pieces (a seam splits one in two quarters): the first piece stands
++    # for the half circle
++    pieces = {}
++    for i, e in edges_of(view):
++        if curve_name(e) != "Circle" or e.isClosed():
++            continue
++        if not any(abs(e.Curve.Radius - h) < 1e-3 for h in radii):
++            continue
++        a, b = e.ParameterRange
++        pieces.setdefault(_key_of(e), []).append((i, e, abs(b - a)))
++    arcs = [(p[0][0], p[0][1]) for p in pieces.values() if abs(sum(t[2] for t in p) - math.pi) < 1e-3]
++    lines = [e for _, e in edges_of(view) if curve_name(e) in ("Line", "LineSegment")]
++    found, used = [], set()
++    for k, (ia, a) in enumerate(arcs):
++        for ib, b in arcs[k + 1:]:
++            if ia in used or ib in used or abs(a.Curve.Radius - b.Curve.Radius) > 1e-6:
++                continue
++            ca, cb = a.Curve.Location, b.Curve.Location
++            length = (cb - ca).Length
++            if length < 1e-3:
++                continue
++            u = (cb - ca) * (1.0 / length)
++            n = App.Vector(-u.y, u.x, 0)
++            r = a.Curve.Radius
++            sides = 0
++            for s in (1, -1):
++                p, q = ca + n * (s * r), cb + n * (s * r)
++                for e in lines:
++                    ends = [v.Point for v in e.Vertexes]
++                    if len(ends) == 2 and (((ends[0] - p).Length < 1e-3 and (ends[1] - q).Length < 1e-3)
++                                           or ((ends[0] - q).Length < 1e-3 and (ends[1] - p).Length < 1e-3)):
++                        sides += 1
++                        break
++            if sides == 2:
++                found.append((r, a, b, ia))
++                used.update((ia, ib))
++    return found
++
++
++def slot_sizes(page, view, found, items=None):
++    """The width of the slots as a callout on a round end ("2×長穴 幅6"), the same slots once"""
++    made = []
++    by_width = {}
++    for r, a, b, ia in found:
++        by_width.setdefault(round(2 * r, 3), []).append((r, a, b, ia))
++    for width, same in sorted(by_width.items()):
++        n = len(same)
++        r, a, b, ia = max(same, key=lambda t: t[2].Curve.Location.x + t[2].Curve.Location.y)
++        spec = ("{}×".format(n) if n > 1 else "") + translate("DrawingAuto", "slot width ") + "%.2w"
++        d = add_dimension(page, view, "Diameter", ["Edge%d" % ia], spec)
++        made.append(d)
++        if items is not None:
++            c = a.Curve.Location
++            items.append(Placed(d, view, "callout", at=(c.x, c.y), r=r,
++                                text=spec.replace("%.2w", _number(width))))
++    return made
++
++
++def _depth_view(views, front):
++    for kind in ("Right", "Left", "Top", "Bottom"):
++        for v in views:
++            if v is not front and getattr(v, "Type", "") == kind:
++                return v
++    return None
++
++
++def _axes_3d(view):
++    """The model directions of the view's x and y (from its projection)"""
++    try:
++        o = view.projectPoint(App.Vector(0, 0, 0))
++        px, py, pz = (view.projectPoint(e) - o for e in (App.Vector(1, 0, 0), App.Vector(0, 1, 0), App.Vector(0, 0, 1)))
++    except Exception:
++        return None
++    return App.Vector(px.x, py.x, pz.x), App.Vector(px.y, py.y, pz.y)
++
++
++def _open_face(solid, face, normal, reach):
++    """Nothing of the part beyond the flat face along its outer normal: a step, not the wall of
++    a slot, a pocket's side or the other side of a notch"""
++    try:
++        beyond = face.extrude(normal * reach)
++        return beyond.common(solid).Volume < 1e-6
++    except Exception:
++        return False
++
++
++def _steps_along(page, solid, d, view, items):
++    """The steps of the part along the model direction d, measured in the view where d is one of
++    its axes, from the end with the larger flat face, at the visible edges of the steps"""
++    levels = {}
++    reach = solid.BoundBox.DiagonalLength + 1.0
++    planes = [f for f in solid.Faces if type(f.Surface).__name__ == "Plane"]
++    if len(planes) > 300:
++        return []
++    for f in planes:
++        try:
++            n = f.normalAt(*f.Surface.parameter(f.CenterOfMass))
++        except Exception:
++            continue
++        if abs(abs(n.dot(d)) - 1) > 1e-6:
++            continue
++        t = round(f.Vertexes[0].Point.dot(d), 4)
++        levels.setdefault(t, []).append((f, n))
++    ts = [v.Point.dot(d) for v in solid.Vertexes]
++    tmin, tmax = min(ts), max(ts)
++    inner = []
++    for t, faces in levels.items():
++        if tmin + 1e-3 < t < tmax - 1e-3 and any(_open_face(solid, f, n, reach) for f, n in faces):
++            inner.append(t)
++    inner.sort()
++    if not inner or len(inner) > 4:
++        return []
++
++    def area(t):
++        return sum(f.Area for f, _n in levels.get(round(t, 4), []))
++
++    datum = tmax if area(tmax) >= area(tmin) else tmin
++    # d in the view: one of its axes
++    try:
++        a = view.projectPoint(d) - view.projectPoint(App.Vector(0, 0, 0))
++    except Exception:
++        return []
++    if abs(abs(a.x) - 1) < 1e-6:
++        axis, sign = "x", 1 if a.x > 0 else -1
++    elif abs(abs(a.y) - 1) < 1e-6:
++        axis, sign = "y", 1 if a.y > 0 else -1
++    else:
++        return []
++    box = extent(view)
++    if box is None:
++        return []
++    lo, hi = (box[0], box[2]) if axis == "x" else (box[1], box[3])
++    if abs((hi - lo) - (tmax - tmin)) > 1e-3 * max(1.0, tmax - tmin):
++        return []
++
++    def at(t):
++        return lo + (t - tmin) if sign > 0 else hi - (t - tmin)
++
++    def coord(p):
++        return p.x if axis == "x" else p.y
++
++    verts = vertices_of(view)
++    lines = [e for _, e in edges_of(view) if curve_name(e) in ("Line", "LineSegment")]
++
++    def vertex_at(u):
++        # a vertex of a visible edge across the axis there (the step seen edge on)
++        for e in lines:
++            bb = e.BoundBox
++            across = bb.XLength < 1e-6 if axis == "x" else bb.YLength < 1e-6
++            if across and abs((bb.XMin if axis == "x" else bb.YMin) - u) < 1e-3 and e.Length > 1e-3:
++                for i, p in verts:
++                    if abs(coord(p) - u) < 1e-6 and any((p - v.Point).Length < 1e-6 for v in e.Vertexes):
++                        return i
++        return None
++
++    base = vertex_at(at(datum))
++    if base is None:
++        return []
++    made = []
++    for t in inner:
++        v = vertex_at(at(t))
++        if v is None:
++            continue
++        kind = "DistanceX" if axis == "x" else "DistanceY"
++        dim = add_dimension(page, view, kind, ["Vertex%d" % base, "Vertex%d" % v])
++        made.append(dim)
++        if items is not None:
++            u0, u1 = sorted((at(datum), at(t)))
++            items.append(Placed(dim, view, axis, "below" if axis == "x" else "left", u0, u1,
++                                text=_number(abs(t - datum))))
++    return made
++
++
++def step_sizes(page, front, side, items=None):
++    """The steps of one part (the flat faces across a direction between its ends, open to the
++    outside): along the front's own x and y on the front, along its depth on the side view.
++    Each from the end with the larger flat face, where the step is a visible edge of that view.
++    Several parts, or more than four steps one way, get none (not read reliably)."""
++    solid = _solid_of(front)
++    if solid is None:
++        return []
++    made = []
++    axes = _axes_3d(front)
++    if axes is not None:
++        for d in axes:
++            if d.Length > 1e-9:
++                made += _steps_along(page, solid, App.Vector(d).normalize(), front, items)
++        if side is not None:
++            depth = axes[0].cross(axes[1])
++            if depth.Length > 1e-9:
++                made += _steps_along(page, solid, depth.normalize(), side, items)
++    return made
++
++
++# --------------------------------------------------------------------------- hole symbols
++def hole_symbols(page, view, sources, groups):
++    """The symbols of the hole table (A1, A2 … as Fastener.hole_table_lines names them) in
++    balloons beside the holes of the view, so the table and the view go together. Returns
++    ([Placed], {circle edge index: symbol})."""
++    try:
++        import Fastener
++    except Exception:
++        return [], {}
++    rows = []
++    for src in sources:
++        try:
++            rows += [(src, r) for r in Fastener.hole_table([src])]
++        except Exception:
++            continue
++    if not rows:
++        return [], {}
++    circles = [(i, e) for c in groups.values() for i, e in c]
++    if not circles:
++        return [], {}
++    # the records in model coordinates, projected; the view's own coordinates are moved by its
++    # centre, found as the shift that puts the most records on circles
++    marks = []
++    for src, row in rows:
++        part = Fastener._part_of(src)
++        try:
++            place = part.getGlobalPlacement()
++        except Exception:
++            place = part.Placement
++        for k, p in enumerate(row["positions"]):
++            try:
++                q = view.projectPoint(place.multVec(App.Vector(*p)))
++            except Exception:
++                continue
++            marks.append(("{}{}".format(row["mark"], k + 1), q))
++    votes = {}
++    for _, q in marks:
++        for _, e in circles:
++            c = e.Curve.Location
++            key = (round(c.x - q.x, 2), round(c.y - q.y, 2))
++            votes[key] = votes.get(key, 0) + 1
++    if not votes:
++        return [], {}
++    shift = max(votes.items(), key=lambda kv: kv[1])[0]
++    placed, named = [], {}
++    doc = page.Document
++    for text, q in marks:
++        x, y = q.x + shift[0], q.y + shift[1]
++        hit = next(((i, e) for i, e in circles
++                    if abs(e.Curve.Location.x - x) < 0.02 and abs(e.Curve.Location.y - y) < 0.02), None)
++        if hit is None or hit[0] in named:
++            continue
++        i, e = hit
++        b = doc.addObject("TechDraw::DrawViewBalloon", "HoleMark")
++        b.SourceView = view
++        b.Text = text
++        b.OriginX, b.OriginY = e.Curve.Location.x, e.Curve.Location.y
++        b.X, b.Y = e.Curve.Location.x, e.Curve.Location.y
++        b.Label = text
++        page.addView(b)
++        named[i] = text
++        placed.append(Placed(b, view, "balloon", at=(e.Curve.Location.x, e.Curve.Location.y),
++                             r=e.Curve.Radius, text=text))
++    return placed, named
++
++
++# --------------------------------------------------------------------------- layout
++SCALES = (10.0, 5.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001)
++FIRST_TIER = 7.0  # the centre of the nearest text from the view's edge, mm on the page
++TIER = 10.0  # from one row of sizes to the next (a text is 7.3 mm high in a PDF reader)
++
++
++def font_size():
++    try:
++        g = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions")
++        return g.GetFloat("FontSize", 5.0) or 5.0
++    except Exception:
++        return 5.0
++
++
++def text_extent(text, size=None, narrow=0.7):
++    """(width, height) in mm of a text as the drawing writes it (osifont: digits about 0.7 of the
++    size, Japanese a whole size; the height with the space above and below, as a PDF reader
++    gives it)"""
++    size = size or font_size()
++    w = 0.0
++    for ch in text:
++        if ord(ch) >= 0x3000:
++            w += 1.0
++        elif ch in "⌀×":
++            w += 0.85
++        elif ch in " .,:":
++            w += 0.35
++        else:
++            w += narrow
++    return w * size, 1.45 * size
++
++
++def _box(cx, cy, w, h):
++    return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
++
++
++def _overlap(a, b, gap=0.0):
++    return a[0] < b[2] + gap and b[0] < a[2] + gap and a[1] < b[3] + gap and b[1] < a[3] + gap
++
++
++def _union(boxes):
++    boxes = [b for b in boxes if b]
++    if not boxes:
++        return None
++    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
++
++
++def _scale(view):
++    return view.getScale() if hasattr(view, "getScale") else 1.0
++
++
++def _offset(view, group):
++    """The view's centre from the group's (page mm)"""
++    if group is None or view is group:
++        return 0.0, 0.0
++    x, y = _page_xy(view)
++    return x - float(group.X.Value if hasattr(group.X, "Value") else group.X), \
++        y - float(group.Y.Value if hasattr(group.Y, "Value") else group.Y)
++
++
++def view_box(view, group):
++    box = extent(view)
++    if box is None:
++        return None
++    s = _scale(view)
++    ox, oy = _offset(view, group)
++    return (ox + box[0] * s, oy + box[1] * s, ox + box[2] * s, oy + box[3] * s)
++
++
++def item_box(item, group, size=None):
++    """Where the text (or the balloon) of an item is, in page mm from the group's centre"""
++    import math
++
++    size = size or font_size()
++    ox, oy = _offset(item.view, group)
++    s = _scale(item.view)
++    w, h = text_extent(item.text, size)
++    if item.kind == "balloon":
++        r = max(w, h) / 2 + 1.0
++        return _box(ox + float(item.obj.X) * s, oy + float(item.obj.Y) * s, 2 * r, 2 * r)
++    x, y = ox + float(item.obj.X.Value if hasattr(item.obj.X, "Value") else item.obj.X), \
++        oy + float(item.obj.Y.Value if hasattr(item.obj.Y, "Value") else item.obj.Y)
++    if item.kind == "x":
++        return _box(x, y, w + 1, h)
++    if item.kind == "y":
++        return _box(x, y, h, w + 1)
++    # a callout: the text along its leader, from the hole's centre to the text
++    cx, cy = ox + item.at[0] * s, oy + item.at[1] * s
++    a = math.atan2(y - cy, x - cx)
++    # the text is kept upright: along the leader within ±90°
++    ca, sa = abs(math.cos(a)), abs(math.sin(a))
++    return _box(x, y, w * ca + h * sa + 1, w * sa + h * ca + 1)
++
++
++def _line_box(item, group):
++    """The dimension line and its arrows (for the room the drawing takes)"""
++    ox, oy = _offset(item.view, group)
++    s = _scale(item.view)
++    if item.kind == "x":
++        y = oy + float(item.obj.Y.Value if hasattr(item.obj.Y, "Value") else item.obj.Y)
++        return (ox + item.lo * s - 1, y - 2.5, ox + item.hi * s + 1, y)
++    if item.kind == "y":
++        x = ox + float(item.obj.X.Value if hasattr(item.obj.X, "Value") else item.obj.X)
++        return (x, oy + item.lo * s - 1, x + 2.5, oy + item.hi * s + 1)
++    return None
++
++
++def _tiers(items):
++    """The distances along x below their view and along y at its left, a row each: the
++    shortest nearest the view, so no extension line crosses another size's text"""
++    rows = {}
++    for it in items:
++        if it.kind in ("x", "y"):
++            rows.setdefault((it.view.Name, it.side), []).append(it)
++    for (_name, side), row in rows.items():
++        view = row[0].view
++        box = extent(view)
++        if box is None:
++            continue
++        s = _scale(view)
++        row.sort(key=lambda it: (round(it.hi - it.lo, 6), it.lo))
++        for k, it in enumerate(row):
++            off = FIRST_TIER + TIER * k
++            mid = (it.lo + it.hi) / 2 * s
++            if side == "below":
++                it.obj.X, it.obj.Y = mid, box[1] * s - off
++            elif side == "above":
++                it.obj.X, it.obj.Y = mid, box[3] * s + off
++            elif side == "left":
++                it.obj.X, it.obj.Y = box[0] * s - off, mid
++            else:
++                it.obj.X, it.obj.Y = box[2] * s + off, mid
++
++
++def _beside(items, group, views, circles):
++    """The callouts and balloons beside their holes, where their text is clear of the sizes,
++    the other callouts and balloons, the other views and the other holes"""
++    import math
++
++    taken = [item_box(it, group) for it in items if it.kind in ("x", "y")]
++    view_boxes = {v.Name: view_box(v, group) for v in views}
++    for it in items:
++        if it.kind not in ("callout", "balloon"):
++            continue
++        s = _scale(it.view)
++        ox, oy = _offset(it.view, group)
++        cx, cy = it.at
++        holes = [_box(ox + c.x * s, oy + c.y * s, 2 * r * s, 2 * r * s)
++                 for (v, c, r) in circles if v is it.view and (abs(c.x - cx) > 1e-6 or abs(c.y - cy) > 1e-6)]
++        others = [b for n, b in view_boxes.items() if b and n != it.view.Name]
++        own = view_boxes.get(it.view.Name)
++        vb = extent(it.view) or (0, 0, 0, 0)
++        mx, my = (vb[0] + vb[2]) / 2, (vb[1] + vb[3]) / 2
++        if it.kind == "balloon":
++            # towards the middle of the part first (a hole near a corner keeps its mark inside)
++            first = (1 if mx >= cx else -1, 1 if my >= cy else -1)
++        else:
++            # away from the middle: the leader out of the part (engine field test 0.7.3)
++            first = (1 if cx >= mx else -1, 1 if cy >= my else -1)
++        dirs = [first, (first[0], -first[1]), (-first[0], first[1]), (-first[0], -first[1])]
++        best = None
++        for dist in (6.0, 11.0, 16.0, 22.0):
++            for ux, uy in dirs:
++                if it.kind == "balloon":
++                    k = (it.r * s + dist) / math.sqrt(2)
++                    it.obj.X, it.obj.Y = cx + ux * k / s, cy + uy * k / s
++                    it.obj.OriginX, it.obj.OriginY = cx + ux * it.r / math.sqrt(2), cy + uy * it.r / math.sqrt(2)
++                else:
++                    it.obj.X = (cx + ux * it.r) * s + ux * dist
++                    it.obj.Y = (cy + uy * it.r) * s + uy * dist * 0.66
++                b = item_box(it, group)
++                clash = [t for t in taken + holes + others if _overlap(b, t, 0.5)]
++                inside = own is not None and _overlap(b, own)
++                score = (len(clash), inside if it.kind == "callout" else False)
++                if best is None or score < best[0]:
++                    best = (score, float(it.obj.X.Value if hasattr(it.obj.X, "Value") else it.obj.X),
++                            float(it.obj.Y.Value if hasattr(it.obj.Y, "Value") else it.obj.Y),
++                            (float(it.obj.OriginX.Value), float(it.obj.OriginY.Value)) if it.kind == "balloon" else None)
++                if score == (0, False):
++                    break
++            if best and best[0] == (0, False):
++                break
++        _, x, y, origin = best
++        it.obj.X, it.obj.Y = x, y
++        if origin:
++            it.obj.OriginX, it.obj.OriginY = origin
++        taken.append(item_box(it, group))
++
++
++def sheet_areas(page):
++    """(frame, title block, the rest kept clear) in page mm, y up. The title block of the JIS
++    sheet has its upper row (材料・普通公差・尺度) and the projection symbol above the rectangle
++    named so: they are taken in (the hole positions were written over 材料:)"""
++    import re
++
++    import DrawingPdf
++
++    tpl = getattr(page, "Template", None)
++    width = float(getattr(page, "PageWidth", 297) or 297)
++    height = float(getattr(page, "PageHeight", 210) or 210)
++    path = (getattr(tpl, "PageResult", "") or getattr(tpl, "Template", "")) if tpl is not None else ""
++    frame, title = DrawingPdf.sheet_areas(path, width, height)
++    if title is not None:
++        try:
++            with open(path, encoding="utf-8") as f:
++                svg = f.read()
++        except OSError:
++            svg = ""
++        top = title[3]
++        for m in re.finditer(r"<(text|circle|path)\b([^>]*)>", svg):
++            attrs = dict(re.findall(r'([\w:-]+)="([^"]*)"', m.group(2)))
++            try:
++                if m.group(1) == "text":
++                    x, y, up = float(attrs["x"]), height - float(attrs["y"]), 4.0
++                elif m.group(1) == "circle":
++                    x, y, up = float(attrs["cx"]), height - float(attrs["cy"]), float(attrs.get("r", 0))
++                else:
++                    nums = re.findall(r"-?\d+(?:\.\d+)?", attrs.get("d", ""))
++                    if not attrs.get("d", "").lstrip().startswith("m") or len(nums) < 2:
++                        continue
++                    x, y, up = float(nums[0]), height - float(nums[1]), 0.0
++            except (KeyError, ValueError):
++                continue
++            if title[0] - 1 <= x <= title[2] + 1 and title[3] - 1 <= y <= title[3] + 25 and y < frame[3] - 20:
++                top = max(top, y + up)
++        title = (title[0], title[1], title[2], top + 1.0)
++    return frame, title
++
++
++def _annotation_box(ann):
++    lines = list(ann.Text)
++    size = float(getattr(ann, "TextSize", 4.0) or 4.0)
++    w = max((text_extent(t, size, 0.7)[0] for t in lines), default=0)
++    h = len(lines) * size * 1.6
++    x = float(ann.X.Value if hasattr(ann.X, "Value") else ann.X)
++    y = float(ann.Y.Value if hasattr(ann.Y, "Value") else ann.Y)
++    return _box(x, y, w, h)
++
++
++def content_box(group, views, items):
++    boxes = [view_box(v, group) for v in views]
++    for it in items:
++        boxes.append(item_box(it, group))
++        boxes.append(_line_box(it, group))
++    return _union(boxes)
++
++
++def _position(content, frame, obstacles):
++    """Where the group goes so that all it draws is inside the frame and clear of the title
++    block (and the hole table): (x, y) of its centre, else None"""
++    margin = 3.0
++    x_lo, x_hi = frame[0] + margin - content[0], frame[2] - margin - content[2]
++    y_lo, y_hi = frame[1] + margin - content[1], frame[3] - margin - content[3]
++    if x_lo > x_hi or y_lo > y_hi:
++        return None
++    # nearest the middle of the frame, a little up and to the left of it
++    want_x = (frame[0] + frame[2]) / 2 - (content[0] + content[2]) / 2
++    want_y = (frame[1] + frame[3]) / 2 - (content[1] + content[3]) / 2
++    best = None
++    steps = 60
++    for i in range(steps + 1):
++        gx = x_lo + (x_hi - x_lo) * i / steps
++        for j in range(steps + 1):
++            gy = y_lo + (y_hi - y_lo) * j / steps
++            moved = (content[0] + gx, content[1] + gy, content[2] + gx, content[3] + gy)
++            if any(o and _overlap(moved, o, 2.0) for o in obstacles):
++                continue
++            d = (gx - want_x) ** 2 + (gy - want_y) ** 2
++            if best is None or d < best[0]:
++                best = (d, gx, gy)
++    return None if best is None else (best[1], best[2])
++
++
++def _rescale(group, views, scale):
++    doc = group.Document
++    group.Scale = scale
++    doc.recompute()
++    for v in views:
++        v.touch()
++    doc.recompute()
++    for v in views:
++        wait_for_geometry(v)
++
++
++def _table_spots(frame, title, w, h):
++    """Where a table of w × h goes, in order: bottom left, above the title block at the right,
++    top left, top right (centres; those inside the frame and off the title block)"""
++    m = 2.0
++    spots = [(frame[0] + m + w / 2, frame[1] + m + h / 2),
++             (frame[2] - m - w / 2, (title[3] if title else frame[1]) + m + h / 2),
++             (frame[0] + m + w / 2, frame[3] - m - h / 2),
++             (frame[2] - m - w / 2, frame[3] - m - h / 2)]
++    out = []
++    for x, y in spots:
++        b = _box(x, y, w, h)
++        inside = b[0] >= frame[0] and b[2] <= frame[2] and b[1] >= frame[1] and b[3] <= frame[3]
++        if inside and not (title and _overlap(b, title)):
++            out.append((x, y))
++    return out
++
++
++def arrange(page, group, items, tables=(), rescale=True):
++    """The sizes in rows below and left of their views, the callouts and balloons beside their
++    holes clear of the rest, the group where all of it is inside the frame and off the title
++    block, and the tables (annotations: the hole table) in a corner clear of it. A group of a
++    custom scale that does not fit goes to the next smaller standard scale (rescale). Returns
++    True when it fits."""
++    views = list(group.Views)
++    frame, title = sheet_areas(page)
++    tables = list(tables)
++    while True:
++        circles = []
++        for v in views:
++            for c in hole_groups(v).values():
++                circles += [(v, e.Curve.Location, e.Curve.Radius) for _, e in c]
++        _tiers(items)
++        _beside(items, group, views, circles)
++        box = content_box(group, views, items)
++        if box is None:
++            return False
++        # each table in its first spot where the views and sizes still find room
++        placed, obstacles, at = [], [title], None
++        for ann in tables:
++            b = _annotation_box(ann)
++            w, h = b[2] - b[0], b[3] - b[1]
++            for x, y in _table_spots(frame, title, w, h):
++                tb = _box(x, y, w, h)
++                if any(_overlap(tb, o, 1.0) for o in obstacles if o):
++                    continue
++                if _position(box, frame, obstacles + [tb]) is not None:
++                    ann.X, ann.Y = x, y
++                    obstacles.append(tb)
++                    placed.append(ann)
++                    break
++        if len(placed) == len(tables):
++            at = _position(box, frame, obstacles)
++        if at is not None:
++            group.X, group.Y = at
++            return True
++        smaller = [s for s in SCALES if s < float(group.Scale) - 1e-9]
++        if not rescale or getattr(group, "ScaleType", "") != "Custom" or not smaller:
++            App.Console.PrintLog("DrawingAuto: the views and sizes do not fit the sheet\n")
++            # as near the middle as it goes, off the title block if it can
++            at = _position(box, frame, [title]) or _position(box, frame, [])
++            if at is not None:
++                group.X, group.Y = at
++            return False
++        _rescale(group, views, smaller[0])
++
++
++def overlaps(page, group, items):
++    """The pairs of texts (sizes, callouts, balloons) that overlap, by their estimated boxes on
++    the page: [(label, label)] (for the tests and a warning)"""
++    boxes = [(it.obj.Label, item_box(it, group)) for it in items]
++    out = []
++    for i in range(len(boxes)):
++        for j in range(i + 1, len(boxes)):
++            if _overlap(boxes[i][1], boxes[j][1]):
++                out.append((boxes[i][0], boxes[j][0]))
++    return out
++
++
+ def place_clear_of_title_block(page, group):
+     """The front view above the title block (bottom right) and a little to the left"""
+     front = group.Anchor
+@@ -378,13 +1053,23 @@ def fill_title_block(page, name, scale):
+     tpl.EditableTexts = texts
+ 
+ 
+-def complete(page, group, name=None):
+-    """Add the center lines, sizes and title block to a new three-view drawing.
+-    Returns what was added: {"center_lines": n, "dimensions": n}"""
++
++
++def _hole_callout_spec(n):
++    return ("{}×⌀%.2w".format(n) if n > 1 else "⌀%.2w") + (translate("DrawingAuto", " drill") if n > 1 else "")
++
++
++def complete(page, group, name=None, dimensions=True, rescale=True):
++    """Add the center lines, sizes, hole symbols and title block to a new three-view drawing.
++    dimensions=False leaves out the sizes (the center lines, the symbols of the hole table, the
++    table and the title block stay). rescale: a group of a custom scale whose views and sizes
++    do not fit the sheet goes to the next smaller standard scale.
++    Returns what was added: {"center_lines", "dimensions", "symbols", "hole_table", "scale",
++    "fits"}"""
+     doc = page.Document
+     views = list(group.Views) if group is not None else []
+     front = group.Anchor if group is not None else None
+-    added = {"center_lines": 0, "dimensions": 0}
++    added = {"center_lines": 0, "dimensions": 0, "symbols": 0}
+     if front is None:
+         return added
+     for v in views:
+@@ -413,37 +1098,53 @@ def complete(page, group, name=None):
+                 holes_view, groups = v, g
+     for diameter, circles in sorted(groups.items()):
+         added["center_lines"] += center_lines(holes_view, circles)
+-        n = len(circles)
+-        spec = ("{}×⌀%.0f".format(n) if n > 1 else "⌀%.0f") + (translate("DrawingAuto", " drill") if n > 1 else "")
+-        # On the hole at the top right, its text outside the part up and to the right
+-        index, edge = max(circles, key=lambda t: t[1].Curve.Location.x + t[1].Curve.Location.y)
+-        d = add_dimension(page, holes_view, "Diameter", ["Edge%d" % index], spec)
+-        box = extent(holes_view)
+-        sc = holes_view.getScale() if hasattr(holes_view, "getScale") else 1.0
+-        if box:
+-            # Beside its own hole, up and to the right (above the part's corner, the leaders of
+-            # two sizes of hole crossed the part; engine field test 0.7.3)
++    items = []
++    sources = list(getattr(group, "Source", []) or [])
++    # The symbols of the hole table beside the holes made for screws (Fastener.py)
++    marks, named = hole_symbols(page, holes_view, sources, groups)
++    items += marks
++    added["symbols"] = len(marks)
++    if dimensions:
++        for diameter, circles in sorted(groups.items()):
++            if all(i in named for i, _ in circles):
++                continue  # the table says their size, by the symbols
++            n = len(circles)
++            spec = _hole_callout_spec(n)
++            # On the hole at the top right; arrange() keeps its text clear of the rest
++            index, edge = max(circles, key=lambda t: t[1].Curve.Location.x + t[1].Curve.Location.y)
++            d = add_dimension(page, holes_view, "Diameter", ["Edge%d" % index], spec)
+             c, r = edge.Curve.Location, edge.Curve.Radius
+-            d.X = (c.x + r) * sc + 6
+-            d.Y = (c.y + r) * sc + 4
+-        added["dimensions"] += 1
+-    if groups:
+-        added["dimensions"] += len(hole_positions(page, holes_view, groups))
+-    added["dimensions"] += len(outer_sizes(page, front))
+-    # The depth: the width of the right view
+-    for v in views:
+-        if v is not front and getattr(v, "Type", "") == "Right":
+-            added["dimensions"] += len(outer_sizes(page, v, horizontal=True, vertical=False))
++            items.append(Placed(d, holes_view, "callout", at=(c.x, c.y), r=r,
++                                text=spec.replace("%.2w", _number(diameter))))
++            added["dimensions"] += 1
++        found = slots(holes_view)
++        added["dimensions"] += len(slot_sizes(page, holes_view, found, items))
++        ends = [e for _r, a, b, _i in found for e in (a, b)]
++        if groups or ends:
++            added["dimensions"] += len(hole_positions(page, holes_view, groups, items, extra=ends))
++        added["dimensions"] += len(outer_sizes(page, front, items=items))
++        # The depth: the width of the right view (or the left, the top), and the steps there
++        side = _depth_view(views, front)
++        if side is not None:
++            horizontal = getattr(side, "Type", "") in ("Right", "Left")
++            added["dimensions"] += len(outer_sizes(page, side, horizontal=horizontal, vertical=not horizontal,
++                                                   items=items))
++            added["dimensions"] += len(step_sizes(page, front, side, items))
+     # The hole table (記号・穴・深さ・個数) of the holes made for screws (Fastener.py), at the bottom left
+     added["hole_table"] = 0
++    table = None
+     try:
+         import Fastener
+ 
+-        sources = [o for o in getattr(group, "Source", []) if Fastener.hole_records(o)]
+-        if sources and Fastener.hole_table_annotation(page, sources) is not None:
+-            added["hole_table"] = 1
++        with_holes = [o for o in sources if Fastener.hole_records(o)]
++        if with_holes:
++            table = Fastener.hole_table_annotation(page, with_holes)
++            added["hole_table"] = 1 if table is not None else 0
+     except Exception as e:
+         App.Console.PrintLog("DrawingAuto: no hole table ({})\n".format(e))
++    doc.recompute()
++    added["fits"] = arrange(page, group, items, [table] if table is not None else [], rescale=rescale)
++    added["scale"] = float(group.Scale)
+     # The name of the part is the name of its file
+     title = name or doc.Label
+     fill_title_block(page, title, group.Scale)
+diff --git a/src/Mod/Unified/DrawingPdf.py b/src/Mod/Unified/DrawingPdf.py
+index 5a3a37149..2e33e97f3 100644
+--- a/src/Mod/Unified/DrawingPdf.py
++++ b/src/Mod/Unified/DrawingPdf.py
+@@ -7,7 +7,9 @@
+ TechDraw draws its pages with the scene of the GUI, so a child FreeCADCmd starts the GUI
+ offscreen (nothing is shown), waits for the views' lines, writes the PDFs and ends without
+ tearing the GUI down (that crashed in FreeCADCmd). One page: out.pdf; more: out_<page>.pdf,
+-or a name with {page} in it.
++or a name with {page} in it. A 3D model without drawing pages gets a drawing made for it, as
++-o x.pdf makes it (CliWriters: three views, center lines, sizes unless --no-dimensions, the hole
++table with its symbols, the title block).
+ """
+ 
+ import json
+@@ -59,6 +61,12 @@ def export(path, out, pages=None, seconds=120, line_width=None, check_layout=Fal
+     without it the views' own widths, or the line group of the preferences for a file saved
+     without the screen. Returns the files written; raises RuntimeError with the reason otherwise."""
+     if not isinstance(path, str):  # a document
++        if not [o for o in path.Objects if o.isDerivedFrom("TechDraw::DrawPage")]:
++            import CliWriters
++
++            if not CliWriters.is_drawing(path):
++                # a 3D model without drawing pages: the automatic drawing, as -o x.pdf makes it
++                return CliWriters._model_pdf(path, out, line_width=line_width, check_layout=check_layout)
+         if not path.FileName:
+             raise RuntimeError("Save the document first: the drawings are read from its file")
+         path = path.FileName
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+index 9acd009de..117048a93 100644
+--- a/src/Mod/Unified/Fastener.py
++++ b/src/Mod/Unified/Fastener.py
+@@ -1240,7 +1240,9 @@ def hole_table_annotation(page, parts, x=None, y=None):
+         where = " ".join("({:g}, {:g}, {:g})".format(*(round(c, 2) for c in p)) for p in r["positions"][:6])
+         if len(r["positions"]) > 6:
+             where += " …"
+-        lines.append("{} {}  {}  {}個  {}".format(r["part"], r["mark"], r["spec"], r["count"], where))
++        # the symbols as the drawing puts them beside the holes (DrawingAuto.hole_symbols)
++        marks = "{0}1〜{0}{1}".format(r["mark"], r["count"]) if r["count"] > 1 else r["mark"] + "1"
++        lines.append("{} {}  {}  {}個  {}".format(r["part"], marks, r["spec"], r["count"], where))
+     ann = doc.addObject("TechDraw::DrawViewAnnotation", "HoleTable")
+     page.addView(ann)
+     ann.Text = lines
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index b32c136ba..f414a9213 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -10904,6 +10904,10 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <source> drill</source>
+         <translation> キリ</translation>
+     </message>
++    <message>
++        <source>slot width </source>
++        <translation>長穴 幅</translation>
++    </message>
+ </context>
+ <context>
+     <name>UnifiedSettings</name>
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 2e9ec40d5..79ff5c836 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -4,6 +4,12 @@
+     FreeCADCmd -t TestDrawingAuto
+ """
+ 
++import math
++import os
++import re
++import shutil
++import subprocess
++import tempfile
+ import unittest
+ 
+ import FreeCAD as App
+@@ -33,6 +39,7 @@ class TestDrawingAuto(unittest.TestCase):
+             doc.recompute()
+             added = DrawingAuto.complete(page, g)
+             self.assertEqual(added["center_lines"], 4)
++            self.assertTrue(added["fits"])
+             dims = {(d.Type, round(d.getRawValue(), 3)) for d in doc.Objects if d.isDerivedFrom("TechDraw::DrawViewDimension")}
+             self.assertIn(("Diameter", 6.0), dims)
+             self.assertIn(("DistanceX", 80.0), dims)
+@@ -42,7 +49,10 @@ class TestDrawingAuto(unittest.TestCase):
+             self.assertTrue(hole.FormatSpec.startswith("4×⌀"))
+             texts = dict(tpl.EditableTexts)
+             self.assertEqual(texts["title"], doc.Label)
+-            self.assertEqual(texts["scale"], "2 : 1")
++            # at 2:1 the views with their rows of sizes ran onto the title block (the hole
++            # positions over 材料:): the next standard scale
++            self.assertEqual(texts["scale"], "1 : 1")
++            self.assertEqual(added["scale"], 1.0)
+         finally:
+             App.closeDocument(doc.Name)
+ 
+@@ -78,10 +88,14 @@ class TestDrawingAuto(unittest.TestCase):
+             values = sorted((d.Type, round(d.getRawValue(), 2)) for d in dims)
+             self.assertEqual(values.count(("DistanceY", 100.0)), 1, values)
+             self.assertFalse([v for v in values if v[0] == "DistanceX" and v[1] not in (15.0,)], values)
+-            # each hole's size beside its own hole: the small eye's 100 mm above the big eye's
+-            # (view coordinates; the label at the circle's top right)
+-            y = {round(d.getRawValue()): d.Y.Value for d in dims if d.Type == "Diameter"}
+-            self.assertAlmostEqual(y[8] - y[14], (100 + 4) - 7, places=3)
++            # each hole's size beside its own hole, nearer it than the other (view coordinates)
++            at = {round(d.getRawValue()): (d.X.Value, d.Y.Value) for d in dims if d.Type == "Diameter"}
++            centres = {14: (0, -50), 8: (0, 50)}  # the eyes 100 apart, the view centred between them
++            for d, (x, y) in at.items():
++                mine = math.hypot(x - centres[d][0], y - centres[d][1])
++                other = math.hypot(x - centres[22 - d][0], y - centres[22 - d][1])
++                self.assertLess(mine, d / 2 + 30, (d, x, y))
++                self.assertLess(mine, other, (d, x, y))
+         finally:
+             App.closeDocument(doc.Name)
+ 
+@@ -128,5 +142,300 @@ class TestDrawingAuto(unittest.TestCase):
+             App.closeDocument(doc.Name)
+ 
+ 
++def _page(doc, template=None):
++    page = doc.addObject("TechDraw::DrawPage", "Page")
++    tpl = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
++    tpl.Template = template or os.path.join(App.getHomePath(), "Mod", "Unified", "A4_Landscape_JIS_ja.svg")
++    page.Template = tpl
++    return page
++
++
++def _three_views(doc, page, sources, direction=(0, 0, 1), x=(1, 0, 0), scale=1.0):
++    g = doc.addObject("TechDraw::DrawProjGroup", "ProjGroup")
++    page.addView(g)
++    g.Source = sources
++    g.addProjection("Front")
++    g.Anchor.Direction = App.Vector(*direction)
++    g.Anchor.XDirection = App.Vector(*x)
++    g.addProjection("Top")
++    g.addProjection("Right")
++    g.ScaleType = "Custom"
++    g.Scale = scale
++    doc.recompute()
++    return g
++
++
++def _screwed_plate(doc):
++    """A plate 80 × 50 × 5 on a block, with four M5 screws through it at 10 mm from its edges
++    (Fastener.place: clearance holes in the plate, recorded for the hole table)"""
++    import Fastener
++
++    plate = doc.addObject("Part::Box", "Plate")
++    plate.Length, plate.Width, plate.Height = 80, 50, 5
++    plate.Placement.Base = App.Vector(0, 0, 20)
++    block = doc.addObject("Part::Box", "Block")
++    block.Length, block.Width, block.Height = 80, 50, 20
++    doc.recompute()
++    for x, y in ((10, 10), (70, 10), (10, 40), (70, 40)):
++        Fastener.place("CB", "M5", None, (x, y, 25), (0, 0, -1), through=[plate], tapped=[block])
++    doc.recompute()
++    return [o for o in doc.Objects if o.Label == "Plate"][0]
++
++
++def _dims(doc):
++    return [d for d in doc.Objects if d.isDerivedFrom("TechDraw::DrawViewDimension")]
++
++
++def _values(doc):
++    return sorted((d.Type, d.References2D[0][0].Type, round(d.getRawValue(), 3)) for d in _dims(doc))
++
++
++def _pdf_words(path):
++    """The words of a PDF with their boxes (pt) and the line each is in (pdftotext -bbox-layout)"""
++    xml = subprocess.run(["pdftotext", "-bbox-layout", path, "-"], capture_output=True, text=True,
++                         timeout=60).stdout  # fmt: skip
++    words = []
++    for k, line in enumerate(re.findall(r"<line[^>]*>(.*?)</line>", xml, re.S)):
++        for a, b, c, d, t in re.findall(r'xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)<',
++                                        line):  # fmt: skip
++            words.append((float(a), float(b), float(c), float(d), t, k))
++    return words
++
++
++class TestAutomaticDimensions(unittest.TestCase):
++    """The sizes, symbols and their places (field report 2026-12: drawings with sizes and the
++    hole table tied to the holes, for 3D → PDF)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("AutoDims")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_plate_with_four_screw_holes(self):
++        doc = self.doc
++        plate = _screwed_plate(doc)
++        page = _page(doc)
++        g = _three_views(doc, page, [plate])
++        added = DrawingAuto.complete(page, g)
++        self.assertTrue(added["fits"])
++        self.assertEqual(added["center_lines"], 4)
++        self.assertEqual(added["hole_table"], 1)
++        values = _values(doc)
++        # the overall width and height on the front, the depth (thickness) on the right view
++        self.assertIn(("DistanceX", "Front", 80.0), values)
++        self.assertIn(("DistanceY", "Front", 50.0), values)
++        self.assertIn(("DistanceX", "Right", 5.0), values)
++        # the holes from the left and the bottom edge (the part's min x and y)
++        positions = sorted(v for v in values if v[1] == "Front" and v[2] not in (80.0, 50.0))
++        self.assertEqual(positions, [("DistanceX", "Front", 10.0), ("DistanceX", "Front", 70.0),
++                                     ("DistanceY", "Front", 10.0), ("DistanceY", "Front", 40.0)])
++        datum = [d for d in _dims(doc) if d.References2D[0][1][0].startswith("Edge")]
++        self.assertEqual(len(datum), 4)
++        # their size is said by the symbols of the hole table, one beside each hole
++        self.assertFalse([d for d in _dims(doc) if d.Type == "Diameter"])
++        marks = sorted((b.Text, round(b.OriginX.Value, 3), round(b.OriginY.Value, 3))
++                       for b in doc.Objects if b.isDerivedFrom("TechDraw::DrawViewBalloon"))
++        self.assertEqual([m[0] for m in marks], ["A1", "A2", "A3", "A4"])
++        front = g.Anchor
++        circles = [e for c in DrawingAuto.hole_groups(front).values() for _, e in c]
++        for text, ox, oy in marks:
++            near = min(math.hypot(e.Curve.Location.x - ox, e.Curve.Location.y - oy) - e.Curve.Radius for e in circles)
++            self.assertLess(abs(near), 0.01, text)  # the leader ends on its hole
++        # A1 is the hole at (10, 10) of the table: the bottom left one
++        balloons = {b.Text: b for b in doc.Objects if b.isDerivedFrom("TechDraw::DrawViewBalloon")}
++        self.assertLess(balloons["A1"].OriginX.Value, 0)
++        self.assertLess(balloons["A1"].OriginY.Value, 0)
++        table = [o for o in page.Views if o.isDerivedFrom("TechDraw::DrawViewAnnotation")][0]
++        self.assertIn("A1〜A4", table.Text[1])
++
++    def test_sizes_survive_save_reload_and_recompute(self):
++        doc = self.doc
++        plate = _screwed_plate(doc)
++        page = _page(doc)
++        g = _three_views(doc, page, [plate])
++        DrawingAuto.complete(page, g)
++        before = _values(doc)
++        marks = sorted(b.Text for b in doc.Objects if b.isDerivedFrom("TechDraw::DrawViewBalloon"))
++        folder = tempfile.mkdtemp()
++        try:
++            path = os.path.join(folder, "dims.FCStd")
++            doc.saveAs(path)
++            copy = os.path.join(folder, "copy.FCStd")  # opened as a document of its own
++            shutil.copy(path, copy)
++            again = App.openDocument(copy)
++            try:
++                again.recompute()
++                for v in again.Objects:
++                    if v.isDerivedFrom("TechDraw::DrawViewPart"):
++                        DrawingAuto.wait_for_geometry(v)
++                for o in again.Objects:
++                    o.touch()
++                again.recompute()
++                for v in again.Objects:
++                    if v.isDerivedFrom("TechDraw::DrawViewPart"):
++                        DrawingAuto.wait_for_geometry(v)
++                self.assertEqual(_values(again), before)
++                self.assertFalse([d.Label for d in _dims(again) if not d.isValid()])
++                self.assertEqual(sorted(b.Text for b in again.Objects if b.isDerivedFrom("TechDraw::DrawViewBalloon")),
++                                 marks)  # fmt: skip
++            finally:
++                App.closeDocument(again.Name)
++        finally:
++            shutil.rmtree(folder, ignore_errors=True)
++
++    def test_no_text_overlaps_another(self):
++        doc = self.doc
++        plate = _screwed_plate(doc)
++        page = _page(doc)
++        g = _three_views(doc, page, [plate], scale=2.0)
++        items = []
++        original = DrawingAuto.arrange
++
++        def keep(page_, group_, items_, *a, **k):
++            items.extend(items_)
++            return original(page_, group_, items_, *a, **k)
++
++        DrawingAuto.arrange = keep
++        try:
++            DrawingAuto.complete(page, g)
++        finally:
++            DrawingAuto.arrange = original
++        self.assertGreater(len(items), 8)
++        self.assertEqual(DrawingAuto.overlaps(page, g, items), [])
++        # all of it inside the frame and off the title block (its upper row and symbol too)
++        frame, title = DrawingAuto.sheet_areas(page)
++        self.assertGreaterEqual(title[3], 58)  # 材料・普通公差・尺度 above the rectangle
++        box = DrawingAuto.content_box(g, list(g.Views), items)
++        gx, gy = g.X.Value, g.Y.Value
++        moved = (box[0] + gx, box[1] + gy, box[2] + gx, box[3] + gy)
++        self.assertTrue(frame[0] <= moved[0] and moved[2] <= frame[2] and frame[1] <= moved[1]
++                        and moved[3] <= frame[3], (moved, frame))  # fmt: skip
++        self.assertFalse(DrawingAuto._overlap(moved, title), (moved, title))
++
++    def test_no_dimensions(self):
++        doc = self.doc
++        plate = _screwed_plate(doc)
++        page = _page(doc)
++        g = _three_views(doc, page, [plate])
++        added = DrawingAuto.complete(page, g, dimensions=False)
++        self.assertEqual(_dims(doc), [])
++        self.assertEqual(added["dimensions"], 0)
++        self.assertEqual(added["center_lines"], 4)
++        self.assertEqual(added["symbols"], 4)
++        self.assertEqual(added["hole_table"], 1)
++
++    def test_steps(self):
++        import Part
++
++        V = App.Vector
++        s = Part.makeBox(100, 60, 30).cut(Part.makeBox(40, 60, 15, V(60, 0, 15)))
++        s = s.cut(Part.makeBox(20, 60, 10, V(0, 0, 20)))
++        # a pocket and a slot inside are not steps (their walls face the part)
++        s = s.cut(Part.makeBox(10, 10, 5, V(30, 25, 25)))
++        obj = self.doc.addObject("Part::Feature", "Stepped")
++        obj.Shape = s.removeSplitter()
++        page = _page(self.doc)
++        g = _three_views(self.doc, page, [obj], direction=(0, -1, 0))
++        DrawingAuto.complete(page, g)
++        values = _values(self.doc)
++        front = [v for v in values if v[1] == "Front"]
++        # from the bottom (the larger end face): the steps at 15 and 20, the height 30; from the
++        # left: the steps at 20 and 60, the width 100
++        self.assertEqual(front, [("DistanceX", "Front", 20.0), ("DistanceX", "Front", 60.0),
++                                 ("DistanceX", "Front", 100.0), ("DistanceY", "Front", 15.0),
++                                 ("DistanceY", "Front", 20.0), ("DistanceY", "Front", 30.0)])
++        self.assertIn(("DistanceX", "Right", 60.0), values)
++
++    def test_slot(self):
++        import Part
++
++        V = App.Vector
++        slot = Part.makeCylinder(4, 6, V(30, 35, 0)).fuse(Part.makeCylinder(4, 6, V(60, 35, 0)))
++        slot = slot.fuse(Part.makeBox(30, 8, 6, V(30, 31, 0)))
++        s = Part.makeBox(120, 70, 6).cut(slot).cut(Part.makeCylinder(3, 6, V(100, 15, 0)))
++        obj = self.doc.addObject("Part::Feature", "Slotted")
++        obj.Shape = s.removeSplitter()
++        page = _page(self.doc)
++        g = _three_views(self.doc, page, [obj])
++        DrawingAuto.complete(page, g)
++        width = [d for d in _dims(self.doc) if d.Type == "Diameter" and "%.2w" in d.FormatSpec
++                 and not d.FormatSpec.startswith("⌀")]  # fmt: skip
++        self.assertEqual(len(width), 1)
++        self.assertAlmostEqual(width[0].getRawValue(), 8.0, places=3)
++        values = _values(self.doc)
++        # the centres of the round ends from the left edge, as the holes; no step of its walls
++        for v in (("DistanceX", "Front", 30.0), ("DistanceX", "Front", 60.0), ("DistanceY", "Front", 35.0),
++                  ("DistanceX", "Front", 100.0), ("DistanceY", "Front", 15.0)):
++            self.assertIn(v, values)
++        self.assertNotIn(("DistanceY", "Front", 31.0), values)
++        self.assertNotIn(("DistanceY", "Front", 39.0), values)
++
++
++class TestDrawingCommandLine(unittest.TestCase):
++    """3D → automatic drawing: -o x.pdf and --export-drawings of a model without pages, with and
++    without --no-dimensions; the words of the PDF do not overlap"""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.folder = tempfile.mkdtemp()
++        doc = App.newDocument("AutoDimsCli")
++        try:
++            plate = _screwed_plate(doc)
++            for o in doc.Objects:  # the drawing of the plate alone: what -o draws is what is shown
++                if o is not plate and hasattr(o, "Visibility") and o.InList == []:
++                    o.Visibility = False
++            cls.model = os.path.join(cls.folder, "plate.FCStd")
++            doc.saveAs(cls.model)
++        finally:
++            App.closeDocument(doc.Name)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.folder, ignore_errors=True)
++
++    def run_cmd(self, *args):
++        import DrawingPdf
++
++        proc = subprocess.run([DrawingPdf._freecadcmd(), self.model] + list(args), capture_output=True,
++                              timeout=300, stdin=subprocess.DEVNULL)  # fmt: skip
++        return proc.returncode, proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
++
++    def check_words(self, pdf):
++        if not shutil.which("pdftotext"):
++            self.skipTest("no pdftotext")
++        words = _pdf_words(pdf)
++        self.assertGreater(len(words), 20)
++        clash = []
++        for i, p in enumerate(words):
++            for q in words[i + 1:]:
++                s = 0.3
++                if p[5] != q[5] and p[0] + s < q[2] and q[0] + s < p[2] and p[1] + s < q[3] and q[1] + s < p[3]:
++                    clash.append((p[4], q[4]))
++        self.assertEqual(clash, [])
++        return [w[4] for w in words]
++
++    def test_o_pdf_with_sizes(self):
++        pdf = os.path.join(self.folder, "plate.pdf")
++        code, out = self.run_cmd("-o", pdf, "--check-layout")
++        self.assertEqual(code, 0, out)
++        self.assertTrue(os.path.getsize(pdf) > 1000)
++        self.assertIn("4 hole symbols", out)
++        self.assertNotIn("goes out of the frame", out)
++        self.assertNotIn("is on the title block", out)
++        words = self.check_words(pdf)
++        for w in ("80", "50", "70", "40", "A1", "A4"):
++            self.assertIn(w, words)
++
++    def test_export_drawings_without_pages_and_no_dimensions(self):
++        pdf = os.path.join(self.folder, "sheet.pdf")
++        code, out = self.run_cmd("--export-drawings", pdf, "--no-dimensions")
++        self.assertEqual(code, 0, out)
++        self.assertIn("no sizes (--no-dimensions)", out)
++        words = self.check_words(pdf)
++        self.assertIn("A1", words)
++        self.assertNotIn("80", words)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+
