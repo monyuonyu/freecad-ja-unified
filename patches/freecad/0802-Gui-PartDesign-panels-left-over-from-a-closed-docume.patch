@@ -1,0 +1,312 @@
+From 155d3d199cdc226738d9bd5a9188f57593f98aa9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 18:43:50 +0900
+Subject: [PATCH 802/802] Gui, PartDesign: panels left over from a closed
+ document stay harmless; tests back in the batch
+
+The TestPartDesignGui batch crashed once the datum-copy test (#34529) was in
+it. Task panels closed together with their document are deleted later; under
+-t that happens only after the following tests ran, so their objects reached
+freed memory:
+
+- ViewProviderWeakPtrT asked a view provider already removed from its
+  document for that document when the document closed. Only the signal of
+  that document is connected, so reset without asking.
+- A pattern panel whose document is gone ignores a mode button click.
+- A reference selection gate whose support is gone restricts nothing (it
+  refused everything before, which blocked the later loft tests).
+
+Tests: the datum-copy test polls for its modal dialogs instead of a fixed
+500 ms (it hung on a slow run); the pattern mode-switch test clicks the
+buttons of the panel it checks, not the first one of the main window. The
+three tests set aside (#32951, #34086, #29180) are back in TestPartDesignGui
+and the workarounds for them are gone.
+
+The result check says why in plain words: "The result has no solid: the
+operation gave an empty or non-solid shape" (with a Japanese translation).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/DocumentObserver.cpp                  | 11 ++++---
+ src/Mod/Part/App/PartFeature.cpp              |  2 +-
+ src/Mod/PartDesign/Gui/ReferenceSelection.cpp |  8 +++--
+ src/Mod/PartDesign/Gui/ReferenceSelection.h   |  2 ++
+ .../Resources/translations/PartDesign_ja.ts   |  5 +++
+ .../Gui/TaskTransformedParameters.cpp         |  4 +++
+ .../PartDesignTests/TestTaskPanelsGui.py      | 32 ++++++++-----------
+ src/Mod/PartDesign/TestPartDesignGui.py       | 29 ++++++++++-------
+ 8 files changed, 55 insertions(+), 38 deletions(-)
+
+diff --git a/src/Gui/DocumentObserver.cpp b/src/Gui/DocumentObserver.cpp
+index 613cd4a33..88bc64955 100644
+--- a/src/Gui/DocumentObserver.cpp
++++ b/src/Gui/DocumentObserver.cpp
+@@ -288,12 +288,13 @@ public:
+     {
+         set(obj);
+     }
+-    void deletedDocument(const Gui::Document& doc)
++    void deletedDocument(const Gui::Document& /*doc*/)
+     {
+-        // When deleting document then there is no way to undo it
+-        if (object && object->getDocument() == &doc) {
+-            reset();
+-        }
++        // When deleting document then there is no way to undo it.
++        // Only the signal of the document of the view provider is connected, so there is no
++        // need to ask the view provider for its document: it may already be gone when it was
++        // removed from the document before (deletedObject() only clears indocument)
++        reset();
+     }
+     void createdObject(const Gui::ViewProvider& obj) noexcept
+     {
+diff --git a/src/Mod/Part/App/PartFeature.cpp b/src/Mod/Part/App/PartFeature.cpp
+index 9a31245cf..c110d7a72 100644
+--- a/src/Mod/Part/App/PartFeature.cpp
++++ b/src/Mod/Part/App/PartFeature.cpp
+@@ -2032,7 +2032,7 @@ App::DocumentObjectExecReturn* Feature::checkResultShape(const TopoShape& shape,
+ {
+     if (solidRequired && (shape.isNull() || shape.countSubShapes(TopAbs_SOLID) == 0)) {
+         return new App::DocumentObjectExecReturn(
+-            QT_TRANSLATE_NOOP("Exception", "Resulting shape is not a solid")
++            QT_TRANSLATE_NOOP("Exception", "The result has no solid: the operation gave an empty or non-solid shape")
+         );
+     }
+     if (!shape.isNull() && !shape.isValid()) {
+diff --git a/src/Mod/PartDesign/Gui/ReferenceSelection.cpp b/src/Mod/PartDesign/Gui/ReferenceSelection.cpp
+index ddbe7d395..d6f6cf250 100644
+--- a/src/Mod/PartDesign/Gui/ReferenceSelection.cpp
++++ b/src/Mod/PartDesign/Gui/ReferenceSelection.cpp
+@@ -64,9 +64,10 @@ bool ReferenceSelection::allow(App::Document* pDoc, App::DocumentObject* pObj, c
+     if (!pObj) {
+         return false;
+     }
+-    // the support's document was closed while this gate was still installed
++    // the support is gone (its document was closed and the dialog that set this gate is only
++    // deleted later): the gate restricts nothing any more
+     if (hasSupport && !support()) {
+-        return false;
++        return true;
+     }
+     PartDesign::Body* body = getBody();
+     App::OriginGroupExtension* originGroup = getOriginGroupExtension(body);
+@@ -288,6 +289,9 @@ bool ReferenceSelection::isCircle(App::DocumentObject* pObj, const char* sSubNam
+ bool NoDependentsSelection::allow(App::Document* /*pDoc*/, App::DocumentObject* pObj, const char* /*sSubName*/)
+ {
+     auto* support = supportPtr.get<App::DocumentObject>();
++    if (hasSupport && !support) {
++        return true;  // the support is gone, see ReferenceSelection::allow
++    }
+     if (support && support->testIfLinkDAGCompatible(pObj)) {
+         return true;
+     }
+diff --git a/src/Mod/PartDesign/Gui/ReferenceSelection.h b/src/Mod/PartDesign/Gui/ReferenceSelection.h
+index 77e56d652..382ce8bc0 100644
+--- a/src/Mod/PartDesign/Gui/ReferenceSelection.h
++++ b/src/Mod/PartDesign/Gui/ReferenceSelection.h
+@@ -83,11 +83,13 @@ private:
+ class NoDependentsSelection: public Gui::SelectionFilterGate
+ {
+     App::DocumentObjectWeakPtrT supportPtr;  // weak, see ReferenceSelection
++    bool hasSupport;
+ 
+ public:
+     NoDependentsSelection(const App::DocumentObject* support_)
+         : Gui::SelectionFilterGate(nullPointer())
+         , supportPtr(const_cast<App::DocumentObject*>(support_))  // NOLINT
++        , hasSupport(support_ != nullptr)
+     {}
+     /**
+      * Allow the user to pick only objects which are not in objs getDependencyList
+diff --git a/src/Mod/PartDesign/Gui/Resources/translations/PartDesign_ja.ts b/src/Mod/PartDesign/Gui/Resources/translations/PartDesign_ja.ts
+index 27b35a68b..56c22950a 100644
+--- a/src/Mod/PartDesign/Gui/Resources/translations/PartDesign_ja.ts
++++ b/src/Mod/PartDesign/Gui/Resources/translations/PartDesign_ja.ts
+@@ -4861,6 +4861,11 @@ over 90: larger hole radius at the bottom</source>
+   </context>
+   <context>
+     <name>Exception</name>
++    <message>
++      <location filename="../../../../Part/App/PartFeature.cpp" line="2035"/>
++      <source>The result has no solid: the operation gave an empty or non-solid shape</source>
++      <translation>結果にソリッドがありません。操作の結果が空か、ソリッドでない形になりました</translation>
++    </message>
+     <message>
+       <location filename="../../../App/Body.cpp" line="408"/>
+       <source>Linked object is not a PartDesign feature</source>
+diff --git a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+index a69c3f1e6..6066eb592 100644
+--- a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+@@ -312,6 +312,10 @@ void TaskTransformedParameters::onModeChanged(int mode_id)
+     }
+ 
+     auto pcTransformed = getObject<PartDesign::Transformed>();
++    if (!pcTransformed) {
++        // the document of a dialog waiting to be deleted is already closed
++        return;
++    }
+     pcTransformed->TransformMode.setValue(mode_id);
+ 
+     using Mode = PartDesign::Transformed::Mode;
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+index 795a47f2b..9b6a5300d 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -18,8 +18,6 @@ class TestDressUpDeleteKeyGui(unittest.TestCase):
+ 
+     def setUp(self):
+         Gui.activateWorkbench("PartDesignWorkbench")
+-        # a selection gate left by an earlier test may point into a closed document
+-        Gui.Selection.removeSelectionGate()
+         self.doc = App.newDocument("DressUpDeleteKey")
+ 
+     def tearDown(self):
+@@ -28,8 +26,6 @@ class TestDressUpDeleteKeyGui(unittest.TestCase):
+             Gui.getDocument(self.doc.Name).resetEdit()
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        # the closed task dialog is deleted later: let that happen while its document exists
+-        processEvents()
+         App.closeDocument(self.doc.Name)
+ 
+     def testDeleteKeyRemovesReference(self):
+@@ -80,8 +76,6 @@ class TestPadUpToLcsPlaneGui(unittest.TestCase):
+             Gui.getDocument(self.doc.Name).resetEdit()
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        # the closed task dialog is deleted later: let that happen while its document exists
+-        processEvents()
+         App.closeDocument(self.doc.Name)
+ 
+     def testAcceptKeepsNestedPlane(self):
+@@ -124,10 +118,20 @@ class TestTransformedModeSwitchGui(unittest.TestCase):
+             Gui.getDocument(self.doc.Name).resetEdit()
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        # the closed task dialog is deleted later: let that happen while its document exists
+-        processEvents()
+         App.closeDocument(self.doc.Name)
+ 
++    @staticmethod
++    def panelRadio(featureList, name):
++        # panels of earlier tests may still wait for their deferred delete: take the button of
++        # the panel that holds the shown feature list, not the first one of the main window
++        parent = featureList.parentWidget()
++        while parent is not None:
++            radio = parent.findChild(QtWidgets.QRadioButton, name)
++            if radio is not None:
++                return radio
++            parent = parent.parentWidget()
++        raise AssertionError("no " + name + " in the panel")
++
+     def testFeatureListAfterModeSwitch(self):
+         body = self.doc.addObject("PartDesign::Body", "Body")
+         box = body.newObject("PartDesign::AdditiveBox", "Box")
+@@ -149,10 +153,10 @@ class TestTransformedModeSwitchGui(unittest.TestCase):
+         self.assertEqual(len(lists), 1)
+         featureList = lists[0]
+         self.assertEqual(featureList.count(), 1)
+-        mw.findChild(QtWidgets.QRadioButton, "radioTransformBody").click()
++        self.panelRadio(featureList, "radioTransformBody").click()
+         processEvents()
+         self.assertEqual(featureList.count(), 0)
+-        mw.findChild(QtWidgets.QRadioButton, "radioTransformToolShapes").click()
++        self.panelRadio(featureList, "radioTransformToolShapes").click()
+         processEvents()
+         self.assertEqual(featureList.count(), 1)
+         self.assertEqual(featureList.item(0).data(QtCore.Qt.UserRole), box.Name)
+@@ -167,8 +171,6 @@ class TestBooleanBoundingBoxGui(unittest.TestCase):
+         self.doc = App.newDocument("BooleanBoundingBox")
+ 
+     def tearDown(self):
+-        # the closed task dialog is deleted later: let that happen while its document exists
+-        processEvents()
+         App.closeDocument(self.doc.Name)
+ 
+     def testBoundingBoxCoversResult(self):
+@@ -209,8 +211,6 @@ class TestPadShapeFaceButtonGui(unittest.TestCase):
+             Gui.getDocument(self.doc.Name).resetEdit()
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        # the closed task dialog is deleted later: let that happen while its document exists
+-        processEvents()
+         App.closeDocument(self.doc.Name)
+ 
+     def testLabelAfterToggle(self):
+@@ -259,8 +259,6 @@ class TestDressUpBrokenReferenceGui(unittest.TestCase):
+             Gui.getDocument(self.doc.Name).resetEdit()
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        # the closed task dialog is deleted later: let that happen while its document exists
+-        processEvents()
+         App.closeDocument(self.doc.Name)
+ 
+     def testEditWithBrokenReference(self):
+@@ -302,8 +300,6 @@ class TestSprocketPanelGui(unittest.TestCase):
+             Gui.getDocument(self.doc.Name).resetEdit()
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        # the closed task dialog is deleted later: let that happen while its document exists
+-        processEvents()
+         App.closeDocument(self.doc.Name)
+ 
+     def openPanel(self, sprocket):
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index b447c49f1..e47641d01 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -43,10 +43,9 @@ from PartDesignTests.TestLoftSelectionGui import TestLoftSelectionGui
+ from PartDesignTests.TestHoleThreadClipGui import TestHoleThreadClipGui
+ from PartDesignTests.TestHoleThreadTextureGui import TestHoleThreadTextureGui
+ from PartDesignTests.TestTaskPanelsGui import TestPadUpToLcsPlaneGui
+-from PartDesignTests.TestTaskPanelsGui import TestBooleanBoundingBoxGui
++from PartDesignTests.TestTaskPanelsGui import TestTransformedModeSwitchGui, TestBooleanBoundingBoxGui
++from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui, TestDressUpBrokenReferenceGui
+ from PartDesignTests.TestTaskPanelsGui import TestPadShapeFaceButtonGui
+-# TestTransformedModeSwitchGui, TestDressUpBrokenReferenceGui and TestDressUpDeleteKeyGui pass when run after the window is
+-# up, but crash or hang the whole run under -t; run them on their own (see TestTaskPanelsGui.py)
+ from PartDesignTests.TestTaskPanelsGui import TestSprocketPanelGui
+ 
+ 
+@@ -689,22 +688,28 @@ class TestDatumAttachedToOtherBody(unittest.TestCase):
+         datum.MapMode = "FlatFace"
+         self.Doc.recompute()
+ 
+-        def dismiss():
++        # the dialogs are modal: poll for them instead of guessing when they are up, a slow
++        # machine shows them later than a fixed delay and the test then waits forever
++        def dismiss(tries=30):
+             dialog = QApplication.activeModalWidget()
+             if isinstance(dialog, QtGui.QMessageBox):
+                 QtCore.QTimer.singleShot(0, dialog, QtCore.SLOT("accept()"))
++            elif tries > 0:
++                QtCore.QTimer.singleShot(100, lambda: dismiss(tries - 1))
+ 
+-        def choose():
++        def choose(tries=100):
+             dialog = QApplication.activeModalWidget()
+-            if dialog is not None:
+-                button = dialog.findChild(QtGui.QRadioButton, option)
+-                if button is not None:
+-                    button.setChecked(True)
+-                QtCore.QTimer.singleShot(0, dialog, QtCore.SLOT("accept()"))
+-                QtCore.QTimer.singleShot(500, dismiss)
++            button = dialog.findChild(QtGui.QRadioButton, option) if dialog else None
++            if button is None:
++                if tries > 0:
++                    QtCore.QTimer.singleShot(100, lambda: choose(tries - 1))
++                return
++            button.setChecked(True)
++            QtCore.QTimer.singleShot(0, dialog, QtCore.SLOT("accept()"))
++            QtCore.QTimer.singleShot(100, dismiss)
+ 
+         Gui.getDocument(self.Doc.Name).setEdit(datum.Name)
+-        QtCore.QTimer.singleShot(500, choose)
++        QtCore.QTimer.singleShot(100, choose)
+         Gui.Control.activeTaskDialog().accept()
+         self.Doc.recompute()
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,104 @@
+From 2044b00a959b807f8d9d6599a37649958b4ae8bc Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:32:21 +0900
+Subject: [PATCH 741/802] App: a failed saveAs leaves the document as it was
+ (FreeCAD#32482)
+
+Document::saveAs() changed FileName and Label (and renamed the transient
+directory) before saving and kept them when the save failed, so the
+document took the name of a file that was never written and the next
+save() went to the same place again.
+
+Keep the old FileName and Label and put them back (and the transient
+directory) when save() fails or throws. Test:
+Document.DocumentSaveRestoreCases.testFailedSaveAsKeepsTheDocument.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Document.cpp     | 35 +++++++++++++++++++++++++++++------
+ src/Mod/Test/Document.py | 22 ++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 6 deletions(-)
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index 6f315aa95..e2beeb6f5 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -1928,13 +1928,36 @@ bool Document::saveAs(const char* _file)
+ {
+     const std::string file = checkFileName(_file);
+     const Base::FileInfo fi(file.c_str());
+-    if (this->FileName.getStrValue() != file) {
+-        this->FileName.setValue(file);
+-        this->Label.setValue(fi.fileNamePure());
+-        this->Uid.touch();  // this forces a rename of the transient directory
+-    }
++    if (this->FileName.getStrValue() == file) {
++        return save();
++    }
++
++    // a save that fails must leave the document as it was: under the new name, the next
++    // save() went to the place that could not be written (#32482)
++    const std::string oldFileName = this->FileName.getStrValue();
++    const std::string oldLabel = this->Label.getStrValue();
++    auto restore = [&]() {
++        this->FileName.setValue(oldFileName);
++        this->Label.setValue(oldLabel);
++        this->Uid.touch();  // the transient directory back to its old name
++    };
+ 
+-    return save();
++    this->FileName.setValue(file);
++    this->Label.setValue(fi.fileNamePure());
++    this->Uid.touch();  // this forces a rename of the transient directory
++
++    bool saved = false;
++    try {
++        saved = save();
++    }
++    catch (...) {
++        restore();
++        throw;
++    }
++    if (!saved) {
++        restore();
++    }
++    return saved;
+ }
+ 
+ bool Document::saveCopy(const char* file) const
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index 1a6f9bbbb..b40da6d45 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -1051,6 +1051,28 @@ class DocumentSaveRestoreCases(unittest.TestCase):
+         self.assertTrue(len(Doc.Objects) == 1)
+         FreeCAD.closeDocument("RestoreTests")
+ 
++    def testFailedSaveAsKeepsTheDocument(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/32482
++        Doc = FreeCAD.newDocument("FailedSaveAs")
++        try:
++            Doc.addObject("App::FeatureTest", "Label_1")
++            good = self.TempPath + os.sep + "FailedSaveAs.FCStd"
++            Doc.saveAs(good)
++            before = (Doc.FileName, Doc.Label)
++            # a file in the place of a folder: cannot be written on any system
++            blocker = self.TempPath + os.sep + "FailedSaveAsBlocker"
++            open(blocker, "w").close()
++            try:
++                saved = Doc.saveAs(blocker + os.sep + "Other.FCStd")
++            except Exception:
++                saved = False
++            self.assertFalse(saved)
++            self.assertEqual((Doc.FileName, Doc.Label), before)
++            Doc.save()  # still to the place it came from
++            self.assertTrue(os.path.exists(good))
++        finally:
++            FreeCAD.closeDocument(Doc.Name)
++
+     def testActiveDocument(self):
+         # open 2nd doc
+         Second = FreeCAD.newDocument("Active")
+-- 
+2.43.0
+

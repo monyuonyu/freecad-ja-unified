@@ -1,0 +1,186 @@
+From 40f18a6032cc430ca556a5a976451d47c9d9372d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 17:46:52 +0900
+Subject: [PATCH 801/802] Part, PartDesign: task dialogs closed with their
+ document do not touch it later
+
+A task dialog closed together with its document (Gui closes the dialog,
+Qt deletes it later) still reached into the deleted document:
+- TaskAttacher restored ShowPlane/ShowPlacement of the deleted view
+  provider from its PropertyOverrideContext (use after free in
+  PropertyBool::setValue); restore them when the document goes, as is
+  already done when the object goes
+- a pattern dialog read its view provider in ~TaskPatternParameters
+  (showOriginAxes); forget it when the document goes
+- the ReferenceSelection / NoDependentsSelection gates, removed only by
+  the late destructor, kept a raw pointer to the support and crashed the
+  next addSelection; hold it weakly and refuse when it is gone
+
+Found by the PartDesign GUI tests run in one batch: the datum copy test
+(#34529) left a datum dialog with its closed document, and the next test
+crashed in it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/TaskAttacher.cpp               |  3 +++
+ src/Mod/PartDesign/Gui/ReferenceSelection.cpp   | 13 +++++++++----
+ src/Mod/PartDesign/Gui/ReferenceSelection.h     | 17 +++++++++++++----
+ .../Gui/TaskTransformedParameters.cpp           |  7 +++++++
+ .../PartDesign/Gui/TaskTransformedParameters.h  |  2 ++
+ 5 files changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/TaskAttacher.cpp b/src/Mod/Part/Gui/TaskAttacher.cpp
+index c3f4dd20f..49a0055ec 100644
+--- a/src/Mod/Part/Gui/TaskAttacher.cpp
++++ b/src/Mod/Part/Gui/TaskAttacher.cpp
+@@ -351,6 +351,9 @@ void TaskAttacher::objectDeleted(const Gui::ViewProviderDocumentObject& view)
+ void TaskAttacher::documentDeleted(const Gui::Document&)
+ {
+     ViewProvider = nullptr;
++    // the overridden properties belong to view providers of this document: restore them now,
++    // while they still exist, or the dialog deleted later writes into freed memory
++    overrides.clear();
+     this->setDisabled(true);
+ }
+ 
+diff --git a/src/Mod/PartDesign/Gui/ReferenceSelection.cpp b/src/Mod/PartDesign/Gui/ReferenceSelection.cpp
+index d6250dff6..ddbe7d395 100644
+--- a/src/Mod/PartDesign/Gui/ReferenceSelection.cpp
++++ b/src/Mod/PartDesign/Gui/ReferenceSelection.cpp
+@@ -64,11 +64,15 @@ bool ReferenceSelection::allow(App::Document* pDoc, App::DocumentObject* pObj, c
+     if (!pObj) {
+         return false;
+     }
++    // the support's document was closed while this gate was still installed
++    if (hasSupport && !support()) {
++        return false;
++    }
+     PartDesign::Body* body = getBody();
+     App::OriginGroupExtension* originGroup = getOriginGroupExtension(body);
+ 
+     // Don't allow selection in other document
+-    if (support && pDoc != support->getDocument()) {
++    if (support() && pDoc != support()->getDocument()) {
+         return false;
+     }
+ 
+@@ -114,7 +118,7 @@ bool ReferenceSelection::allow(App::Document* pDoc, App::DocumentObject* pObj, c
+ 
+ PartDesign::Body* ReferenceSelection::getBody() const
+ {
+-    auto* body = support ? PartDesign::Body::findBodyOf(support) : PartDesignGui::getBody(false);
++    auto* body = support() ? PartDesign::Body::findBodyOf(support()) : PartDesignGui::getBody(false);
+     return body;
+ }
+ 
+@@ -125,8 +129,8 @@ App::OriginGroupExtension* ReferenceSelection::getOriginGroupExtension(PartDesig
+     if (body) {  // Search for Part of the body
+         originGroupObject = App::OriginGroupExtension::getGroupOfObject(body);
+     }
+-    else if (support) {  // if no body search part for support
+-        originGroupObject = App::OriginGroupExtension::getGroupOfObject(support);
++    else if (support()) {  // if no body search part for support
++        originGroupObject = App::OriginGroupExtension::getGroupOfObject(support());
+     }
+     else {  // fallback to active part
+         originGroupObject = PartDesignGui::getActivePart();
+@@ -283,6 +287,7 @@ bool ReferenceSelection::isCircle(App::DocumentObject* pObj, const char* sSubNam
+ 
+ bool NoDependentsSelection::allow(App::Document* /*pDoc*/, App::DocumentObject* pObj, const char* /*sSubName*/)
+ {
++    auto* support = supportPtr.get<App::DocumentObject>();
+     if (support && support->testIfLinkDAGCompatible(pObj)) {
+         return true;
+     }
+diff --git a/src/Mod/PartDesign/Gui/ReferenceSelection.h b/src/Mod/PartDesign/Gui/ReferenceSelection.h
+index 694701659..77e56d652 100644
+--- a/src/Mod/PartDesign/Gui/ReferenceSelection.h
++++ b/src/Mod/PartDesign/Gui/ReferenceSelection.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include <App/DocumentObserver.h>
+ #include <Gui/Selection/SelectionFilter.h>
+ #include <Mod/PartDesign/Gui/EnumFlags.h>
+ 
+@@ -41,13 +42,17 @@ namespace PartDesignGui
+ 
+ class ReferenceSelection: public Gui::SelectionFilterGate
+ {
+-    const App::DocumentObject* support;
++    // weak: the gate may outlive the support's document (a task dialog closed with its
++    // document is deleted later, and only then removes its gate)
++    App::DocumentObjectWeakPtrT supportPtr;
++    bool hasSupport;
+     AllowSelectionFlags type;
+ 
+ public:
+     ReferenceSelection(const App::DocumentObject* support_, AllowSelectionFlags type)
+         : Gui::SelectionFilterGate(nullPointer())
+-        , support(support_)
++        , supportPtr(const_cast<App::DocumentObject*>(support_))  // NOLINT
++        , hasSupport(support_ != nullptr)
+         , type(type)
+     {}
+     /**
+@@ -57,6 +62,10 @@ public:
+     bool allow(App::Document* pDoc, App::DocumentObject* pObj, const char* sSubName) override;
+ 
+ private:
++    const App::DocumentObject* support() const
++    {
++        return supportPtr.get<App::DocumentObject>();
++    }
+     PartDesign::Body* getBody() const;
+     App::OriginGroupExtension* getOriginGroupExtension(PartDesign::Body* body) const;
+     bool allowOrigin(
+@@ -73,12 +82,12 @@ private:
+ 
+ class NoDependentsSelection: public Gui::SelectionFilterGate
+ {
+-    const App::DocumentObject* support;
++    App::DocumentObjectWeakPtrT supportPtr;  // weak, see ReferenceSelection
+ 
+ public:
+     NoDependentsSelection(const App::DocumentObject* support_)
+         : Gui::SelectionFilterGate(nullPointer())
+-        , support(support_)
++        , supportPtr(const_cast<App::DocumentObject*>(support_))  // NOLINT
+     {}
+     /**
+      * Allow the user to pick only objects which are not in objs getDependencyList
+diff --git a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+index af0aaa3c1..a69c3f1e6 100644
+--- a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+@@ -170,6 +170,13 @@ void TaskTransformedParameters::slotDeletedObject(const Gui::ViewProviderDocumen
+     }
+ }
+ 
++void TaskTransformedParameters::slotDeleteDocument(const Gui::Document& /*Doc*/)
++{
++    // a dialog closed together with its document is deleted later: it must not reach the
++    // view provider of the closed document then
++    TransformedView = nullptr;
++}
++
+ void TaskTransformedParameters::changeEvent(QEvent* event)
+ {
+     TaskBox::changeEvent(event);
+diff --git a/src/Mod/PartDesign/Gui/TaskTransformedParameters.h b/src/Mod/PartDesign/Gui/TaskTransformedParameters.h
+index 0ca1b5c4d..f05844145 100644
+--- a/src/Mod/PartDesign/Gui/TaskTransformedParameters.h
++++ b/src/Mod/PartDesign/Gui/TaskTransformedParameters.h
+@@ -147,6 +147,8 @@ protected:
+ 
+     /** Notifies when the object is about to be removed. */
+     void slotDeletedObject(const Gui::ViewProviderDocumentObject& Obj) override;
++    /** Notifies when the document is about to be closed (its objects go without slotDeletedObject). */
++    void slotDeleteDocument(const Gui::Document& Doc) override;
+ 
+     void onSelectionChanged(const Gui::SelectionChanges& msg) override;
+ 
+-- 
+2.43.0
+

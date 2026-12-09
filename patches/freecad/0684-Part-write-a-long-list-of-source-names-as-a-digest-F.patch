@@ -1,0 +1,108 @@
+From 4d91cf085daa32b9a6ce89b83e8e46e9e0077149 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:23:33 +0900
+Subject: [PATCH 684/802] Part: write a long list of source names as a digest
+ (FreeCAD#34538)
+
+Without a string hasher, makeShapeWithElementMap() writes the other source names of an
+element in full, and they hold the full names of their own sources. A face that Refine
+merges at every feature (half-overlapping AdditiveBoxes, which fuse without a hasher)
+got a name twice as long each time: 1.7 MB of names after 12 boxes, files of gigabytes.
+Write a list longer than 256 characters as a fixed-size FNV-1a digest instead. Shorter
+lists, the names of nearly all shapes, are unchanged, so existing references keep
+resolving. Test: TestTopologicalNamingProblem.testRefinedNamesDoNotDouble.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapeExpansion.cpp       | 32 +++++++++++++++++++
+ .../TestTopologicalNamingProblem.py           | 17 ++++++++++
+ 2 files changed, 49 insertions(+)
+
+diff --git a/src/Mod/Part/App/TopoShapeExpansion.cpp b/src/Mod/Part/App/TopoShapeExpansion.cpp
+index 49cdd659c..e07c49163 100644
+--- a/src/Mod/Part/App/TopoShapeExpansion.cpp
++++ b/src/Mod/Part/App/TopoShapeExpansion.cpp
+@@ -23,6 +23,8 @@
+  ***************************************************************************/
+ 
+ #include <cmath>
++#include <cstdint>
++#include <iomanip>
+ #include <limits>
+ #include <sstream>
+ 
+@@ -1439,6 +1441,26 @@ void checkForParallelOrCoplanar(
+     }
+ }
+ 
++namespace
++{
++// Longest list of other source names written out in full when there is no string hasher
++constexpr std::size_t maxUnhashedPostfix = 256;
++
++// A fixed-size stand-in for a long list of source names: "(=" and the FNV-1a hash (64 bit) of the
++// list in hex. It must not change between versions: it ends up in the element names in files.
++std::string digestPostfix(const std::string& list)
++{
++    std::uint64_t hash = 14695981039346656037ULL;
++    for (unsigned char c : list) {
++        hash ^= c;
++        hash *= 1099511628211ULL;
++    }
++    std::ostringstream out;
++    out << "(=" << std::hex << std::setw(16) << std::setfill('0') << hash << ')';
++    return out.str();
++}
++}  // namespace
++
+ // TODO: Refactor makeShapeWithElementMap to reduce complexity
+ TopoShape& TopoShape::makeShapeWithElementMap(
+     const TopoDS_Shape& shape,
+@@ -1805,6 +1827,16 @@ TopoShape& TopoShape::makeShapeWithElementMap(
+                         ss.str("");
+                         ss << sids.back().toString();
+                     }
++                    else if (ss.str().size() > maxUnhashedPostfix) {
++                        // Without a string hasher the other source names are written out in
++                        // full, and they hold the full names of their own sources: a face that
++                        // Refine merges again and again (FreeCAD#34538) gets a name twice as
++                        // long each time. Write a long list as a fixed-size digest instead.
++                        // Shorter lists, i.e. the names of nearly all shapes, stay as they were.
++                        postfix = digestPostfix(ss.str());
++                        ss.str("");
++                        ss << postfix;
++                    }
+                     postfix = ss.str();
+                 }
+             }
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTopologicalNamingProblem.py b/src/Mod/PartDesign/PartDesignTests/TestTopologicalNamingProblem.py
+index 9047f2cde..4a817dcf7 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTopologicalNamingProblem.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTopologicalNamingProblem.py
+@@ -3085,6 +3085,23 @@ class TestTopologicalNamingProblem(unittest.TestCase):
+         self.assertTrue(self.Sketch002.AttachmentSupport[0][1][0] == "Face11")
+         self.assertGreaterEqual(self.Body.Shape.Volume, 20126)
+ 
++    def testRefinedNamesDoNotDouble(self):
++        """Element names of a face that Refine merges again and again must not double in length
++        at every feature (FreeCAD#34538)"""
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        sizes = []
++        for i in range(10):
++            box = body.newObject("PartDesign::AdditiveBox", "Box%02d" % i)
++            box.Length = box.Width = box.Height = 10
++            box.Placement.Base = App.Vector(5 * i, 0, 0)
++            box.Refine = True
++            self.Doc.recompute()
++            names = box.Shape.ElementReverseMap
++            sizes.append(sum(len(k) + len(str(v)) for k, v in names.items()))
++        self.assertEqual(len(box.Shape.Faces), 6)
++        # linear growth at most: the last steps add about as much as the first ones
++        self.assertLess(sizes[-1] - sizes[-2], 4 * max(sizes[2] - sizes[1], 200))
++
+     def tearDown(self):
+         """Clean up our test, optionally preserving the test document"""
+         # This flag allows doing something like this:
+-- 
+2.43.0
+

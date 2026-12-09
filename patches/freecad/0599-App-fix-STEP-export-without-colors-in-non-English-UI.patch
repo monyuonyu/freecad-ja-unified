@@ -1,0 +1,159 @@
+From f25383c71722308b3f5a0e4b2bc879a6fa1b2e60 Mon Sep 17 00:00:00 2001
+From: x2605 <69812394+x2605@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 07:16:52 +0900
+Subject: [PATCH 599/802] App: fix STEP export without colors in non-English UI
+
+When exporting STEP in a non-English UI, the change of the export module to ImportGui was lost when the language was applied. So ImportGui was not called, the file was silently exported by Import instead of "STEP with colors", and the colors were not exported. Fixes #33912
+
+Assisted-by: Claude Opus 5.5 (claude-opus-5-5)
+---
+ src/App/Application.cpp                  | 40 +++++++++++++++++++-----
+ tests/src/App/ApplicationExportTypes.cpp | 38 ++++++++++++++++++++++
+ tests/src/App/CMakeLists.txt             |  1 +
+ 3 files changed, 71 insertions(+), 8 deletions(-)
+ create mode 100644 tests/src/App/ApplicationExportTypes.cpp
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 30288222e..dad1e7cc5 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -1727,10 +1727,17 @@ namespace {
+     // entries so that their addition can be "replayed" when the language changes (after removing
+     // the originals).
+ 
++    // Given a description string and a list of extensions, construct a type string that Qt's file
++    // dialogs will recognize
++    void appendTypeString(std::string &description, const std::vector<std::string> &extensions) {
++        description = std::format("{} (*.{})", description, Base::Tools::joinFormatted(extensions, " *."));
++    }
++
+     struct TranslatableTypeCacheEntry {
+         std::string description;
+         const std::vector<std::string> extensions;
+         std::string moduleName;
++        std::string filter;  // the translated filter as it was registered
+     };
+ 
+     class TranslatableTypeCache {
+@@ -1746,17 +1753,29 @@ namespace {
+         {
+             _cache.clear();
+         }
++        // Change the module of the entry with the given filter, which may be either translated or
++        // untranslated, so that replaying the entry keeps the change. Returns the translated filter
++        // of the changed entry, or an empty string if there is no such entry.
++        std::string changeModule(const std::string &filter,
++                                 const std::string &oldModuleName,
++                                 const std::string &newModuleName)
++        {
++            for (auto &entry : _cache) {
++                std::string untranslatedFilter = entry.description;
++                appendTypeString(untranslatedFilter, entry.extensions);
++                if ((entry.filter == filter || untranslatedFilter == filter)
++                    && entry.moduleName == oldModuleName) {
++                    entry.moduleName = newModuleName;
++                    return entry.filter;
++                }
++            }
++            return {};
++        }
+     private:
+         std::vector<TranslatableTypeCacheEntry> _cache;
+     };
+ 
+     TranslatableTypeCache translatableExportTypeCache;
+-
+-    // Given a description string and a list of extensions, construct a type string that Qt's file
+-    // dialogs will recognize
+-    void appendTypeString(std::string &description, const std::vector<std::string> &extensions) {
+-        description = std::format("{} (*.{})", description, Base::Tools::joinFormatted(extensions, " *."));
+-    }
+ }
+ 
+ void Application::addTranslatableExportType(const std::string &description,
+@@ -1777,10 +1796,10 @@ void Application::addTranslatableExportType(const std::string &description,
+         return false;  // Did NOT contain the app name
+     };
+ 
+-    translatableExportTypeCache.addCacheEntry({description, extensions, moduleName});
+     auto translatedDescription = QCoreApplication::translate("FileFormat", description.c_str()).toStdString();
+     bool containsAppName = replaceFreeCAD(translatedDescription);  // Run *AFTER* translation
+     appendTypeString(translatedDescription, extensions);
++    translatableExportTypeCache.addCacheEntry({description, extensions, moduleName, translatedDescription});
+ 
+     FileTypeItem item;
+     item.filter = translatedDescription;
+@@ -1811,8 +1830,13 @@ void Application::retranslateExportTypes()
+ 
+ void Application::changeExportModule(const char* filter, const char* oldModuleName, const char* newModuleName)
+ {
++    // A translatable type is re-added from the cache when the language changes, so change the
++    // module there as well. This also finds the type by its untranslated filter, which callers pass
++    // regardless of the current language.
++    std::string translatedFilter = translatableExportTypeCache.changeModule(filter, oldModuleName, newModuleName);
+     for (auto& it : _mExportTypes) {
+-        if (it.filter == filter && it.module == oldModuleName) {
++        if ((it.filter == filter || (!translatedFilter.empty() && it.filter == translatedFilter))
++            && it.module == oldModuleName) {
+             it.module = newModuleName;
+             break;
+         }
+diff --git a/tests/src/App/ApplicationExportTypes.cpp b/tests/src/App/ApplicationExportTypes.cpp
+new file mode 100644
+index 000000000..339e1089f
+--- /dev/null
++++ b/tests/src/App/ApplicationExportTypes.cpp
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <gtest/gtest.h>
++
++#include "InitApplication.h"
++
++#include <App/Application.h>
++
++class ApplicationExportTypesTest: public ::testing::Test
++{
++protected:
++    static void SetUpTestSuite()
++    {
++        tests::initApplication();
++    }
++};
++
++// Translatable export types are re-added whenever the language changes, which must not undo a
++// module changed with changeExportModule()
++TEST_F(ApplicationExportTypesTest, changedModuleSurvivesRetranslation)
++{
++    auto& app = App::GetApplication();
++    app.addTranslatableExportType("Retranslation test", {"fcretranslationtest"}, "OldModule");
++    app.changeExportModule("Retranslation test (*.fcretranslationtest)", "OldModule", "NewModule");
++    EXPECT_EQ(app.getExportModules("fcretranslationtest"), std::vector<std::string> {"NewModule"});
++
++    app.retranslateExportTypes();
++    EXPECT_EQ(app.getExportModules("fcretranslationtest"), std::vector<std::string> {"NewModule"});
++}
++
++TEST_F(ApplicationExportTypesTest, changeRequiresMatchingModule)
++{
++    auto& app = App::GetApplication();
++    app.addTranslatableExportType("Module match test", {"fcmodulematchtest"}, "OldModule");
++    app.changeExportModule("Module match test (*.fcmodulematchtest)", "OtherModule", "NewModule");
++    app.retranslateExportTypes();
++    EXPECT_EQ(app.getExportModules("fcmodulematchtest"), std::vector<std::string> {"OldModule"});
++}
+diff --git a/tests/src/App/CMakeLists.txt b/tests/src/App/CMakeLists.txt
+index 80461ac31..57b59f0bd 100644
+--- a/tests/src/App/CMakeLists.txt
++++ b/tests/src/App/CMakeLists.txt
+@@ -4,6 +4,7 @@ add_executable(App_tests_run
+         AsyncRecompute.cpp
+         Application.cpp
+         ApplicationDirectories.cpp
++        ApplicationExportTypes.cpp
+         BackupPolicy.cpp
+         Branding.cpp
+         ComplexGeoData.cpp
+-- 
+2.43.0
+

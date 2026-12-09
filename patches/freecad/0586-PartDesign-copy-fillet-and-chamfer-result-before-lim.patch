@@ -1,0 +1,165 @@
+From aa2716d4438da8ad3bb24a91b2e77c70a82fc150 Mon Sep 17 00:00:00 2001
+From: Ayushjo <ayushs24101@iiitnr.edu.in>
+Date: Thu, 19 Nov 2026 00:49:07 +0530
+Subject: [PATCH 586/802] PartDesign: copy fillet and chamfer result before
+ limiting tolerances
+
+Adapted for freecad-plus: the two new tests are added before tearDown with "import Part" next to "import FreeCAD" (our TestFillet.py/TestChamfer.py lack the upstream tests and TestSketcherApp import the hunks were anchored on); the C++ change is unchanged.
+---
+ src/Mod/PartDesign/App/FeatureChamfer.cpp     |  2 +
+ src/Mod/PartDesign/App/FeatureFillet.cpp      |  2 +
+ .../PartDesign/PartDesignTests/TestChamfer.py | 43 +++++++++++++++++++
+ .../PartDesign/PartDesignTests/TestFillet.py  | 43 +++++++++++++++++++
+ 4 files changed, 90 insertions(+)
+
+diff --git a/src/Mod/PartDesign/App/FeatureChamfer.cpp b/src/Mod/PartDesign/App/FeatureChamfer.cpp
+index 037004f27..8e48acd80 100644
+--- a/src/Mod/PartDesign/App/FeatureChamfer.cpp
++++ b/src/Mod/PartDesign/App/FeatureChamfer.cpp
+@@ -180,6 +180,8 @@ App::DocumentObjectExecReturn* Chamfer::execute()
+         TopTools_ListOfShape aLarg;
+         aLarg.Append(TopShape.getShape());
+         if (!BRepAlgo::IsValid(aLarg, shape.getShape(), Standard_False, Standard_False)) {
++            // LimitTolerance works in place and must not touch sub-shapes shared with the base
++            shape = shape.makeElementCopy();
+             ShapeFix_ShapeTolerance aSFT;
+             aSFT.LimitTolerance(
+                 shape.getShape(),
+diff --git a/src/Mod/PartDesign/App/FeatureFillet.cpp b/src/Mod/PartDesign/App/FeatureFillet.cpp
+index 2de3d2dc6..56c7fa89c 100644
+--- a/src/Mod/PartDesign/App/FeatureFillet.cpp
++++ b/src/Mod/PartDesign/App/FeatureFillet.cpp
+@@ -126,6 +126,8 @@ App::DocumentObjectExecReturn* Fillet::execute()
+         TopTools_ListOfShape aLarg;
+         aLarg.Append(baseShape.getShape());
+         if (!BRepAlgo::IsValid(aLarg, shape.getShape(), Standard_False, Standard_False)) {
++            // LimitTolerance works in place and must not touch sub-shapes shared with the base
++            shape = shape.makeElementCopy();
+             ShapeFix_ShapeTolerance aSFT;
+             aSFT.LimitTolerance(
+                 shape.getShape(),
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestChamfer.py b/src/Mod/PartDesign/PartDesignTests/TestChamfer.py
+index 2ed919687..0e3ad7742 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestChamfer.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestChamfer.py
+@@ -24,6 +24,7 @@
+ import unittest
+ 
+ import FreeCAD
++import Part
+ 
+ 
+ class TestChamfer(unittest.TestCase):
+@@ -61,6 +62,48 @@ class TestChamfer(unittest.TestCase):
+         self.MajorFaces = [face for face in self.Chamfer.Shape.Faces if face.Area > 1e-3]
+         self.assertEqual(len(self.MajorFaces), 9)
+ 
++    def _create_blade_on_hub(self):
++        def bezier(points):
++            curve = Part.BezierCurve()
++            curve.setPoles([FreeCAD.Vector(x, y, 0) for x, y in points])
++            return curve.toShape()
++
++        a, b, c, d = (8.5, 1.25), (50.9, 19.4), (53.1, 18.1), (8.5, -1.25)
++        profile = Part.Wire(
++            [
++                bezier([a, (25.6, 1.0), (41.3, 3.7), b]),
++                Part.makeLine(FreeCAD.Vector(*b, 0), FreeCAD.Vector(*c, 0)),
++                bezier([c, (42.9, 1.6), (26.6, -1.5), d]),
++                Part.makeLine(FreeCAD.Vector(*d, 0), FreeCAD.Vector(*a, 0)),
++            ]
++        )
++        blade = Part.Face(profile).extrude(FreeCAD.Vector(0, 0, 16))
++        hub = Part.makeCylinder(9, 22, FreeCAD.Vector(0, 0, -7))
++        shape = self.Doc.addObject("Part::Feature", "Shape")
++        shape.Shape = hub.fuse(blade).Solids[0]
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        body.BaseFeature = shape
++        self.Doc.recompute()
++        base = body.Group[0]
++        root = FreeCAD.BoundBox(8.4, 1.2, 14.9, 8.6, 1.3, 16.1)
++        for index, edge in enumerate(base.Shape.Edges):
++            if root.isInside(edge.BoundBox):
++                return body, base, "Edge" + str(index + 1)
++        self.skipTest("Test model did not contain the blade root edge")
++
++    def _tolerances(self, shape):
++        return [element.Tolerance for element in shape.Edges + shape.Vertexes]
++
++    def testInvalidChamferKeepsBaseTolerances(self):
++        body, base, edge = self._create_blade_on_hub()
++        tolerances = self._tolerances(base.Shape)
++        chamfer = body.newObject("PartDesign::Chamfer", "Chamfer")
++        chamfer.Base = (base, [edge])
++        chamfer.Size = 0.5
++        self.Doc.recompute()
++        self.assertTrue(chamfer.isValid())
++        self.assertEqual(self._tolerances(base.Shape), tolerances)
++
+     def tearDown(self):
+         # closing doc
+         FreeCAD.closeDocument("PartDesignTestChamfer")
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestFillet.py b/src/Mod/PartDesign/PartDesignTests/TestFillet.py
+index 956992f8c..abd46b1ff 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestFillet.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestFillet.py
+@@ -26,6 +26,7 @@ from math import pi
+ import unittest
+ 
+ import FreeCAD
++import Part
+ 
+ 
+ class TestFillet(unittest.TestCase):
+@@ -120,6 +121,48 @@ class TestFillet(unittest.TestCase):
+         if followup.Base[0]:
+             self.assertNotEqual(followup.Base[0].Name, box.Name)
+ 
++    def _create_blade_on_hub(self):
++        def bezier(points):
++            curve = Part.BezierCurve()
++            curve.setPoles([FreeCAD.Vector(x, y, 0) for x, y in points])
++            return curve.toShape()
++
++        a, b, c, d = (8.5, 1.25), (50.9, 19.4), (53.1, 18.1), (8.5, -1.25)
++        profile = Part.Wire(
++            [
++                bezier([a, (25.6, 1.0), (41.3, 3.7), b]),
++                Part.makeLine(FreeCAD.Vector(*b, 0), FreeCAD.Vector(*c, 0)),
++                bezier([c, (42.9, 1.6), (26.6, -1.5), d]),
++                Part.makeLine(FreeCAD.Vector(*d, 0), FreeCAD.Vector(*a, 0)),
++            ]
++        )
++        blade = Part.Face(profile).extrude(FreeCAD.Vector(0, 0, 16))
++        hub = Part.makeCylinder(9, 22, FreeCAD.Vector(0, 0, -7))
++        shape = self.Doc.addObject("Part::Feature", "Shape")
++        shape.Shape = hub.fuse(blade).Solids[0]
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        body.BaseFeature = shape
++        self.Doc.recompute()
++        base = body.Group[0]
++        root = FreeCAD.BoundBox(8.4, 1.2, 14.9, 8.6, 1.3, 16.1)
++        for index, edge in enumerate(base.Shape.Edges):
++            if root.isInside(edge.BoundBox):
++                return body, base, "Edge" + str(index + 1)
++        self.skipTest("Test model did not contain the blade root edge")
++
++    def _tolerances(self, shape):
++        return [element.Tolerance for element in shape.Edges + shape.Vertexes]
++
++    def testInvalidFilletKeepsBaseTolerances(self):
++        body, base, edge = self._create_blade_on_hub()
++        tolerances = self._tolerances(base.Shape)
++        fillet = body.newObject("PartDesign::Fillet", "Fillet")
++        fillet.Base = (base, [edge])
++        fillet.Radius = 0.5
++        self.Doc.recompute()
++        self.assertTrue(fillet.isValid())
++        self.assertEqual(self._tolerances(base.Shape), tolerances)
++
+     def tearDown(self):
+         # closing doc
+         FreeCAD.closeDocument("PartDesignTestFillet")
+-- 
+2.43.0
+

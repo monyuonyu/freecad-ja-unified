@@ -1,0 +1,150 @@
+From 927776303d4b6c8dd5a2ecb396a0aa18eb1ad49b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:21:55 +0900
+Subject: [PATCH 752/802] PartDesign: adjust Tip when features leave a Body via
+ removeObjects (FreeCAD#9527)
+
+Body overrides removeObject() to move the Tip and reroute BaseFeature, but not
+removeObjects(), so PartDesign_MoveFeature (and Python Body.removeObjects)
+used the generic group code and left the old Body's Tip pointing at a moved
+feature ("links are out of scope"). Add Body::removeObjects() that removes the
+features one by one through removeObject().
+
+Test: PartDesignTests/TestBody.py
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/Body.cpp               | 14 +++++
+ src/Mod/PartDesign/App/Body.h                 |  2 +
+ src/Mod/PartDesign/CMakeLists.txt             |  1 +
+ .../PartDesign/PartDesignTests/TestBody.py    | 55 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignApp.py       |  1 +
+ 5 files changed, 73 insertions(+)
+ create mode 100644 src/Mod/PartDesign/PartDesignTests/TestBody.py
+
+diff --git a/src/Mod/PartDesign/App/Body.cpp b/src/Mod/PartDesign/App/Body.cpp
+index 5008282aa..9923464d0 100644
+--- a/src/Mod/PartDesign/App/Body.cpp
++++ b/src/Mod/PartDesign/App/Body.cpp
+@@ -263,6 +263,20 @@ std::vector<App::DocumentObject*> Body::addObject(App::DocumentObject* feature)
+     return result;
+ }
+ 
++std::vector<App::DocumentObject*> Body::removeObjects(std::vector<App::DocumentObject*> objs)
++{
++    // Go through removeObject() so that Tip and BaseFeature are adjusted as well
++    std::vector<App::DocumentObject*> removed;
++    for (auto obj : objs) {
++        if (obj && hasObject(obj)) {
++            removeObject(obj);
++            removed.push_back(obj);
++        }
++    }
++
++    return removed;
++}
++
+ std::vector<App::DocumentObject*> Body::addObjects(std::vector<App::DocumentObject*> objs)
+ {
+ 
+diff --git a/src/Mod/PartDesign/App/Body.h b/src/Mod/PartDesign/App/Body.h
+index c05496de3..f630bb3e8 100644
+--- a/src/Mod/PartDesign/App/Body.h
++++ b/src/Mod/PartDesign/App/Body.h
+@@ -87,6 +87,8 @@ public:
+ 
+     /// Remove the feature from the body
+     std::vector<DocumentObject*> removeObject(DocumentObject* obj) override;
++    /// Remove the features from the body one by one, adjusting Tip and BaseFeature like removeObject()
++    std::vector<DocumentObject*> removeObjects(std::vector<DocumentObject*> objs) override;
+ 
+     /**
+      * Checks if the given document object lays after the current insert point
+diff --git a/src/Mod/PartDesign/CMakeLists.txt b/src/Mod/PartDesign/CMakeLists.txt
+index 09737b5e0..bcf1fa126 100644
+--- a/src/Mod/PartDesign/CMakeLists.txt
++++ b/src/Mod/PartDesign/CMakeLists.txt
+@@ -38,6 +38,7 @@ set(PartDesign_OtherScripts
+ set(PartDesign_TestScripts
+     PartDesignTests/__init__.py
+     PartDesignTests/TestActiveObject.py
++    PartDesignTests/TestBody.py
+     PartDesignTests/TestDatum.py
+     PartDesignTests/TestShapeBinder.py
+     PartDesignTests/TestPad.py
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestBody.py b/src/Mod/PartDesign/PartDesignTests/TestBody.py
+new file mode 100644
+index 000000000..3252de0c8
+--- /dev/null
++++ b/src/Mod/PartDesign/PartDesignTests/TestBody.py
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++import unittest
++
++import FreeCAD
++import Part
++
++App = FreeCAD
++
++
++class TestBody(unittest.TestCase):
++    def setUp(self):
++        self.Doc = FreeCAD.newDocument("PartDesignTestBody")
++
++    def makePad(self, body, name):
++        sketch = body.newObject("Sketcher::SketchObject", name + "Sketch")
++        pts = [App.Vector(0, 0, 0), App.Vector(10, 0, 0), App.Vector(10, 10, 0), App.Vector(0, 10, 0)]
++        for i in range(4):
++            sketch.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]))
++        pad = body.newObject("PartDesign::Pad", name)
++        pad.Profile = sketch
++        pad.Length = 5
++        return sketch, pad
++
++    def testRemoveObjectsAdjustsTip(self):
++        # FreeCAD#9527: Body.removeObjects() (used by PartDesign_MoveFeature) must adjust
++        # the Tip like Body.removeObject() does
++        target = self.Doc.addObject("PartDesign::Body", "Body")
++        source = self.Doc.addObject("PartDesign::Body", "Body001")
++        sketch, pad = self.makePad(source, "Pad")
++        self.Doc.recompute()
++        self.assertEqual(source.Tip, pad)
++
++        source.removeObjects([sketch, pad])
++        target.addObjects([sketch, pad])
++        self.Doc.recompute()
++        self.assertIsNone(source.Tip)
++        self.assertEqual(source.Group, [])
++        self.assertEqual(target.Tip, pad)
++        self.assertTrue(source.isValid())
++
++    def testRemoveObjectsKeepsEarlierTip(self):
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        _, pad = self.makePad(body, "Pad")
++        sketch2, pad2 = self.makePad(body, "Pad2")
++        self.Doc.recompute()
++        self.assertEqual(body.Tip, pad2)
++
++        body.removeObjects([sketch2, pad2])
++        self.assertEqual(body.Tip, pad)
++
++    def tearDown(self):
++        if hasattr(App, "KeepTestDoc") and App.KeepTestDoc:
++            return
++        FreeCAD.closeDocument("PartDesignTestBody")
+diff --git a/src/Mod/PartDesign/TestPartDesignApp.py b/src/Mod/PartDesign/TestPartDesignApp.py
+index 44ba6d0df..2fe708aaf 100644
+--- a/src/Mod/PartDesign/TestPartDesignApp.py
++++ b/src/Mod/PartDesign/TestPartDesignApp.py
+@@ -52,6 +52,7 @@ from PartDesignTests.TestPolarPattern import TestPolarPattern
+ from PartDesignTests.TestMultiTransform import TestMultiTransform
+ from PartDesignTests.TestBoolean import TestBoolean
+ from PartDesignTests.TestBaseFeature import TestBaseFeature
++from PartDesignTests.TestBody import TestBody
+ 
+ # dressup features
+ from PartDesignTests.TestFillet import TestFillet
+-- 
+2.43.0
+

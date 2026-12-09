@@ -1,0 +1,97 @@
+From e728c893250e63de238938523f391b6773e5e653 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 15:25:01 +0900
+Subject: [PATCH 787/802] App: undo removes a locked dynamic property it added
+ (FreeCAD#32285)
+
+Undoing the addition calls removeDynamicProperty(), which refuses a property with
+LockDynamic, so the locked property stayed after undo. Unlock it for that removal and
+give the redo record the lock back, so redo adds it locked again.
+Test: UndoRedoCases.testUndoLockedDynamicProperty.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Transactions.cpp | 26 ++++++++++++++++++++++++++
+ src/Mod/Test/Document.py | 15 +++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/src/App/Transactions.cpp b/src/App/Transactions.cpp
+index 92434bfa8..8502bdfb8 100644
+--- a/src/App/Transactions.cpp
++++ b/src/App/Transactions.cpp
+@@ -305,6 +305,12 @@ TransactionObject::~TransactionObject()
+     }
+ }
+ 
++namespace
++{
++// Set while undo removes a locked dynamic property it unlocked for that (applyChn)
++bool relockRemovedProperty = false;
++}  // namespace
++
+ void TransactionObject::applyDel(Document& /*Doc*/, PropertyContainer* /*pcObj*/)
+ {}
+ 
+@@ -353,6 +359,23 @@ void TransactionObject::applyChn(Document& /*Doc*/, PropertyContainer* pcObj, bo
+ 
+             if (!data.property) {
+                 // here means we are undoing/redoing and property add operation
++                Property* added = pcObj->getDynamicPropertyByName(v.second.name.c_str());
++                if (added && added->testStatus(Property::LockDynamic)) {
++                    // A locked property cannot be removed, but undoing its addition must
++                    // (FreeCAD#32285). Unlock it for the removal; the record kept for redoing
++                    // the addition gets the lock back (see addOrRemoveProperty()).
++                    added->setStatus(Property::LockDynamic, false);
++                    relockRemovedProperty = true;
++                    try {
++                        pcObj->removeDynamicProperty(v.second.name.c_str());
++                    }
++                    catch (...) {
++                        relockRemovedProperty = false;
++                        throw;
++                    }
++                    relockRemovedProperty = false;
++                    continue;
++                }
+                 pcObj->removeDynamicProperty(v.second.name.c_str());
+                 continue;
+             }
+@@ -510,6 +533,9 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
+         data.property = pcProp->Copy();
+         data.propertyType = pcProp->getTypeId();
+         data.property->setStatusValue(pcProp->getStatus());
++        if (relockRemovedProperty) {
++            data.property->setStatus(Property::LockDynamic, true);
++        }
+     }
+ }
+ 
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index b40da6d45..5aeebf4c3 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -1334,6 +1334,21 @@ class UndoRedoCases(unittest.TestCase):
+         self.Doc.addObject("App::FeatureTest", "Del")
+         self.Doc.getObject("Del").Integer = 2
+ 
++    def testUndoLockedDynamicProperty(self):
++        """Undo removes a locked dynamic property it added, redo adds it locked (#32285)"""
++        self.Doc.UndoMode = 1
++        obj = self.Doc.getObject("Base")
++        self.Doc.openTransaction("AddLocked")
++        obj.addProperty("App::PropertyFloat", "LockedProp", "Test", "", 0, False, False, locked=True)
++        self.Doc.commitTransaction()
++        self.assertIn("LockedProp", obj.PropertiesList)
++        self.Doc.undo()
++        self.assertNotIn("LockedProp", obj.PropertiesList)
++        self.Doc.redo()
++        self.assertIn("LockedProp", obj.PropertiesList)
++        with self.assertRaises(Exception):
++            obj.removeProperty("LockedProp")
++
+     def testUndoProperties(self):
+         # first transaction
+         self.Doc.openTransaction("Transaction1")
+-- 
+2.43.0
+

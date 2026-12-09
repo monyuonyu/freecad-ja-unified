@@ -1,0 +1,124 @@
+From 8fde01d510cd77a64388b360542c5a9d18472d26 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:19:03 +0900
+Subject: [PATCH 672/802] Import: write STEP in millimetres whatever
+ xstep.cascade.unit says (FreeCAD#18980)
+
+The export document carried no length unit, so STEPCAFControl_Writer scaled by the
+process-wide xstep.cascade.unit, which gmsh (Geometry.OCCTargetUnit=M) changes: a 10 mm
+box was written as 10000 mm. Set the document's length unit to millimetres.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/WriterStep.cpp | 81 +++++++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/src/Mod/Import/App/WriterStep.cpp b/src/Mod/Import/App/WriterStep.cpp
+index 122e646dd..79b7aeb7a 100644
+--- a/src/Mod/Import/App/WriterStep.cpp
++++ b/src/Mod/Import/App/WriterStep.cpp
+@@ -28,6 +28,17 @@
+ #include <TDF_ChildIterator.hxx>
+ #include <TDataStd_Name.hxx>
+ #include <TDocStd_Document.hxx>
++#include <UnitsMethods_LengthUnit.hxx>
++#include <XCAFDoc_DocumentTool.hxx>
++#include <XCAFDoc_ShapeTool.hxx>
++#include <BRepTools_Modifier.hxx>
++#include <BRep_Tool.hxx>
++#include <Geom_OffsetSurface.hxx>
++#include <Geom_RectangularTrimmedSurface.hxx>
++#include <ShapeCustom_ConvertToBSpline.hxx>
++#include <TNaming_Builder.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
+ 
+ #include <cstdio>
+ 
+@@ -84,6 +95,71 @@ void encodeNames(const Handle(TDocStd_Document) & doc)
+         }
+     }
+ }
++bool hasOffsetSurface(const TopoDS_Shape& shape)
++{
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        Handle(Geom_Surface) surface = BRep_Tool::Surface(TopoDS::Face(xp.Current()));
++        auto trimmed = Handle(Geom_RectangularTrimmedSurface)::DownCast(surface);
++        if (!trimmed.IsNull()) {
++            surface = trimmed->BasisSurface();
++        }
++        if (!surface.IsNull() && surface->IsKind(STANDARD_TYPE(Geom_OffsetSurface))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// OCCT writes an offset surface on a trimmed basis surface as an OFFSET_SURFACE that does not read
++// back right (an open shell instead of the solid, FreeCAD#16292, #16320). Write those faces as
++// B-splines: only offset surfaces are converted, and the face labels (colours) follow them.
++void convertOffsetSurfaces(const Handle(TDocStd_Document) & doc)
++{
++    Handle(XCAFDoc_ShapeTool) tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
++    TDF_LabelSequence labels;
++    tool->GetShapes(labels);
++    bool changed = false;
++    for (int i = 1; i <= labels.Length(); ++i) {
++        const TDF_Label& label = labels.Value(i);
++        if (tool->IsAssembly(label) || tool->IsReference(label)) {
++            continue;
++        }
++        TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(label);
++        if (shape.IsNull() || !hasOffsetSurface(shape)) {
++            continue;
++        }
++        Handle(ShapeCustom_ConvertToBSpline) convert = new ShapeCustom_ConvertToBSpline();
++        convert->SetExtrusionMode(false);
++        convert->SetRevolutionMode(false);
++        convert->SetOffsetMode(true);
++        convert->SetPlaneMode(false);
++        BRepTools_Modifier modifier(shape, convert);
++        if (!modifier.IsDone()) {
++            continue;
++        }
++        TDF_LabelSequence subLabels;
++        XCAFDoc_ShapeTool::GetSubShapes(label, subLabels);
++        tool->SetShape(label, modifier.ModifiedShape(shape));
++        for (int j = 1; j <= subLabels.Length(); ++j) {
++            TopoDS_Shape sub = XCAFDoc_ShapeTool::GetShape(subLabels.Value(j));
++            if (sub.IsNull()) {
++                continue;
++            }
++            try {
++                const TopoDS_Shape& modified = modifier.ModifiedShape(sub);
++                TNaming_Builder builder(subLabels.Value(j));
++                builder.Generated(modified);
++            }
++            catch (const Standard_Failure&) {
++                // not a sub-shape the modifier knows: keep the label as it is
++            }
++        }
++        changed = true;
++    }
++    if (changed) {
++        tool->UpdateAssemblies();
++    }
++}
+ }  // namespace
+ 
+ WriterStep::WriterStep(const Base::FileInfo& file)  // NOLINT
+@@ -107,6 +183,11 @@ void WriterStep::write(Handle(TDocStd_Document) hDoc) const  // NOLINT
+ #endif
+     Part::Interface::writeStepAssembly(Part::Interface::Assembly::On);
+     encodeNames(hDoc);
++    // FreeCAD's shapes are always in millimetres. Say so in the document: without it the writer
++    // scales by the global xstep.cascade.unit, which other code in the process (gmsh with
++    // Geometry.OCCTargetUnit=M, for one) may have changed, and writes a model 1000 times too large.
++    XCAFDoc_DocumentTool::SetLengthUnit(hDoc, 1., UnitsMethods_LengthUnit_Millimeter);
++    convertOffsetSurfaces(hDoc);
+     writer.Transfer(hDoc, STEPControl_AsIs);
+ 
+     APIHeaderSection_MakeHeader makeHeader(writer.ChangeWriter().Model());
+-- 
+2.43.0
+

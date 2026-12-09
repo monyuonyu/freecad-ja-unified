@@ -1,0 +1,127 @@
+From 1ff501bdd8bf55d8b66ac8926cfe4fe8bcf19b78 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:28:09 +0900
+Subject: [PATCH 692/802] PartDesign: report the result box of a Boolean, not
+ the tool's (FreeCAD#33335)
+
+ViewProviderBoolean has a GeoFeatureGroupExtension, so
+ViewProviderDocumentObject::_getBoundingBox built the box of the whole
+Boolean (and of a body whose tip it is) from its sub-objects only, i.e. the
+tool bodies. Box selection then missed the body. Override _getBoundingBox to
+use the displayed scene graph when no sub-element is asked for. Adds a GUI
+test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../PartDesign/Gui/ViewProviderBoolean.cpp    | 16 +++++++++
+ src/Mod/PartDesign/Gui/ViewProviderBoolean.h  |  8 +++++
+ .../PartDesignTests/TestTaskPanelsGui.py      | 36 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  2 +-
+ 4 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderBoolean.cpp b/src/Mod/PartDesign/Gui/ViewProviderBoolean.cpp
+index 5764cbd87..0a1622fac 100644
+--- a/src/Mod/PartDesign/Gui/ViewProviderBoolean.cpp
++++ b/src/Mod/PartDesign/Gui/ViewProviderBoolean.cpp
+@@ -127,6 +127,22 @@ ViewProviderBoolean::ViewProviderBoolean()
+ 
+ ViewProviderBoolean::~ViewProviderBoolean() = default;
+ 
++Base::BoundBox3d ViewProviderBoolean::_getBoundingBox(
++    const char* subname,
++    const Base::Matrix4D* mat,
++    bool transform,
++    const Gui::View3DInventorViewer* viewer,
++    int depth
++) const
++{
++    // The group extension makes ViewProviderDocumentObject build the box of the whole object
++    // from the sub-objects only, i.e. from the tool bodies. Use the displayed result instead.
++    if (!subname || !subname[0]) {
++        return Gui::ViewProvider::_getBoundingBox(subname, mat, transform, viewer, depth);
++    }
++    return ViewProvider::_getBoundingBox(subname, mat, transform, viewer, depth);
++}
++
+ void ViewProviderBoolean::attach(App::DocumentObject* pcObject)
+ {
+     ViewProvider::attach(pcObject);
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderBoolean.h b/src/Mod/PartDesign/Gui/ViewProviderBoolean.h
+index 32c1860cb..f96716d7f 100644
+--- a/src/Mod/PartDesign/Gui/ViewProviderBoolean.h
++++ b/src/Mod/PartDesign/Gui/ViewProviderBoolean.h
+@@ -67,6 +67,14 @@ public:
+ protected:
+     void updateData(const App::Property* prop) override;
+ 
++    Base::BoundBox3d _getBoundingBox(
++        const char* subname = 0,
++        const Base::Matrix4D* mat = 0,
++        bool transform = true,
++        const Gui::View3DInventorViewer* viewer = 0,
++        int depth = 0
++    ) const override;
++
+     void attachPreview() override;
+     void updatePreview() override;
+ 
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+index b85859c2a..091ebb38b 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -221,3 +221,39 @@ class TestTransformedModeSwitchGui(unittest.TestCase):
+         self.assertEqual(featureList.count(), 1)
+         self.assertEqual(featureList.item(0).data(QtCore.Qt.UserRole), box.Name)
+         self.assertEqual(pattern.Originals, [box])
++
++
++class TestBooleanBoundingBoxGui(unittest.TestCase):
++    """A body ending in a Boolean reports the box of the result, not of the tool (issue #33335)."""
++
++    def setUp(self):
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("BooleanBoundingBox")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def testBoundingBoxCoversResult(self):
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        box.Length = box.Width = box.Height = 10
++        tool = self.doc.addObject("PartDesign::Body", "Tool")
++        toolBox = tool.newObject("PartDesign::AdditiveBox", "ToolBox")
++        toolBox.Length = toolBox.Width = toolBox.Height = 2
++        toolBox.Placement.Base = App.Vector(9, 9, 9)
++        self.doc.recompute()
++        boolean = body.newObject("PartDesign::Boolean", "Boolean")
++        boolean.setObjects([tool])
++        boolean.Type = "Fuse"
++        self.doc.recompute()
++        self.assertTrue(boolean.isValid(), boolean.State)
++        self.assertEqual(body.Tip, boolean)
++        Gui.updateGui()
++        guiDoc = Gui.getDocument(self.doc.Name)
++        for obj in (boolean, body):
++            with self.subTest(obj=obj.Name):
++                bbox = guiDoc.getObject(obj.Name).getBoundingBox()
++                self.assertAlmostEqual(bbox.XMin, 0, places=3)
++                self.assertAlmostEqual(bbox.YMin, 0, places=3)
++                self.assertAlmostEqual(bbox.ZMin, 0, places=3)
++                self.assertAlmostEqual(bbox.XMax, 11, places=3)
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index cd33e08fb..58b8eddf0 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -44,7 +44,7 @@ from PartDesignTests.TestHoleThreadClipGui import TestHoleThreadClipGui
+ from PartDesignTests.TestHoleThreadTextureGui import TestHoleThreadTextureGui
+ from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui, TestSketchGroupTooltipGui
+ from PartDesignTests.TestTaskPanelsGui import TestPadUpToLcsPlaneGui, TestDatumTransformGui
+-from PartDesignTests.TestTaskPanelsGui import TestTransformedModeSwitchGui
++from PartDesignTests.TestTaskPanelsGui import TestTransformedModeSwitchGui, TestBooleanBoundingBoxGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

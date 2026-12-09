@@ -1,0 +1,305 @@
+From 17d685f50e6c1644e5e94aa39b7514377b03e56c Mon Sep 17 00:00:00 2001
+From: Billy Huddleston <billy@ivdc.com>
+Date: Wed, 11 Nov 2026 21:10:03 -0500
+Subject: [PATCH 644/802] Part: Read shapes saved with long fixed notation
+ numbers
+
+The document writer uses fixed notation, so huge values such as the bounds of an infinite
+surface were saved with over 100 digits. OCCT 7.9 and later can't read numbers longer than 31
+characters, so those shapes failed to load. Write shapes in default notation and shorten long
+numbers when reading older files.
+
+Fixes #34373
+
+Assisted-by: Claude Opus 5.5 (claude-opus-5-5)
+---
+ src/Mod/Part/App/PropertyTopoShape.cpp |  33 +++-----
+ src/Mod/Part/App/TopoShape.cpp         |  58 +++++++++++++-
+ tests/src/Mod/Part/App/TopoShape.cpp   | 107 +++++++++++++++++++++++++
+ 3 files changed, 174 insertions(+), 24 deletions(-)
+
+diff --git a/src/Mod/Part/App/PropertyTopoShape.cpp b/src/Mod/Part/App/PropertyTopoShape.cpp
+index 96c128e64..e843fcc08 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.cpp
++++ b/src/Mod/Part/App/PropertyTopoShape.cpp
+@@ -27,7 +27,6 @@
+ #include <Bnd_Box.hxx>
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_Copy.hxx>
+-#include <BRepTools.hxx>
+ #include <BRepTools_ShapeSet.hxx>
+ #include <OSD_OpenFile.hxx>
+ #include <Standard_Failure.hxx>
+@@ -639,7 +638,6 @@ void PropertyPartShape::saveToFile(Base::Writer& writer) const
+ 
+ void PropertyPartShape::loadFromFile(Base::Reader& reader)
+ {
+-    BRep_Builder builder;
+     // create a temporary file and copy the content from the zip stream
+     Base::FileInfo fi(App::Application::getTempFileName());
+ 
+@@ -656,9 +654,13 @@ void PropertyPartShape::loadFromFile(Base::Reader& reader)
+ 
+     // Read the shape from the temp file, if the file is empty the stored shape was already empty.
+     // If it's still empty after reading the (non-empty) file there must occurred an error.
+-    TopoDS_Shape shape;
++    TopoShape shape;
+     if (ulSize > 0) {
+-        if (!BRepTools::Read(shape, static_cast<Standard_CString>(fi.filePath().c_str()), builder)) {
++        try {
++            Base::ifstream brep(fi, std::ios::in | std::ios::binary);
++            shape.importBrep(brep);
++        }
++        catch (const Base::Exception&) {
+             // Note: Do NOT throw an exception here because if the tmp. created file could
+             // not be read it's NOT an indication for an invalid input stream 'reader'.
+             // We only print an error message but continue reading the next files from the
+@@ -680,29 +682,18 @@ void PropertyPartShape::loadFromFile(Base::Reader& reader)
+ 
+     // delete the temp file
+     fi.deleteFile();
+-    setValue(shape);
++    setValue(shape.getShape());
+ }
+ 
+ void PropertyPartShape::loadFromStream(Base::Reader& reader)
+ {
+-    // Save locale before calling OCCT. TopTools_ShapeSet::Read imbues the stream
+-    // with std::locale::classic() and restores it on return, but uses a non-RAII
+-    // pattern. When exceptions propagate out (due to the exception mask below),
+-    // the locale is not restored, leaving the stream with the classic locale whose
+-    // internal data is statically allocated and must not be freed.
+-    auto savedLocale = reader.getloc();
+     try {
+-        reader.exceptions(std::istream::failbit | std::istream::badbit);
+-        BRep_Builder builder;
+-        TopoDS_Shape shape;
+-        BRepTools::Read(shape, reader, builder);
+-        setValue(shape);
++        TopoShape shape;
++        shape.importBrep(reader);
++        setValue(shape.getShape());
+     }
+-    catch (const std::exception&) {
+-        reader.imbue(savedLocale);
+-        if (!reader.eof()) {
+-            Base::Console().warning("Failed to load BRep file {}\n", reader.getFileName());
+-        }
++    catch (const Base::Exception&) {
++        Base::Console().warning("Failed to load BRep file {}\n", reader.getFileName());
+     }
+ }
+ 
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index 87d6cd599..d8264c888 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -28,7 +28,9 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdlib>
++#include <limits>
+ #include <sstream>
++#include <boost/io/ios_state.hpp>
+ #include <boost/regex.hpp>
+ 
+ #include <APIHeaderSection_MakeHeader.hxx>
+@@ -805,20 +807,70 @@ void TopoShape::importBrep(const char* FileName)
+     }
+ }
+ 
++namespace
++{
++// OCCT 7.9+ can't read numbers over 31 characters, which older saves have for huge values
++std::string shortenLongNumbers(std::string text)
++{
++    constexpr std::size_t maxLength = 31;
++    std::string result;
++    std::size_t copied = 0;
++    std::size_t start = 0;
++    for (std::size_t end = 0; end <= text.size(); ++end) {
++        if (end < text.size() && text[end] != ' ' && text[end] != '\n' && text[end] != '\r'
++            && text[end] != '\t') {
++            continue;
++        }
++        if (end - start > maxLength) {
++            std::istringstream in(text.substr(start, end - start));
++            in.imbue(std::locale::classic());
++            double value {};
++            if (in >> value && in.eof()) {
++                std::ostringstream out;
++                out.imbue(std::locale::classic());
++                out.precision(std::numeric_limits<double>::max_digits10);
++                out << value;
++                result.append(text, copied, start - copied).append(out.str());
++                copied = end;
++            }
++        }
++        start = end + 1;
++    }
++    if (copied == 0) {
++        return text;
++    }
++    return result.append(text, copied);
++}
++}  // namespace
++
+ void TopoShape::importBrep(std::istream& str, int indicator)
+ {
++    (void)indicator;
++    std::istringstream brep;
++    // OCCT doesn't restore the stream locale when it throws
++    const std::locale locale = brep.getloc();
+     try {
+-        // read brep-file
++        std::ostringstream buffer;
++        buffer << str.rdbuf();
++        std::string text = shortenLongNumbers(std::move(buffer).str());
++        if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
++            this->_Shape = TopoDS_Shape();
++            return;
++        }
++        brep.str(std::move(text));
++        // OCCT can loop forever on a broken file unless the stream throws
++        brep.exceptions(std::istream::failbit | std::istream::badbit);
+         BRep_Builder aBuilder;
+         TopoDS_Shape aShape;
+-        (void)indicator;
+-        BRepTools::Read(aShape, str, aBuilder);
++        BRepTools::Read(aShape, brep, aBuilder);
+         this->_Shape = aShape;
+     }
+     catch (Standard_Failure& e) {
++        brep.imbue(locale);
+         throw Base::CADKernelError(e.GetMessageString());
+     }
+     catch (const std::exception& e) {
++        brep.imbue(locale);
+         throw Base::CADKernelError(e.what());
+     }
+ }
+diff --git a/tests/src/Mod/Part/App/TopoShape.cpp b/tests/src/Mod/Part/App/TopoShape.cpp
+index 52c6eda17..35ff3c66d 100644
+--- a/tests/src/Mod/Part/App/TopoShape.cpp
++++ b/tests/src/Mod/Part/App/TopoShape.cpp
+@@ -1,6 +1,16 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ 
+ #include <gtest/gtest.h>
++#include <limits>
++#include <sstream>
++#include <BRep_Tool.hxx>
++#include <BRepBuilderAPI_MakeFace.hxx>
++#include <BRepTools_ShapeSet.hxx>
++#include <Geom_CylindricalSurface.hxx>
++#include <Geom_RectangularTrimmedSurface.hxx>
++#include <gp_Ax3.hxx>
++#include <Precision.hxx>
++#include <TopoDS.hxx>
+ #include "PartTestHelpers.h"
+ #include <Mod/Part/App/TopoShape.h>
+ #include "src/App/InitApplication.h"
+@@ -158,3 +168,100 @@ TEST_F(TopoShapeTest, TestGetSubshape)
+ }
+ 
+ // clang-format on
++
++namespace
++{
++// A face on a cylinder trimmed at +-Precision::Infinite(), saved as a 2e100 bound
++TopoDS_Shape makeInfiniteFace()
++{
++    Handle(Geom_CylindricalSurface) cylinder = new Geom_CylindricalSurface(gp_Ax3(), 3.0);
++    Handle(Geom_RectangularTrimmedSurface) surface = new Geom_RectangularTrimmedSurface(
++        cylinder,
++        0.5,
++        2.0,
++        -Precision::Infinite(),
++        Precision::Infinite()
++    );
++    return BRepBuilderAPI_MakeFace(surface, Precision::Confusion()).Face();
++}
++
++// The fixed notation Base::ZipWriter uses
++void setFixedNotation(std::ostream& out)
++{
++    out.precision(std::numeric_limits<double>::digits10 + 1);
++    out.setf(std::ios::fixed, std::ios::floatfield);
++}
++
++std::size_t longestToken(const std::string& text)
++{
++    std::istringstream in(text);
++    std::size_t longest = 0;
++    for (std::string token; in >> token;) {
++        longest = std::max(longest, token.size());
++    }
++    return longest;
++}
++
++double upperVBound(const Part::TopoShape& shape)
++{
++    double u1 {}, u2 {}, v1 {}, v2 {};
++    BRep_Tool::Surface(TopoDS::Face(shape.getShape()))->Bounds(u1, u2, v1, v2);
++    return v2;
++}
++}  // namespace
++
++TEST_F(TopoShapeTest, TestImportBrepWithLongNumbers)
++{
++    // Arrange: write the face the way older versions saved it
++    TopoDS_Shape face = makeInfiniteFace();
++    std::stringstream stream;
++    setFixedNotation(stream);
++    BRepTools_ShapeSet shapeSet(false);
++    shapeSet.SetFormatNb(1);
++    shapeSet.Add(face);
++    shapeSet.Write(stream);
++    shapeSet.Write(face, stream);
++    ASSERT_GT(longestToken(stream.str()), 100U);
++    Part::TopoShape shape;
++    // Act
++    shape.importBrep(stream);
++    // Assert
++    ASSERT_FALSE(shape.isNull());
++    EXPECT_DOUBLE_EQ(upperVBound(shape), Precision::Infinite());
++}
++
++TEST_F(TopoShapeTest, TestExportBrepWithoutLongNumbers)
++{
++    // Arrange
++    std::stringstream stream;
++    setFixedNotation(stream);
++    Part::TopoShape shape;
++    // Act
++    Part::TopoShape(makeInfiniteFace()).exportBrep(stream);
++    shape.importBrep(stream);
++    // Assert
++    EXPECT_LE(longestToken(stream.str()), 31U);
++    EXPECT_EQ(stream.flags() & std::ios::floatfield, std::ios::fixed);
++    ASSERT_FALSE(shape.isNull());
++    EXPECT_DOUBLE_EQ(upperVBound(shape), Precision::Infinite());
++}
++
++TEST_F(TopoShapeTest, TestImportBrepBlank)
++{
++    // Arrange
++    std::istringstream stream(" \n");
++    Part::TopoShape shape(makeInfiniteFace());
++    // Act
++    EXPECT_NO_THROW(shape.importBrep(stream));
++    // Assert
++    EXPECT_TRUE(shape.isNull());
++}
++
++TEST_F(TopoShapeTest, TestImportBrepBroken)
++{
++    // Arrange
++    std::istringstream stream("CASCADE Topology V1, (c) Matra-Datavision\nLocations 1\n1\nx\n");
++    Part::TopoShape shape;
++    // Act and Assert
++    EXPECT_THROW(shape.importBrep(stream), Base::CADKernelError);
++}
+-- 
+2.43.0
+

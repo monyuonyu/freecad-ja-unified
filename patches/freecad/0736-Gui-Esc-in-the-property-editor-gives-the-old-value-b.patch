@@ -1,0 +1,172 @@
+From 7326aa9826cd92008d4e26a72e6268bc0f0ac751 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:25:07 +0900
+Subject: [PATCH 736/802] Gui: Esc in the property editor gives the old value
+ back (FreeCAD#30992)
+
+The value editors write into the property while the value is typed, and
+PropertyEditor::closeEditor() committed the edit's transaction whatever
+the end-edit hint was, so Esc kept the typed value (only Undo removed it).
+
+On RevertModelCache (Esc) take the edit's transaction ID away before the
+editor is closed, so destroying the editor cannot commit it, and abort
+the transaction afterwards. Test: TestPropertyEditorGui (GUI).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/propertyeditor/PropertyEditor.cpp | 19 +++++-
+ src/Mod/Test/CMakeLists.txt               |  1 +
+ src/Mod/Test/InitGui.py                   |  1 +
+ src/Mod/Test/TestPropertyEditorGui.py     | 82 +++++++++++++++++++++++
+ 4 files changed, 102 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Test/TestPropertyEditorGui.py
+
+diff --git a/src/Gui/propertyeditor/PropertyEditor.cpp b/src/Gui/propertyeditor/PropertyEditor.cpp
+index 2874eaa5d..79e494e2b 100644
+--- a/src/Gui/propertyeditor/PropertyEditor.cpp
++++ b/src/Gui/propertyeditor/PropertyEditor.cpp
+@@ -540,13 +540,30 @@ void PropertyEditor::closeEditor(QWidget* editor, QAbstractItemDelegate::EndEdit
+         return;
+     }
+ 
+-    closeTransaction();
++    // Esc: the editors write the value into the property while it is typed, so take the
++    // edit's transaction away (destroying the editor must not commit it) and abort it once
++    // the editor is closed, to give the property its old value back (#30992)
++    int revertID = 0;
++    if (hint == QAbstractItemDelegate::RevertModelCache) {
++        revertID = transactionID;
++        transactionID = 0;
++    }
++    else {
++        closeTransaction();
++    }
+ 
+     // If we are not removing rows, then QTreeView::closeEditor() does nothing
+     // because we are using persistent editor, so we have to call our own
+     // version of closeEditor()
+     this->closeEditor();
+ 
++    if (revertID != 0) {
++        App::Document* doc = App::GetApplication().getActiveDocument();
++        if (doc && doc->getBookedTransactionID() == revertID) {
++            doc->abortTransaction();
++        }
++    }
++
+     QModelIndex indexSaved = currentIndex();
+ 
+     if (indexSaved.column() == 0) {
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index 9c505771d..2448955cb 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -54,6 +54,7 @@ SET(Test_SRCS
+     TestUserEditModeGui.py
+     TestPlacementResetGui.py
+     TestLinkImportVisibilityGui.py
++    TestPropertyEditorGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index 21cccbc84..6463a3621 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -119,4 +119,5 @@ FreeCAD.__unit_test__ += [
+     "TestUserEditModeGui",
+     "TestPlacementResetGui",
+     "TestLinkImportVisibilityGui",
++    "TestPropertyEditorGui",
+ ]
+diff --git a/src/Mod/Test/TestPropertyEditorGui.py b/src/Mod/Test/TestPropertyEditorGui.py
+new file mode 100644
+index 000000000..bc2f8b8ab
+--- /dev/null
++++ b/src/Mod/Test/TestPropertyEditorGui.py
+@@ -0,0 +1,82 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The property editor of the Data tab."""
++
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++    from PySide import QtCore, QtWidgets
++
++    try:
++        from PySide6 import QtTest
++    except ImportError:
++        from PySide2 import QtTest
++
++
++def propertyIndex(model, name, parent=None):
++    parent = parent or QtCore.QModelIndex()
++    for row in range(model.rowCount(parent)):
++        label = model.index(row, 0, parent)
++        if model.data(label, QtCore.Qt.DisplayRole) == name:
++            return model.index(row, 1, parent)
++        index = propertyIndex(model, name, label)
++        if index.isValid():
++            return index
++    return QtCore.QModelIndex()
++
++
++@unittest.skipUnless(App.GuiUp, "Requires the property view")
++class TestPropertyEditorGui(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("PropertyEditorGui")
++        self.doc.UndoMode = 1
++        self.variables = self.doc.addObject("App::VarSet", "Variables")
++        self.variables.addProperty("App::PropertyLength", "Length", "Variables")
++        self.variables.Length = 20
++        self.doc.recompute()
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        App.closeDocument(self.doc.Name)
++        Gui.updateGui()
++
++    def dataTree(self, name):
++        """The property editor of the Data tab once it shows the property `name`"""
++        for _ in range(40):
++            Gui.updateGui()
++            for tree in Gui.getMainWindow().findChildren(QtWidgets.QTreeView, "propertyEditorData"):
++                if tree.isVisible() and propertyIndex(tree.model(), name).isValid():
++                    return tree
++            QtTest.QTest.qWait(50)
++        self.fail("The property view did not show " + name)
++
++    def testEscapeRestoresTheValue(self):
++        # the editor writes the value into the property while it is typed: Esc gave no way back
++        # but Undo (FreeCAD#30992)
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.variables)
++        tree = self.dataTree("Length")
++        tree.expandAll()
++        index = propertyIndex(tree.model(), "Length")
++        tree.setCurrentIndex(index)
++        undos = self.doc.UndoCount
++        tree.activated.emit(index)  # as a click or Enter does: opens the edit's transaction
++        Gui.updateGui()
++        spins = [w for w in tree.findChildren(QtWidgets.QAbstractSpinBox) if w.isVisible()]
++        self.assertEqual(len(spins), 1)
++        spin = spins[0]
++        edit = spin.findChild(QtWidgets.QLineEdit)
++        spin.setFocus()
++        edit.setText("55")
++        Gui.updateGui()
++        self.assertAlmostEqual(self.variables.Length.Value, 55)  # what the editor does
++        QtTest.QTest.keyClick(edit, QtCore.Qt.Key_Escape)
++        Gui.updateGui()
++        self.assertAlmostEqual(self.variables.Length.Value, 20)
++        self.assertEqual(self.doc.UndoCount, undos)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

@@ -1,0 +1,141 @@
+From 067d43fa495fa91ec4efd4b894d87af6c90b0469 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:42:55 +0900
+Subject: [PATCH 773/802] TechDraw: apply the orientation to 2-point center
+ lines (FreeCAD#13081)
+
+calcEndPoints2Points applied the Vertical/Horizontal orientation to the
+two input points, but then built the center line end points from the
+direction and midpoint computed before, so the result was always the
+aligned perpendicular bisector. Build the bisector end points first and
+apply the orientation (and its inhibit checks) to them, as
+calcEndPoints2Lines does; the aligned mode is unchanged.
+Test: DrawViewPartTest.testCenterLine2PointsOrientation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/CenterLine.cpp         | 41 ++++++++++++---------
+ src/Mod/TechDraw/TDTest/DrawViewPartTest.py | 35 ++++++++++++++++++
+ 2 files changed, 58 insertions(+), 18 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/CenterLine.cpp b/src/Mod/TechDraw/App/CenterLine.cpp
+index 5c7a384f5..ac47d840c 100644
+--- a/src/Mod/TechDraw/App/CenterLine.cpp
++++ b/src/Mod/TechDraw/App/CenterLine.cpp
+@@ -733,44 +733,49 @@ std::pair<Base::Vector3d, Base::Vector3d> CenterLine::calcEndPoints2Points(const
+     Base::Vector3d mid = (v1 + v2) / 2.0;
+     Base::Vector3d dir = v2 - v1;
+ 
++    // the center line between two points is their perpendicular bisector
++    double length = dir.Length();
++    dir.Normalize();
++    Base::Vector3d clDir(dir.y, -dir.x, dir.z);
++
++    Base::Vector3d p1 = mid + clDir * (length / 2.0);
++    Base::Vector3d p2 = mid - clDir * (length / 2.0);
++
+     // if the proposed end points prevent the creation of a vertical or horizontal centerline, we need
+     // to prevent the "orientation" code below from creating identical endpoints.  This would create a
+     // zero length edge and cause problems later.
+ 
+     bool inhibitVertical = false;
+     bool inhibitHorizontal = false;
+-    if (DU::fpCompare(v1.y, v2.y, EWTOLERANCE)) {
+-        // proposed end points are aligned horizontally, can not draw horizontal CL
+-        inhibitHorizontal = true;
+-    }
+-    if (DU::fpCompare(v1.x, v2.x, EWTOLERANCE)) {
+-        // proposed end points are aligned vertically, can not draw vertical CL
++    if (DU::fpCompare(p1.y, p2.y, EWTOLERANCE)) {
++        // proposed end points are aligned horizontally, can not draw vertical CL
+         inhibitVertical = true;
+     }
++    if (DU::fpCompare(p1.x, p2.x, EWTOLERANCE)) {
++        // proposed end points are aligned vertically, can not draw horizontal CL
++        inhibitHorizontal = true;
++    }
+ 
+-    //orientation
++    //orientation (applied to the end points of the center line, #13081)
+     if (partFeat->Rotation.getValue() == 0.0) {
+         // if the view is rotated, then horizontal and vertical lose their meaning
+         if (mode == Mode::VERTICAL  && !inhibitVertical) {
+             //Vertical
+-            v1.x = mid.x;
+-            v2.x = mid.x;
++            p1.x = mid.x;
++            p2.x = mid.x;
++            clDir = p1 - p2;
++            clDir.Normalize();
+         } else if (mode == Mode::HORIZONTAL && !inhibitHorizontal) {
+             //Horizontal
+-            v1.y = mid.y;
+-            v2.y = mid.y;
++            p1.y = mid.y;
++            p2.y = mid.y;
++            clDir = p1 - p2;
++            clDir.Normalize();
+         } else if (mode == Mode::ALIGNED) {    //Aligned
+             // no op
+         }
+     }
+ 
+-    double length = dir.Length();
+-    dir.Normalize();
+-    Base::Vector3d clDir(dir.y, -dir.x, dir.z);
+-
+-    Base::Vector3d p1 = mid + clDir * (length / 2.0);
+-    Base::Vector3d p2 = mid - clDir * (length / 2.0);
+-
+     if (flip) {                   //is flip relevant to 2 point???
+         Base::Vector3d temp = p1;
+         p1 = p2;
+diff --git a/src/Mod/TechDraw/TDTest/DrawViewPartTest.py b/src/Mod/TechDraw/TDTest/DrawViewPartTest.py
+index 102d7281a..d87610165 100644
+--- a/src/Mod/TechDraw/TDTest/DrawViewPartTest.py
++++ b/src/Mod/TechDraw/TDTest/DrawViewPartTest.py
+@@ -50,6 +50,41 @@ class DrawViewPartTest(unittest.TestCase):
+         self.assertEqual(len(edges), 4, "DrawViewPart has wrong number of edges")
+         self.assertTrue("Up-to-date" in view.State, "DrawViewPart is not Up-to-date")
+ 
++    def testCenterLine2PointsOrientation(self):
++        """A center line between 2 points follows the chosen orientation (FreeCAD#13081)"""
++        view = self.view
++        verts = []
++        for i in range(0, 50):
++            try:
++                verts.append(("Vertex%d" % i, view.getVertexByIndex(i).Point))
++            except Exception:
++                break
++        a = verts[0]
++        b = next(
++            x
++            for x in verts[1:]
++            if abs(x[1].x - a[1].x) > 1e-3 and abs(x[1].y - a[1].y) > 1e-3
++        )
++        for mode in (0, 1):  # VERTICAL, HORIZONTAL
++            tag = view.makeCenterLine([a[0], b[0]], mode)
++            FreeCAD.ActiveDocument.recompute()
++            edges = []
++            for k in range(0, 500):
++                try:
++                    edges.append(view.getEdgeByIndex(k))
++                except Exception:
++                    break
++            edge = edges[-1]  # the center line is the last edge
++            p0, p1 = edge.Vertexes[0].Point, edge.Vertexes[-1].Point
++            if mode == 0:
++                self.assertAlmostEqual(p0.x, p1.x, places=6)
++                self.assertGreater(abs(p1.y - p0.y), 1e-3)
++            else:
++                self.assertAlmostEqual(p0.y, p1.y, places=6)
++                self.assertGreater(abs(p1.x - p0.x), 1e-3)
++            view.removeCenterLine(tag)
++            FreeCAD.ActiveDocument.recompute()
++
+     def testDecorateCosmeticLine(self):
+         """Decorates a cosmetic edge and checks its format."""
+         view = self.view
+-- 
+2.43.0
+

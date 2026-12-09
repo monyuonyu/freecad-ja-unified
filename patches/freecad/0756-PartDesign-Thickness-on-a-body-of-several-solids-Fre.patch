@@ -1,0 +1,100 @@
+From f7d4c2397b8441c9f35a689dacc77d421184a19f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:25:50 +0900
+Subject: [PATCH 756/802] PartDesign: Thickness on a body of several solids
+ (FreeCAD#21937)
+
+Thickness::execute() loops over the solids of the base, but for a solid
+without selected faces it passed the whole compound with an empty face list
+to makeElementThickSolid(), which failed with "Null input shape" unless faces
+of every solid were selected. Keep solids without selected faces unchanged and
+only thicken the ones whose faces are selected.
+
+Test: TestThickness.testThicknessOnOneOfTwoSolids
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/FeatureThickness.cpp   | 18 +++++-------
+ .../PartDesignTests/TestThickness.py          | 29 +++++++++++++++++++
+ 2 files changed, 36 insertions(+), 11 deletions(-)
+
+diff --git a/src/Mod/PartDesign/App/FeatureThickness.cpp b/src/Mod/PartDesign/App/FeatureThickness.cpp
+index 2ebbc1741..cd7a8e16d 100644
+--- a/src/Mod/PartDesign/App/FeatureThickness.cpp
++++ b/src/Mod/PartDesign/App/FeatureThickness.cpp
+@@ -219,15 +219,13 @@ App::DocumentObjectExecReturn* Thickness::execute()
+     if (fabs(thickness) > 2 * tol) {
+         auto mapIterator = closeFaces.begin();
+         for (auto loopIndex = 1; loopIndex <= count; ++loopIndex) {
+-            std::vector<TopoShape> dummy;
+-            const auto* faces = &dummy;
+-            TopoShape solid = TopShape;
+-            // expect the sub element indexes in the map to be in order and matching our loop index,
+-            // and effectively ignore them if they are not.
+-            if (mapIterator != closeFaces.end() && loopIndex >= mapIterator->first) {
+-                faces = &mapIterator->second;
+-                solid = TopShape.getSubTopoShape(TopAbs_SOLID, mapIterator->first);
++            // the map is ordered by solid index; a solid without selected faces is kept as it is
++            if (mapIterator == closeFaces.end() || loopIndex != mapIterator->first) {
++                shapes.push_back(TopShape.getSubTopoShape(TopAbs_SOLID, loopIndex));
++                continue;
+             }
++            const auto* faces = &mapIterator->second;
++            TopoShape solid = TopShape.getSubTopoShape(TopAbs_SOLID, mapIterator->first);
+             TopoShape res(0);
+             try {
+                 const auto joinType = static_cast<Part::JoinType>(join);
+@@ -259,9 +257,7 @@ App::DocumentObjectExecReturn* Thickness::execute()
+                 FC_ERR("Exception on making thick solid: " << e.GetMessageString());
+                 return new App::DocumentObjectExecReturn("Failed to make thick solid");
+             }
+-            if (mapIterator != closeFaces.end()) {
+-                ++mapIterator;
+-            }
++            ++mapIterator;
+         }
+     }
+ 
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestThickness.py b/src/Mod/PartDesign/PartDesignTests/TestThickness.py
+index 4ff36d9e4..1d4b0e998 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestThickness.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestThickness.py
+@@ -243,6 +243,35 @@ class TestThickness(unittest.TestCase):
+         self.assertTrue(thickness.Shape.isValid())
+         self.assertEqual(len(thickness.Shape.Solids), 1)
+ 
++    def testThicknessOnOneOfTwoSolids(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/21937
++        # A body of two separate solids: faces selected on only one of them must not make
++        # the thickness fail on the other one.
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        body.AllowCompound = True
++        for name, x in (("Box", 0.0), ("Box001", 20.0)):
++            box = self.Doc.addObject("PartDesign::AdditiveBox", name)
++            box.Placement.Base = FreeCAD.Vector(x, 0, 0)
++            body.addObject(box)
++        self.Doc.recompute()
++        base = body.Tip
++        self.assertEqual(len(base.Shape.Solids), 2)
++        top = next(
++            index
++            for index, face in enumerate(base.Shape.Faces, 1)
++            if abs(face.CenterOfMass.z - 10.0) < 1e-7 and face.CenterOfMass.x > 20.0
++        )
++        thickness = self.Doc.addObject("PartDesign::Thickness", "Thickness")
++        thickness.Base = (base, ["Face" + str(top)])
++        thickness.Value = 1.0
++        body.addObject(thickness)
++        self.Doc.recompute()
++        self.assertTrue(thickness.isValid(), thickness.getStatusString())
++        self.assertEqual(len(thickness.Shape.Solids), 2)
++        # the first box is kept, the second one is hollowed
++        self.assertLess(thickness.Shape.Volume, 2000.0 - 1.0)
++        self.assertGreater(thickness.Shape.Volume, 1000.0)
++
+     def tearDown(self):
+         FreeCAD.closeDocument("PartDesignTestThickness")
+ 
+-- 
+2.43.0
+

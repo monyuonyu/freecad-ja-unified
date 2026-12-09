@@ -1,0 +1,154 @@
+From 073d699af574fcf0207fa73425d92466621d081f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:20:45 +0900
+Subject: [PATCH 687/802] PartDesign: Delete key in dress-up reference list
+ removes the reference (FreeCAD#29180)
+
+The Delete shortcut override was only handled by the task box, while the
+focused reference list's event filter only looked at the arrow keys, so the
+panel's "Remove" action (a window-wide shortcut) competed with Std_Delete and
+the key either did nothing or deleted the selected body. Handle the Delete
+ShortcutOverride/KeyPress in the list's event filter and trigger the remove
+action, and limit the action's shortcut to the list. Adds a GUI test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/CMakeLists.txt             |  1 +
+ .../PartDesign/Gui/TaskDressUpParameters.cpp  | 17 +++++
+ .../PartDesignTests/TestTaskPanelsGui.py      | 64 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  1 +
+ 4 files changed, 83 insertions(+)
+ create mode 100644 src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+
+diff --git a/src/Mod/PartDesign/CMakeLists.txt b/src/Mod/PartDesign/CMakeLists.txt
+index a667eb31e..09737b5e0 100644
+--- a/src/Mod/PartDesign/CMakeLists.txt
++++ b/src/Mod/PartDesign/CMakeLists.txt
+@@ -73,6 +73,7 @@ if(BUILD_GUI)
+         PartDesignTests/TestSuppressed.py
+         PartDesignTests/TestHoleThreadClipGui.py
+         PartDesignTests/TestHoleThreadTextureGui.py
++        PartDesignTests/TestTaskPanelsGui.py
+     )
+ endif(BUILD_GUI)
+ 
+diff --git a/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp b/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp
+index 0f7504d94..974b79f3a 100644
+--- a/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp
+@@ -340,6 +340,9 @@ void TaskDressUpParameters::createDeleteAction(QListWidget* parentList)
+ 
+     deleteAction = new QAction(tr("Remove"), this);
+     deleteAction->setShortcut(Gui::QtTools::deleteKeySequence());
++    // only active while the reference list (or its children) has the focus, so that it does not
++    // compete with the global Std_Delete shortcut
++    deleteAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+ 
+     // display shortcut behind the context menu entry
+     deleteAction->setShortcutVisibleInContextMenu(true);
+@@ -367,6 +370,20 @@ bool TaskDressUpParameters::event(QEvent* event)
+ 
+ bool TaskDressUpParameters::eventFilter(QObject* watched, QEvent* event)
+ {
++    // The reference list has the focus when the user presses Delete: handle the key here so it
++    // removes the selected reference instead of reaching Std_Delete (which deletes the body)
++    if (deleteAction && qobject_cast<QListWidget*>(watched)
++        && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
++        auto* keyEvent = static_cast<QKeyEvent*>(event);  // NOLINT
++        if (Gui::QtTools::matches(keyEvent, deleteAction->shortcut())) {
++            keyEvent->accept();
++            if (event->type() == QEvent::KeyPress && deleteAction->isEnabled()) {
++                deleteAction->trigger();
++            }
++            return true;
++        }
++    }
++
+     if (event->type() == QEvent::KeyPress) {
+         auto* listWidget = qobject_cast<QListWidget*>(watched);
+         auto* keyEvent = static_cast<QKeyEvent*>(event);  // NOLINT
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+new file mode 100644
+index 000000000..a3049c375
+--- /dev/null
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Regression coverage for PartDesign task panels."""
++
++import unittest
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++
++def processEvents(ms=200):
++    loop = QtCore.QEventLoop()
++    QtCore.QTimer.singleShot(ms, loop.quit)
++    loop.exec_()
++
++
++class TestDressUpDeleteKeyGui(unittest.TestCase):
++    """The Delete key in a dress-up reference list removes the reference (issue #29180)."""
++
++    def setUp(self):
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("DressUpDeleteKey")
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        if Gui.getDocument(self.doc.Name).getInEdit():
++            Gui.getDocument(self.doc.Name).resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    def testDeleteKeyRemovesReference(self):
++        from PySide6.QtTest import QTest
++
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        self.doc.recompute()
++        chamfer = body.newObject("PartDesign::Chamfer", "Chamfer")
++        chamfer.Base = (box, ["Edge1", "Edge2"])
++        chamfer.Size = 1
++        self.doc.recompute()
++        mw = Gui.getMainWindow()
++        mw.activateWindow()
++        if mw.windowHandle():
++            mw.windowHandle().requestActivate()
++            QTest.qWaitForWindowActive(mw.windowHandle(), 3000)
++        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(chamfer.Name))
++        processEvents(500)
++        lists = [
++            w for w in mw.findChildren(QtWidgets.QListWidget) if w.isVisible() and w.count() == 2
++        ]
++        self.assertEqual(len(lists), 1)
++        listWidget = lists[0]
++        listWidget.setFocus()
++        listWidget.setCurrentRow(0)
++        # an edge of the body is selected in the 3D view, as after picking it
++        Gui.Selection.addSelection(self.doc.Name, "Body", "Chamfer.Edge1")
++        processEvents()
++        QTest.keyClick(listWidget, QtCore.Qt.Key_Delete)
++        processEvents(500)
++        names = [obj.Name for obj in self.doc.Objects]
++        self.assertIn("Body", names)
++        self.assertIn("Chamfer", names)
++        self.assertEqual(listWidget.count(), 1)
++        self.assertEqual(len(chamfer.Base[1]), 1)
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index fac3ffe87..4381698f2 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -42,6 +42,7 @@ from PartDesignTests.TestSuppressed import TestSuppressedStrikethrough
+ from PartDesignTests.TestLoftSelectionGui import TestLoftSelectionGui
+ from PartDesignTests.TestHoleThreadClipGui import TestHoleThreadClipGui
+ from PartDesignTests.TestHoleThreadTextureGui import TestHoleThreadTextureGui
++from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

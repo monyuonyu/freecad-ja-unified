@@ -1,0 +1,137 @@
+From 127d155327c271bc2a5b20378980357bf5bfb525 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:34:28 +0900
+Subject: [PATCH 696/802] PartDesign: open chamfer/fillet panels with a broken
+ edge reference (FreeCAD#34086)
+
+With UseAllEdges the chamfer/fillet ignores its Base references and stays
+valid, but the task panels placed their gizmos with getContinuousEdges(),
+which throws "Invalid edge link" for a stale reference, so the dialog could
+not be created and the feature could not be edited. Hide the gizmos when
+the edges cannot be resolved. Adds a GUI test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../PartDesign/Gui/TaskChamferParameters.cpp  | 11 ++++-
+ .../PartDesign/Gui/TaskFilletParameters.cpp   | 11 ++++-
+ .../PartDesignTests/TestTaskPanelsGui.py      | 49 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  2 +-
+ 4 files changed, 70 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp b/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp
+index a1cb76b11..7c8ccc01a 100644
+--- a/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp
+@@ -414,7 +414,16 @@ void TaskChamferParameters::setGizmoPositions()
+     }
+ 
+     PartDesign::TopoShape baseShape = chamfer->getBaseTopoShape(true);
+-    auto shapes = chamfer->getContinuousEdges(baseShape);
++    std::vector<Part::TopoShape> shapes;
++    try {
++        shapes = chamfer->getContinuousEdges(baseShape);
++    }
++    catch (const Base::Exception&) {
++        // e.g. a broken edge reference while UseAllEdges is on: the chamfer is valid, the
++        // gizmo just has no edge to sit on
++        gizmoContainer->visible = false;
++        return;
++    }
+ 
+     if (shapes.size() == 0) {
+         gizmoContainer->visible = false;
+diff --git a/src/Mod/PartDesign/Gui/TaskFilletParameters.cpp b/src/Mod/PartDesign/Gui/TaskFilletParameters.cpp
+index b70dd1d13..6b840b0b0 100644
+--- a/src/Mod/PartDesign/Gui/TaskFilletParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskFilletParameters.cpp
+@@ -237,7 +237,16 @@ void TaskFilletParameters::setGizmoPositions()
+         return;
+     }
+     Part::TopoShape baseShape = fillet->getBaseTopoShape(true);
+-    std::vector<Part::TopoShape> shapes = fillet->getContinuousEdges(baseShape);
++    std::vector<Part::TopoShape> shapes;
++    try {
++        shapes = fillet->getContinuousEdges(baseShape);
++    }
++    catch (const Base::Exception&) {
++        // e.g. a broken edge reference while UseAllEdges is on: the fillet is valid, the
++        // gizmo just has no edge to sit on
++        gizmoContainer->visible = false;
++        return;
++    }
+ 
+     if (shapes.size() == 0) {
+         gizmoContainer->visible = false;
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+index 684ad2c79..a8ff63a9a 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -297,3 +297,52 @@ class TestPadShapeFaceButtonGui(unittest.TestCase):
+                 button.setChecked(False)
+                 processEvents()
+                 self.assertEqual(button.text(), label)
++
++
++class TestDressUpBrokenReferenceGui(unittest.TestCase):
++    """A chamfer/fillet using all edges opens its panel with a broken edge reference (#34086)."""
++
++    def setUp(self):
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("DressUpBrokenReference")
++        self.preferences = App.ParamGet("User parameter:BaseApp/Preferences/Gui/Gizmos")
++        self.hadEnabled = "EnableGizmos" in self.preferences.GetBools()
++        self.oldEnabled = self.preferences.GetBool("EnableGizmos", True)
++        self.preferences.SetBool("EnableGizmos", True)
++
++    def tearDown(self):
++        if self.hadEnabled:
++            self.preferences.SetBool("EnableGizmos", self.oldEnabled)
++        else:
++            self.preferences.RemBool("EnableGizmos")
++        if Gui.getDocument(self.doc.Name).getInEdit():
++            Gui.getDocument(self.doc.Name).resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    def testEditWithBrokenReference(self):
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        self.doc.recompute()
++        for kind, size in (("Chamfer", "Size"), ("Fillet", "Radius")):
++            with self.subTest(feature=kind):
++                feature = body.newObject("PartDesign::" + kind, kind)
++                feature.Base = (box, ["Edge33"])
++                feature.UseAllEdges = True
++                setattr(feature, size, 0.5)
++                self.doc.recompute()
++                self.assertTrue(feature.isValid(), feature.State)
++                try:
++                    self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(feature.Name))
++                    processEvents()
++                    self.assertTrue(Gui.Control.activeDialog())
++                finally:
++                    if Gui.getDocument(self.doc.Name).getInEdit():
++                        Gui.getDocument(self.doc.Name).resetEdit()
++                    if Gui.Control.activeDialog():
++                        Gui.Control.closeDialog()
++                    processEvents()
++                body.removeObject(feature)
++                self.doc.removeObject(feature.Name)
++                self.doc.recompute()
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 590d62b2d..465b59047 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -45,7 +45,7 @@ from PartDesignTests.TestHoleThreadTextureGui import TestHoleThreadTextureGui
+ from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui, TestSketchGroupTooltipGui
+ from PartDesignTests.TestTaskPanelsGui import TestPadUpToLcsPlaneGui, TestDatumTransformGui
+ from PartDesignTests.TestTaskPanelsGui import TestTransformedModeSwitchGui, TestBooleanBoundingBoxGui
+-from PartDesignTests.TestTaskPanelsGui import TestPadShapeFaceButtonGui
++from PartDesignTests.TestTaskPanelsGui import TestPadShapeFaceButtonGui, TestDressUpBrokenReferenceGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

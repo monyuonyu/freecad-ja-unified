@@ -1,0 +1,159 @@
+From 7fea68e36b35b2f41ffaaf6be6ce5310f7178015 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:25:52 +0900
+Subject: [PATCH 689/802] PartDesign: keep an "Up to face" plane of a
+ coordinate system in the Pad/Pocket panel (FreeCAD#30373)
+
+The extrude task panel only displayed "Up to face" references that are a
+datum or a FaceN sub-element, so a plane nested in a local coordinate system
+(LCS + "XY_Plane001", as onAddSelection stores it) was cleared when the panel
+opened, and a newly picked plane was written back with the selection message
+names instead of the resolved reference. Use the existing
+updateReferenceName() helper to show the reference and store what
+onAddSelection() resolved. Adds a GUI test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../PartDesign/Gui/TaskExtrudeParameters.cpp  | 48 +++++++------------
+ .../PartDesignTests/TestTaskPanelsGui.py      | 42 ++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  1 +
+ 3 files changed, 61 insertions(+), 30 deletions(-)
+
+diff --git a/src/Mod/PartDesign/Gui/TaskExtrudeParameters.cpp b/src/Mod/PartDesign/Gui/TaskExtrudeParameters.cpp
+index 107184e5d..928382561 100644
+--- a/src/Mod/PartDesign/Gui/TaskExtrudeParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskExtrudeParameters.cpp
+@@ -163,34 +163,9 @@ void TaskExtrudeParameters::setupSideDialog(SideController& side)
+     side.taperEdit->bind(*side.TaperAngle);
+ 
+     // --- Handle "Up to face" label logic ---
+-    App::DocumentObject* faceObj = side.UpToFace->getValue();
+-    std::vector<std::string> subStrings = side.UpToFace->getSubValues();
+-    std::string upToFaceName;
+-    int faceId = -1;
+-    if (faceObj && !subStrings.empty()) {
+-        upToFaceName = subStrings.front();
+-        if (upToFaceName.rfind("Face", 0) == 0) {  // starts_with
+-            faceId = std::atoi(&upToFaceName[4]);
+-        }
+-    }
+-
+-    if (faceObj && PartDesign::Feature::isDatum(faceObj)) {
+-        side.lineFaceName->setText(QString::fromUtf8(faceObj->Label.getValue()));
+-        side.lineFaceName->setProperty("FeatureName", QByteArray(faceObj->getNameInDocument()));
+-    }
+-    else if (faceObj && faceId >= 0) {
+-        side.lineFaceName->setText(QStringLiteral("%1:%2%3").arg(
+-            QString::fromUtf8(faceObj->Label.getValue()),
+-            tr("Face"),
+-            QString::number(faceId)
+-        ));
+-        side.lineFaceName->setProperty("FeatureName", QByteArray(faceObj->getNameInDocument()));
+-    }
+-    else {
+-        side.lineFaceName->clear();
+-        side.lineFaceName->setProperty("FeatureName", QVariant());
+-    }
+-    side.lineFaceName->setProperty("FaceName", QByteArray(upToFaceName.c_str()));
++    // Keeps the object and its sub-name, also a plane nested in a coordinate system
++    // (LCS:XY_Plane001), so that accepting the dialog writes the reference back unchanged
++    updateReferenceName(side.lineFaceName, *side.UpToFace, tr("No face selected"));
+ 
+     // --- Update shape-related UI ---
+     updateShapeName(side.lineShapeName, *side.UpToShape);
+@@ -595,8 +570,18 @@ void PartDesignGui::TaskExtrudeParameters::selectedFace(
+         QSignalBlocker block(side.lineFaceName);
+ 
+         side.lineFaceName->setText(refText);
+-        side.lineFaceName->setProperty("FeatureName", QByteArray(msg.pObjectName));
+-        side.lineFaceName->setProperty("FaceName", QByteArray(msg.pSubName));
++        // store the reference as onAddSelection() resolved it (e.g. a plane of a coordinate
++        // system becomes the coordinate system and the plane name)
++        App::DocumentObject* faceObj = side.UpToFace->getValue();
++        const auto subValues = side.UpToFace->getSubValues();
++        side.lineFaceName->setProperty(
++            "FeatureName",
++            QByteArray(faceObj ? faceObj->getNameInDocument() : msg.pObjectName)
++        );
++        side.lineFaceName->setProperty(
++            "FaceName",
++            QByteArray(subValues.empty() ? "" : subValues.front().c_str())
++        );
+ 
+         // Turn off reference selection mode
+         side.buttonFace->setChecked(false);
+@@ -1242,6 +1227,9 @@ void TaskExtrudeParameters::translateFaceName(QLineEdit* lineEdit)
+         if (ok) {
+             lineEdit->setText(QStringLiteral("%1:%2%3").arg(parts[0], tr("Face")).arg(faceId));
+         }
++        else if (!upToFace.isEmpty()) {
++            lineEdit->setText(QStringLiteral("%1:%2").arg(parts[0], QString::fromUtf8(upToFace)));
++        }
+         else {
+             lineEdit->setText(parts[0]);
+         }
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+index 0f0d5faed..b8f6cb7a3 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -105,3 +105,45 @@ class TestSketchGroupTooltipGui(unittest.TestCase):
+         self.assertEqual(group.toolTip(), tooltip)
+         self.assertEqual(group.toolTip().count(tooltip), 1)
+         self.assertEqual(group.icon().cacheKey(), icon)
++
++
++class TestPadUpToLcsPlaneGui(unittest.TestCase):
++    """The Pad panel keeps an "Up to face" plane of a coordinate system (issue #30373)."""
++
++    def setUp(self):
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("PadUpToLcsPlane")
++
++    def tearDown(self):
++        if Gui.getDocument(self.doc.Name).getInEdit():
++            Gui.getDocument(self.doc.Name).resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    def testAcceptKeepsNestedPlane(self):
++        import Part
++
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        sketch = body.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 2))
++        lcs = body.newObject("Part::LocalCoordinateSystem", "LCS")
++        lcs.Placement.Base = App.Vector(0, 0, 10)
++        self.doc.recompute()
++        plane = [f for f in lcs.OriginFeatures if f.Role == "XY_Plane"][0]
++        pad = body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = sketch
++        pad.Type = "UpToFace"
++        pad.UpToFace = (lcs, [plane.Name])
++        self.doc.recompute()
++        self.assertTrue(pad.isValid(), pad.State)
++        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(pad.Name))
++        processEvents()
++        Gui.Control.activeTaskDialog().accept()
++        processEvents()
++        self.doc.recompute()
++        self.assertIsNotNone(pad.UpToFace)
++        self.assertEqual(pad.UpToFace[0].Name, lcs.Name)
++        self.assertEqual(pad.UpToFace[1], [plane.Name])
++        self.assertTrue(pad.isValid(), pad.State)
++        self.assertAlmostEqual(pad.Shape.BoundBox.ZMax, 10)
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index d5ed5a2de..283e5b5e5 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -43,6 +43,7 @@ from PartDesignTests.TestLoftSelectionGui import TestLoftSelectionGui
+ from PartDesignTests.TestHoleThreadClipGui import TestHoleThreadClipGui
+ from PartDesignTests.TestHoleThreadTextureGui import TestHoleThreadTextureGui
+ from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui, TestSketchGroupTooltipGui
++from PartDesignTests.TestTaskPanelsGui import TestPadUpToLcsPlaneGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

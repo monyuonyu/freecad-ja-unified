@@ -1,0 +1,190 @@
+From eacf6eae828ee51e169427d531cd8dfb026ff7cf Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Fri, 30 Oct 2026 17:11:25 +0100
+Subject: [PATCH 665/802] PartDesign: fix cosmetic thread clipping of reversed
+ holes
+
+The end clipper of the hole thread texture compared ThreadDepthType with
+"Hole depth" while the enumeration value is "Hole Depth", so the clipper
+was always on. Its plane was also placed from the profile placement and
+the profile normal only: for a reversed hole, or a hole whose profile is
+an edge of another feature (placement at the origin), the plane ended up
+on the wrong side and clipped the whole thread, so it was not displayed.
+
+Turn the clipper off for "Hole Depth", follow the drilling direction
+(Reversed), and start from the hole location instead of the profile
+placement when it is known.
+
+Fixes https://github.com/FreeCAD/FreeCAD/issues/33321
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/CMakeLists.txt             |  1 +
+ src/Mod/PartDesign/Gui/ViewProviderHole.cpp   | 23 +++--
+ .../PartDesignTests/TestHoleThreadClipGui.py  | 86 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  1 +
+ 4 files changed, 106 insertions(+), 5 deletions(-)
+ create mode 100644 src/Mod/PartDesign/PartDesignTests/TestHoleThreadClipGui.py
+
+diff --git a/src/Mod/PartDesign/CMakeLists.txt b/src/Mod/PartDesign/CMakeLists.txt
+index 7f09ebd86..0e3244b1a 100644
+--- a/src/Mod/PartDesign/CMakeLists.txt
++++ b/src/Mod/PartDesign/CMakeLists.txt
+@@ -71,6 +71,7 @@ if(BUILD_GUI)
+         PartDesignTests/TestLoftSelectionGui.py
+         PartDesignTests/TestMaterial.py
+         PartDesignTests/TestSuppressed.py
++        PartDesignTests/TestHoleThreadClipGui.py
+     )
+ endif(BUILD_GUI)
+ 
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderHole.cpp b/src/Mod/PartDesign/Gui/ViewProviderHole.cpp
+index 614dd3d39..73be9f6a1 100644
+--- a/src/Mod/PartDesign/Gui/ViewProviderHole.cpp
++++ b/src/Mod/PartDesign/Gui/ViewProviderHole.cpp
+@@ -283,7 +283,7 @@ void ViewProviderHole::updateThreadClipper(const PartDesign::Hole* pcHole)
+         return;
+     }
+     std::string theadDepthType = pcHole->ThreadDepthType.getValueAsString();
+-    if (theadDepthType == "Hole depth") {
++    if (theadDepthType == "Hole Depth") {
+         m_endThreadClipper->on = FALSE;
+         return;
+     }
+@@ -294,12 +294,25 @@ void ViewProviderHole::updateThreadClipper(const PartDesign::Hole* pcHole)
+         return;
+     }
+     gp_Dir holeNormalAxis = *holeNormalOpt;
++    // The hole is drilled against the profile normal, or along it when reversed
++    if (pcHole->Reversed.getValue()) {
++        holeNormalAxis.Reverse();
++    }
+ 
+-    auto holeOriginOpt = getHoleOrigin(pcHole);
+-    if (!holeOriginOpt.has_value()) {
+-        return;
++    // The thread starts where the holes start, which is not the profile placement
++    // when the profile is an edge of another feature
++    std::vector<gp_Pnt> locations = getHoleLocations(pcHole);
++    gp_Pnt holeOriginPnt;
++    if (!locations.empty()) {
++        holeOriginPnt = locations.front();
++    }
++    else {
++        auto holeOriginOpt = getHoleOrigin(pcHole);
++        if (!holeOriginOpt.has_value()) {
++            return;
++        }
++        holeOriginPnt = *holeOriginOpt;
+     }
+-    gp_Pnt holeOriginPnt = *holeOriginOpt;
+ 
+     // Compute clipping plane origin at the end of the threaded portion
+     gp_Pnt endPlanePnt = holeOriginPnt.Translated(
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestHoleThreadClipGui.py b/src/Mod/PartDesign/PartDesignTests/TestHoleThreadClipGui.py
+new file mode 100644
+index 000000000..de4e8ba15
+--- /dev/null
++++ b/src/Mod/PartDesign/PartDesignTests/TestHoleThreadClipGui.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The cosmetic thread of a reversed hole is clipped on the right side (issue #33321)."""
++
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import TestSketcherApp
++from pivy import coin
++
++
++class TestHoleThreadClipGui(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("PartDesignTestHoleThreadClipGui")
++        self.body = self.doc.addObject("PartDesign::Body", "Body")
++        box = self.body.newObject("PartDesign::AdditiveBox", "Box")
++        box.Length = box.Width = box.Height = 20
++        sketch = self.body.newObject("Sketcher::SketchObject", "SketchHole")
++        sketch.AttachmentSupport = (self.doc.getObject("XY_Plane"), [""])
++        sketch.MapMode = "FlatFace"
++        TestSketcherApp.CreateCircleSketch(sketch, (10, 10), 1)
++        self.doc.recompute()
++        # The sketch normal points out of the box: only a reversed hole goes into it
++        self.hole = self.body.newObject("PartDesign::Hole", "Hole")
++        self.hole.Profile = sketch
++        self.hole.ThreadType = "ISOMetricProfile"
++        self.hole.ThreadSize = "M6x1.0"
++        self.hole.Threaded = True
++        self.hole.CosmeticThread = True
++        self.hole.Depth = 10
++        self.hole.Reversed = True
++        self.doc.recompute()
++        Gui.updateGui()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        Gui.updateGui()
++
++    def threadOverlay(self):
++        search = coin.SoSearchAction()
++        search.setType(coin.SoClipPlane.getClassTypeId())
++        search.setInterest(coin.SoSearchAction.ALL)
++        search.apply(self.body.ViewObject.RootNode)
++        self.assertEqual(search.getPaths().getLength(), 1)
++        path = search.getPaths().get(0)
++        clipper = path.getTail()
++        points = []
++        separator = path.getNodeFromTail(1)
++        for i in range(separator.getNumChildren()):
++            child = separator.getChild(i)
++            if child.isOfType(coin.SoCoordinate3.getClassTypeId()):
++                points = [child.point[k].getValue() for k in range(child.point.getNum())]
++        self.assertTrue(points)
++        return clipper, points
++
++    def testHoleDepthIsNotClipped(self):
++        self.assertEqual(self.hole.ThreadDepthType, "Hole Depth")
++        clipper, _ = self.threadOverlay()
++        self.assertFalse(clipper.on.getValue())
++
++    def testReversedThreadDepthClipsTheEnd(self):
++        self.hole.ThreadDepthType = "Dimension"
++        self.hole.ThreadDepth = 4
++        self.doc.recompute()
++        Gui.updateGui()
++        self.assertAlmostEqual(self.hole.ThreadDepth.Value, 4)
++        clipper, points = self.threadOverlay()
++        self.assertTrue(clipper.on.getValue())
++        plane = clipper.plane.getValue()
++        normal = plane.getNormal()
++        distance = plane.getDistanceFromOrigin()
++
++        def visible(p):
++            return normal[0] * p[0] + normal[1] * p[1] + normal[2] * p[2] - distance >= -1e-6
++
++        # The hole goes from z=0 to z=10; the thread must stop at z=4
++        inside = [p for p in points if p[2] < 4 - 1e-3]
++        beyond = [p for p in points if p[2] > 4 + 1e-3]
++        self.assertTrue(inside)
++        self.assertTrue(beyond)
++        self.assertTrue(all(visible(p) for p in inside))
++        self.assertFalse(any(visible(p) for p in beyond))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 1b55b004c..718b4d439 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -40,6 +40,7 @@ from PartDesignTests.TestMaterial import TestMaterial
+ from PartDesignTests.TestActiveObject import TestActiveObject
+ from PartDesignTests.TestSuppressed import TestSuppressedStrikethrough
+ from PartDesignTests.TestLoftSelectionGui import TestLoftSelectionGui
++from PartDesignTests.TestHoleThreadClipGui import TestHoleThreadClipGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

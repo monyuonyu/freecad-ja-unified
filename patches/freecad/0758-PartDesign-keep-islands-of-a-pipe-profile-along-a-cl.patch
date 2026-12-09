@@ -1,0 +1,133 @@
+From 73d2785c7454979494cefae6423b6aa02686bb8c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:27:38 +0900
+Subject: [PATCH 758/802] PartDesign: keep islands of a pipe profile along a
+ closed path (FreeCAD#24996)
+
+Along a closed path BRepOffsetAPI_MakePipeShell returns one closed shell per
+profile wire. Pipe::execute() turned each into a solid and fused them, so the
+solid of an inner wire (island) filled the hole of the outer one. Find how
+deep each solid is nested and combine the levels alternately by cut and fuse.
+
+Test: TestPipe.testClosedPathKeepsIsland
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/FeaturePipe.cpp        | 60 +++++++++++++++++++
+ .../PartDesign/PartDesignTests/TestPipe.py    | 22 +++++++
+ 2 files changed, 82 insertions(+)
+
+diff --git a/src/Mod/PartDesign/App/FeaturePipe.cpp b/src/Mod/PartDesign/App/FeaturePipe.cpp
+index d2fa3c313..acae084ba 100644
+--- a/src/Mod/PartDesign/App/FeaturePipe.cpp
++++ b/src/Mod/PartDesign/App/FeaturePipe.cpp
+@@ -30,6 +30,7 @@
+ #include <BRepBuilderAPI_MakeSolid.hxx>
+ #include <BRepBuilderAPI_MakeWire.hxx>
+ #include <BRepClass3d_SolidClassifier.hxx>
++#include <BRep_Tool.hxx>
+ #include <BRepOffsetAPI_MakePipeShell.hxx>
+ #include <gp_Ax2.hxx>
+ #include <Law_Function.hxx>
+@@ -499,6 +500,65 @@ App::DocumentObjectExecReturn* Pipe::execute()
+             }
+         }
+ 
++        // With a closed path every profile wire gives its own closed solid. An inner wire
++        // (island) lies inside the solid of the wire around it and must be cut out of it,
++        // not fused with it. Combine the solids level by level of nesting.
++        if (frontwires.empty() && backwires.empty() && shapes.size() > 1) {
++            std::vector<int> depth(shapes.size(), 0);
++            int maxDepth = 0;
++            for (size_t i = 0; i < shapes.size(); ++i) {
++                TopExp_Explorer xp(shapes[i].getShape(), TopAbs_VERTEX);
++                if (!xp.More()) {
++                    continue;
++                }
++                gp_Pnt pnt = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
++                for (size_t j = 0; j < shapes.size(); ++j) {
++                    if (i == j) {
++                        continue;
++                    }
++                    BRepClass3d_SolidClassifier SC(shapes[j].getShape(), pnt, Precision::Confusion());
++                    if (SC.State() == TopAbs_IN) {
++                        ++depth[i];
++                    }
++                }
++                maxDepth = std::max(maxDepth, depth[i]);
++            }
++            if (maxDepth > 0) {
++                TopoShape combined(0, getDocument()->getStringHasher());
++                for (int level = 0; level <= maxDepth; ++level) {
++                    std::vector<TopoShape> operands;
++                    if (level > 0) {
++                        operands.push_back(combined);
++                    }
++                    for (size_t i = 0; i < shapes.size(); ++i) {
++                        if (depth[i] == level) {
++                            operands.push_back(shapes[i]);
++                        }
++                    }
++                    if (operands.size() < 2) {
++                        if (level == 0 && !operands.empty()) {
++                            combined = operands.front();
++                        }
++                        continue;
++                    }
++                    TopoShape next(0, getDocument()->getStringHasher());
++                    if (level % 2) {
++                        next.makeElementCut(operands);
++                    }
++                    else {
++                        next.makeElementFuse(operands);
++                    }
++                    combined = next;
++                }
++                shapes = combined.getSubTopoShapes(TopAbs_SOLID);
++                if (shapes.empty()) {
++                    return new App::DocumentObjectExecReturn(
++                        QT_TRANSLATE_NOOP("Exception", "Resulting shape is not a solid")
++                    );
++                }
++            }
++        }
++
+         AddSubShape.setValue(result.makeElementCompound(
+             shapes,
+             nullptr,
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestPipe.py b/src/Mod/PartDesign/PartDesignTests/TestPipe.py
+index 782ae838e..feb99700d 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestPipe.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestPipe.py
+@@ -167,6 +167,28 @@ class TestPipe(unittest.TestCase):
+         self.assertTrue(pipe.isValid(), pipe.getStatusString())
+         self.assertAlmostEqual(pipe.Shape.Volume, 3.14159265)
+ 
++    def testClosedPathKeepsIsland(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/24996
++        # A profile with an island swept along a closed path must stay hollow.
++        import math
++
++        V = App.Vector
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        profile = body.newObject("Sketcher::SketchObject", "ProfileSketch")
++        profile.addGeometry(Part.Circle(V(10, 0, 0), V(0, 0, 1), 2))
++        profile.addGeometry(Part.Circle(V(10, 0, 0), V(0, 0, 1), 1))
++        spine = body.newObject("Sketcher::SketchObject", "SpineSketch")
++        spine.Placement = App.Placement(V(), App.Rotation(V(1, 0, 0), 90))
++        spine.addGeometry(Part.Circle(V(), V(0, 0, 1), 10))
++        pipe = body.newObject("PartDesign::AdditivePipe", "AdditivePipe")
++        pipe.Profile = profile
++        pipe.Spine = spine
++        self.Doc.recompute()
++        self.assertTrue(pipe.isValid(), pipe.getStatusString())
++        # torus with a hollow tube: 2*pi*R * pi*(r1^2 - r2^2)
++        self.assertAlmostEqual(pipe.Shape.Volume, 2 * math.pi * 10 * math.pi * 3, places=2)
++        self.assertEqual(len(pipe.Shape.Shells), 2)
++
+     def tearDown(self):
+         # closing doc
+         FreeCAD.closeDocument("PartDesignTestPipe")
+-- 
+2.43.0
+

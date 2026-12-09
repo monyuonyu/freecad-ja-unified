@@ -1,0 +1,352 @@
+From 5bbe9284a722d998b9dc4ec4bcfe0c556fc539cd Mon Sep 17 00:00:00 2001
+From: Flaviu Tamas <me@flaviutamas.com>
+Date: Wed, 16 Sep 2026 15:17:38 -0400
+Subject: [PATCH 664/802] fix[sketcher]: scan for fonts more accurately #30203
+
+Improves the OS-specific font scanning.
+
+- On Linux, fonts should be scanned via FontConfig since the fontconfig
+  configuration system is too complicated to re-implement, and we
+  already have a transitive dependnecy on fontconfig through Qt
+- On Windows, include the user font directory
+
+Also refactors the font scanning into OS-specific providers in dedicated
+files, since font discovery is not conceptually a major responsibility
+of the sketcher UI.
+
+Assisted-by: GPT-5.6
+
+Adapted for freecad-plus: Utils.cpp/Utils.h keep our App/SingleWorkbench.h include and leaveSketchWithEscapeDefault() (1028b96a7); only findAvailableFontFiles and its includes are removed there.
+---
+ src/Mod/Sketcher/Gui/CMakeLists.txt          |   8 ++
+ src/Mod/Sketcher/Gui/DrawSketchHandlerText.h |   3 +-
+ src/Mod/Sketcher/Gui/EditTextDialog.cpp      |   1 +
+ src/Mod/Sketcher/Gui/FontProvider.cpp        | 138 +++++++++++++++++++
+ src/Mod/Sketcher/Gui/FontProvider.h          |  27 ++++
+ src/Mod/Sketcher/Gui/Utils.cpp               |  47 -------
+ src/Mod/Sketcher/Gui/Utils.h                 |   4 -
+ 7 files changed, 176 insertions(+), 52 deletions(-)
+ create mode 100644 src/Mod/Sketcher/Gui/FontProvider.cpp
+ create mode 100644 src/Mod/Sketcher/Gui/FontProvider.h
+
+diff --git a/src/Mod/Sketcher/Gui/CMakeLists.txt b/src/Mod/Sketcher/Gui/CMakeLists.txt
+index 7017514ec..a1d4e4767 100644
+--- a/src/Mod/Sketcher/Gui/CMakeLists.txt
++++ b/src/Mod/Sketcher/Gui/CMakeLists.txt
+@@ -40,6 +40,8 @@ SET(SketcherGui_SRCS
+     ${SketcherGui_SRCS}
+     ${SketcherGui_UIC_HDRS}
+     AppSketcherGui.cpp
++    FontProvider.h
++    FontProvider.cpp
+     GeometryCreationMode.h
+     Command.h
+     Command.cpp
+@@ -208,6 +210,12 @@ target_include_directories(
+ )
+ 
+ target_link_libraries(SketcherGui ${SketcherGui_LIBS})
++
++if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|OpenBSD|NetBSD)$")
++    find_package(Fontconfig REQUIRED)
++    target_link_libraries(SketcherGui Fontconfig::Fontconfig)
++endif()
++
+ target_compile_warn_error(SketcherGui)
+ 
+ SET_BIN_DIR(SketcherGui)
+diff --git a/src/Mod/Sketcher/Gui/DrawSketchHandlerText.h b/src/Mod/Sketcher/Gui/DrawSketchHandlerText.h
+index 466612ea8..46b897b04 100644
+--- a/src/Mod/Sketcher/Gui/DrawSketchHandlerText.h
++++ b/src/Mod/Sketcher/Gui/DrawSketchHandlerText.h
+@@ -38,8 +38,9 @@
+ #include "DrawSketchDefaultWidgetController.h"
+ #include "DrawSketchControllableHandler.h"
+ 
+-#include "Utils.h"
+ #include "CommandConstraints.h"
++#include "FontProvider.h"
++#include "Utils.h"
+ 
+ #include <vector>
+ #include <algorithm>
+diff --git a/src/Mod/Sketcher/Gui/EditTextDialog.cpp b/src/Mod/Sketcher/Gui/EditTextDialog.cpp
+index 599da5bd4..240f101b6 100644
+--- a/src/Mod/Sketcher/Gui/EditTextDialog.cpp
++++ b/src/Mod/Sketcher/Gui/EditTextDialog.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "CommandConstraints.h"
+ #include "EditTextDialog.h"
++#include "FontProvider.h"
+ #include "ViewProviderSketch.h"
+ #include "Utils.h"
+ #include "ui_EditTextDialog.h"
+diff --git a/src/Mod/Sketcher/Gui/FontProvider.cpp b/src/Mod/Sketcher/Gui/FontProvider.cpp
+new file mode 100644
+index 000000000..54511ea3b
+--- /dev/null
++++ b/src/Mod/Sketcher/Gui/FontProvider.cpp
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++/***************************************************************************
++ *   Copyright (c) 2026 FreeCAD Project Association                        *
++ *                                                                         *
++ *   This file is part of the FreeCAD CAx development system.              *
++ *                                                                         *
++ *   FreeCAD is free software: you can redistribute it and/or modify it     *
++ *   under the terms of the GNU Lesser General Public License as            *
++ *   published by the Free Software Foundation, either version 2 or         *
++ *   (at your option) any later version.                                   *
++ *                                                                         *
++ ***************************************************************************/
++
++#include "FontProvider.h"
++
++#include <set>
++
++#include <FCConfig.h>
++
++#if defined(FC_OS_LINUX) || defined(FC_OS_BSD)
++# include <memory>
++#endif
++
++#include <QDir>
++#include <QDirIterator>
++#include <QFileInfo>
++#include <QStandardPaths>
++#include <QStringList>
++
++#include <App/Application.h>
++
++#if defined(FC_OS_LINUX) || defined(FC_OS_BSD)
++# include <fontconfig/fontconfig.h>
++#endif
++
++namespace
++{
++
++QStringList filesInDirectories(const QStringList& directories)
++{
++    QStringList files;
++    for (const QString& directory : directories) {
++        QDirIterator it(directory, QDir::Files, QDirIterator::Subdirectories);
++        while (it.hasNext()) {
++            files << it.next();
++        }
++    }
++    return files;
++}
++
++#if defined(FC_OS_LINUX) || defined(FC_OS_BSD)
++template<typename T, void (*destroy)(T*)>
++using FcPtr = std::unique_ptr<T, decltype([](T* object) { destroy(object); })>;
++
++QStringList platformFontFiles()
++{
++    if (!FcInit()) {
++        return {};
++    }
++
++    FcPtr<FcPattern, FcPatternDestroy> pattern {FcPatternCreate()};
++    FcPtr<FcObjectSet, FcObjectSetDestroy> objects {FcObjectSetBuild(FC_FILE, nullptr)};
++    if (!pattern || !objects) {
++        return {};
++    }
++
++    FcPtr<FcFontSet, FcFontSetDestroy> fonts {FcFontList(nullptr, pattern.get(), objects.get())};
++    if (!fonts) {
++        return {};
++    }
++
++    QStringList files;
++    for (int i = 0; i < fonts->nfont; ++i) {
++        FcChar8* file = nullptr;
++        if (FcPatternGetString(fonts->fonts[i], FC_FILE, 0, &file) == FcResultMatch) {
++            files << QString::fromUtf8(reinterpret_cast<const char*>(file));
++        }
++    }
++    return files;
++}
++#elif defined(FC_OS_WIN32)
++QStringList platformFontFiles()
++{
++    // Includes the system font directory, normally C:/Windows/Fonts.
++    QStringList directories = QStandardPaths::standardLocations(QStandardPaths::FontsLocation);
++    const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
++    if (!localAppData.isEmpty()) {
++        directories << localAppData + QStringLiteral("/Microsoft/Windows/Fonts");
++    }
++    return filesInDirectories(directories);
++}
++#elif defined(FC_OS_MACOSX)
++QStringList platformFontFiles()
++{
++    // Includes ~/Library/Fonts, /Library/Fonts, and /System/Library/Fonts.
++    QStringList directories = QStandardPaths::standardLocations(QStandardPaths::FontsLocation);
++    directories << QStringLiteral("/Network/Library/Fonts");
++    return filesInDirectories(directories);
++}
++#else
++QStringList platformFontFiles()
++{
++    // Includes ~/.local/share/fonts, ~/.fonts, and font directories below XDG_DATA_DIRS.
++    return filesInDirectories(QStandardPaths::standardLocations(QStandardPaths::FontsLocation));
++}
++#endif
++
++}  // namespace
++
++namespace SketcherGui
++{
++
++QMap<QString, QString> findAvailableFontFiles()
++{
++    QStringList files = filesInDirectories(
++        {QString::fromStdString(App::Application::getResourceDir() + "Mod/TechDraw/Resources/fonts/")}
++    );
++    files += platformFontFiles();
++
++    QMap<QString, QString> fontMap;
++    std::set<QString> names;
++    const std::set<QString> suffixes {
++        QStringLiteral("ttf"),
++        QStringLiteral("otf"),
++        QStringLiteral("ttc")
++    };
++    for (const QString& file : files) {
++        const QFileInfo info(file);
++        if (info.isFile() && suffixes.contains(info.suffix().toCaseFolded())
++            && names.insert(info.baseName().toCaseFolded()).second) {
++            fontMap.insert(info.baseName(), info.absoluteFilePath());
++        }
++    }
++    return fontMap;
++}
++
++}  // namespace SketcherGui
+diff --git a/src/Mod/Sketcher/Gui/FontProvider.h b/src/Mod/Sketcher/Gui/FontProvider.h
+new file mode 100644
+index 000000000..f46fcf612
+--- /dev/null
++++ b/src/Mod/Sketcher/Gui/FontProvider.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++/***************************************************************************
++ *   Copyright (c) 2026 FreeCAD Project Association                        *
++ *                                                                         *
++ *   This file is part of the FreeCAD CAx development system.              *
++ *                                                                         *
++ *   FreeCAD is free software: you can redistribute it and/or modify it     *
++ *   under the terms of the GNU Lesser General Public License as            *
++ *   published by the Free Software Foundation, either version 2 or         *
++ *   (at your option) any later version.                                   *
++ *                                                                         *
++ ***************************************************************************/
++
++#pragma once
++
++#include <QMap>
++#include <QString>
++
++namespace SketcherGui
++{
++
++/// Availible font files, according to OS-specific logic.
++/// @return A map of "Font Name" -> "Font Path".
++QMap<QString, QString> findAvailableFontFiles();
++
++}  // namespace SketcherGui
+diff --git a/src/Mod/Sketcher/Gui/Utils.cpp b/src/Mod/Sketcher/Gui/Utils.cpp
+index fe2856da4..a3ccd0653 100644
+--- a/src/Mod/Sketcher/Gui/Utils.cpp
++++ b/src/Mod/Sketcher/Gui/Utils.cpp
+@@ -25,11 +25,7 @@
+ #include <QCursor>
+ #include <QLocale>
+ #include <QRegularExpression>
+-#include <QDir>
+-#include <QDirIterator>
+-#include <QFileInfo>
+ 
+-#include <App/Application.h>
+ #include <App/Transactions.h>
+ #include <App/SingleWorkbench.h>
+ #include <Base/Placement.h>
+@@ -1027,49 +1023,6 @@ int SketcherGui::indexOfGeoId(const std::vector<int>& vec, int elem)
+     return -1;
+ }
+ 
+-QMap<QString, QString> SketcherGui::findAvailableFontFiles()
+-{
+-    QMap<QString, QString> fontMap;
+-    QStringList fontPaths;
+-
+-    // 0. Include FreeCAD bundled fonts
+-    fontPaths << QString::fromStdString(
+-        App::Application::getResourceDir() + "Mod/TechDraw/Resources/fonts/"
+-    );
+-
+-#if defined(Q_OS_WIN)
+-    fontPaths << QString::fromUtf8("C:/Windows/Fonts");
+-#elif defined(Q_OS_MACOS)
+-    fontPaths << QString::fromUtf8("/System/Library/Fonts") << QString::fromUtf8("/Library/Fonts")
+-              << QDir::homePath() + QString::fromUtf8("/Library/Fonts");
+-#else  // Linux and other Unix-like systems
+-    fontPaths << QString::fromUtf8("/usr/share/fonts") << QString::fromUtf8("/usr/local/share/fonts")
+-              << QDir::homePath() + QString::fromUtf8("/.fonts");
+-#endif
+-
+-    for (const QString& path : fontPaths) {
+-        if (!QDir(path).exists()) {
+-            continue;
+-        }
+-
+-        QDirIterator it(
+-            path,
+-            QStringList() << QString::fromUtf8("*.ttf") << QString::fromUtf8("*.otf")
+-                          << QString::fromUtf8("*.ttc"),
+-            QDir::Files,
+-            QDirIterator::Subdirectories
+-        );
+-        while (it.hasNext()) {
+-            QString filePath = it.next();
+-            QFileInfo fileInfo(filePath);
+-            // Use the base name as a "friendly name".
+-            // We store in a map to avoid duplicates from different paths (e.g. ttf vs otf).
+-            fontMap[fileInfo.baseName()] = filePath;
+-        }
+-    }
+-    return fontMap;
+-}
+-
+ bool SketcherGui::leaveSketchWithEscapeDefault()
+ {
+     return !App::isSingleWorkbench();
+diff --git a/src/Mod/Sketcher/Gui/Utils.h b/src/Mod/Sketcher/Gui/Utils.h
+index 2e43832a8..06a62f35d 100644
+--- a/src/Mod/Sketcher/Gui/Utils.h
++++ b/src/Mod/Sketcher/Gui/Utils.h
+@@ -29,8 +29,6 @@
+ #include <Base/Tools2D.h>
+ #include <Mod/Sketcher/App/GeoEnum.h>
+ #include <QListWidget>
+-#include <QMap>
+-#include <QString>
+ 
+ #include "AutoConstraint.h"
+ #include "ViewProviderSketchGeometryExtension.h"
+@@ -243,8 +241,6 @@ inline void scrollTo(QListWidget* list, int i, bool select)
+     }
+ }
+ 
+-QMap<QString, QString> findAvailableFontFiles();
+-
+ /// Default of the preference "Esc key can leave sketch edit mode": off in the integrated
+ /// working environment, where Esc only cancels the current tool as in most drawing programs
+ bool leaveSketchWithEscapeDefault();
+-- 
+2.43.0
+

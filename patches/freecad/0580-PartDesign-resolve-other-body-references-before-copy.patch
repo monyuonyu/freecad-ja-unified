@@ -1,0 +1,132 @@
+From 4944e502867b78b3ecb7b0bb794e123153c193ad Mon Sep 17 00:00:00 2001
+From: Ayushjo <ayushs24101@iiitnr.edu.in>
+Date: Sat, 21 Nov 2026 00:38:02 +0530
+Subject: [PATCH 580/802] PartDesign: resolve other body references before
+ copying them for a datum
+
+Adapted for freecad-plus: the new GUI test class goes before TestShapeBinder in our TestPartDesignGui.py, which has other tests at the place the upstream hunk expected
+---
+ .../PartDesign/Gui/TaskDatumParameters.cpp    | 11 ++-
+ src/Mod/PartDesign/TestPartDesignGui.py       | 69 +++++++++++++++++++
+ 2 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/PartDesign/Gui/TaskDatumParameters.cpp b/src/Mod/PartDesign/Gui/TaskDatumParameters.cpp
+index 888efa98e..0653ff2c6 100644
+--- a/src/Mod/PartDesign/Gui/TaskDatumParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskDatumParameters.cpp
+@@ -29,6 +29,7 @@
+ 
+ 
+ #include <App/DocumentObject.h>
++#include <App/DocumentObserver.h>
+ #include <App/Origin.h>
+ #include <App/Part.h>
+ #include <Gui/MainWindow.h>
+@@ -150,9 +151,10 @@ bool TaskDlgDatumParameters::accept()
+             for (App::DocumentObject* obj : pcDatum->AttachmentSupport.getValues()) {
+                 if (pcActiveBody && !pcActiveBody->hasObject(obj)
+                     && !pcActiveBody->getOrigin()->hasObject(obj)) {
++                    App::SubObjectT sobjT(obj, subs[index].c_str());
+                     auto* copy = PartDesignGui::TaskFeaturePick::makeCopy(
+-                        obj,
+-                        subs[index],
++                        sobjT.getSubObject(),
++                        sobjT.getOldElementName(),
+                         dlg.radioIndependent->isChecked()
+                     );
+                     if (copy) {
+@@ -173,6 +175,11 @@ bool TaskDlgDatumParameters::accept()
+         }
+     }
+ 
++    // the attacher only recomputes the datum so a new dependent copy needs its shape first
++    for (auto obj : copies) {
++        obj->recomputeFeature();
++    }
++
+     if (!PartGui::TaskDlgAttacher::accept()) {
+         return false;
+     }
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 01745b7b5..1b65d9bae 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -456,6 +456,75 @@ class CreatePipeAndLoft(unittest.TestCase):
+         self.assertIn(self.Body.Tip.Label + ":", report)
+ 
+ 
++class TestDatumAttachedToOtherBody(unittest.TestCase):
++    def setUp(self):
++        self.Doc = FreeCAD.newDocument("PartDesignTestDatumAttachedToOtherBody")
++        self.Other = self.Doc.addObject("PartDesign::Body", "Other")
++        sketch = self.Other.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.AttachmentSupport = [(self.Other.Origin.OriginFeatures[3], "")]
++        sketch.MapMode = "FlatFace"
++        sketch.addGeometry(Part.Circle(App.Vector(), App.Vector(0, 0, 1), 5))
++        self.Pad = self.Other.newObject("PartDesign::Pad", "Pad")
++        self.Pad.Profile = sketch
++        self.Pad.Length = 10
++        self.Body = self.Doc.addObject("PartDesign::Body", "Body")
++        self.Doc.recompute()
++        faces = self.Pad.Shape.Faces
++        top = max(range(len(faces)), key=lambda i: faces[i].CenterOfMass.z)
++        self.Face = "Face" + str(top + 1)
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.Doc.Name)
++
++    def attachAndCopy(self, support, option):
++        datum = self.Body.newObject("PartDesign::Plane", "DatumPlane")
++        datum.AttachmentSupport = support
++        datum.MapMode = "FlatFace"
++        self.Doc.recompute()
++
++        def dismiss():
++            dialog = QApplication.activeModalWidget()
++            if isinstance(dialog, QtGui.QMessageBox):
++                QtCore.QTimer.singleShot(0, dialog, QtCore.SLOT("accept()"))
++
++        def choose():
++            dialog = QApplication.activeModalWidget()
++            if dialog is not None:
++                button = dialog.findChild(QtGui.QRadioButton, option)
++                if button is not None:
++                    button.setChecked(True)
++                QtCore.QTimer.singleShot(0, dialog, QtCore.SLOT("accept()"))
++                QtCore.QTimer.singleShot(500, dismiss)
++
++        Gui.getDocument(self.Doc.Name).setEdit(datum.Name)
++        QtCore.QTimer.singleShot(500, choose)
++        Gui.Control.activeTaskDialog().accept()
++        self.Doc.recompute()
++
++        copy = datum.AttachmentSupport[0][0]
++        self.assertIn(copy, self.Body.Group)
++        self.assertEqual(copy.TypeId, "PartDesign::ShapeBinder")
++        self.assertTrue(datum.isValid())
++        self.assertAlmostEqual(datum.Placement.Base.z, 10)
++        self.assertLess(
++            datum.Placement.Rotation.multVec(App.Vector(0, 0, 1)).cross(App.Vector(0, 0, 1)).Length,
++            1e-7,
++        )
++        return copy
++
++    def testIndependentCopyOfFaceInOtherBody(self):
++        copy = self.attachAndCopy([(self.Other, "Pad." + self.Face)], "radioIndependent")
++        self.assertEqual(copy.Support, [])
++
++    def testDependentCopyOfFaceInOtherBody(self):
++        copy = self.attachAndCopy([(self.Other, "Pad." + self.Face)], "radioDependent")
++        self.assertEqual(copy.Support, [(self.Pad, (self.Face,))])
++
++    def testDependentCopyOfFeatureInOtherBody(self):
++        copy = self.attachAndCopy([(self.Pad, self.Face)], "radioDependent")
++        self.assertEqual(copy.Support, [(self.Pad, (self.Face,))])
++
++
+ class TestShapeBinder(unittest.TestCase):
+     def setUp(self):
+         self.Doc = FreeCAD.newDocument("PartDesignTestShapeBinder")
+-- 
+2.43.0
+

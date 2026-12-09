@@ -1,0 +1,142 @@
+From 34b133d1180f456f8138d9a8026240bd75110326 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:35:37 +0900
+Subject: [PATCH 743/802] Gui: New Part stays in the part of the selected
+ objects (FreeCAD#33727)
+
+Std_Part made the new App::Part at the root of the tree (or in the
+active part) and moved the selected objects into it, which took them
+out of the App::Part they were in, so they lost its placement and moved
+in the 3D view.
+
+When all the selected objects are in the same App::Part, put the new
+part into that part first, and then do not move it into the active part.
+Test: TestStdPartGui (GUI).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CommandStructure.cpp   | 11 ++++++-
+ src/Mod/Test/CMakeLists.txt    |  1 +
+ src/Mod/Test/InitGui.py        |  1 +
+ src/Mod/Test/TestStdPartGui.py | 54 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 66 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Test/TestStdPartGui.py
+
+diff --git a/src/Gui/CommandStructure.cpp b/src/Gui/CommandStructure.cpp
+index 53b288533..0d27e59a5 100644
+--- a/src/Gui/CommandStructure.cpp
++++ b/src/Gui/CommandStructure.cpp
+@@ -78,10 +78,17 @@ void StdCmdPart::activated(int iMsg)
+         QObject::tr("Part").toUtf8().data()
+     );
+ 
++    // Objects that are all in the same App::Part: put the new part into it first, or moving them
++    // into the new part takes them out to the root of the tree, without the placement of the
++    // part they were in (#33727)
+     doCommand(
+         Doc,
+         "selected_objects = Gui.Selection.getSelection()\n"
+         "if len(selected_objects) > 1:\n"
++        "    selected_parent = selected_objects[0].getParentGeoFeatureGroup()\n"
++        "    if selected_parent and selected_parent.isDerivedFrom('App::Part') and all(\n"
++        "            obj.getParentGeoFeatureGroup() == selected_parent for obj in selected_objects):\n"
++        "        selected_parent.addObject(App.activeDocument().%s)\n"
+         "    for obj in selected_objects:\n"
+         "        App.activeDocument().%s.addObject(obj)\n",
+         PartName.c_str(),
+@@ -93,7 +100,9 @@ void StdCmdPart::activated(int iMsg)
+         "Gui.activateView('Gui::View3DInventor', True)\n"
+         "activePart = Gui.activeView().getActiveObject('%s')\n"
+         "activeAsm = Gui.activeView().getActiveObject('%s')\n"
+-        "if activePart and not activeAsm:\n"
++        "if App.activeDocument().Tip.getParentGeoFeatureGroup():\n"
++        "    pass\n"  // already in the part of the objects it holds
++        "elif activePart and not activeAsm:\n"
+         "    activePart.addObject(App.activeDocument().Tip)\n"
+         "elif not activePart and activeAsm:\n"
+         "    activeAsm.addObject(App.activeDocument().Tip)\n"
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index 2448955cb..16678cabd 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -55,6 +55,7 @@ SET(Test_SRCS
+     TestPlacementResetGui.py
+     TestLinkImportVisibilityGui.py
+     TestPropertyEditorGui.py
++    TestStdPartGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index 6463a3621..af786e0a4 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -120,4 +120,5 @@ FreeCAD.__unit_test__ += [
+     "TestPlacementResetGui",
+     "TestLinkImportVisibilityGui",
+     "TestPropertyEditorGui",
++    "TestStdPartGui",
+ ]
+diff --git a/src/Mod/Test/TestStdPartGui.py b/src/Mod/Test/TestStdPartGui.py
+new file mode 100644
+index 000000000..7daafecd4
+--- /dev/null
++++ b/src/Mod/Test/TestStdPartGui.py
+@@ -0,0 +1,54 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Std_Part (New Part) with objects selected."""
++
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++
++
++@unittest.skipUnless(App.GuiUp, "Requires the selection and a 3D view")
++class TestStdPartGui(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("StdPartGui")
++        Gui.setActiveDocument(self.doc.Name)
++        Gui.updateGui()
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        App.closeDocument(self.doc.Name)
++        Gui.updateGui()
++
++    def testNewPartStaysInThePartOfTheSelection(self):
++        # the new part was made at the root of the tree and the objects moved into it lost the
++        # placement of the part they were in (FreeCAD#33727)
++        camera = self.doc.addObject("App::Part", "Camera")
++        camera.Placement.Base = App.Vector(100, 0, 0)
++        boxes = []
++        for name in ("Body", "Adapter", "Lens"):
++            box = self.doc.addObject("Part::Box", name)
++            camera.addObject(box)
++            boxes.append(box)
++        self.doc.recompute()
++        where = [b.getGlobalPlacement().Base for b in boxes]
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(boxes[1])
++        Gui.Selection.addSelection(boxes[2])
++        Gui.runCommand("Std_Part")
++        Gui.updateGui()
++        self.doc.recompute()
++        new = self.doc.Tip
++        self.assertTrue(new.isDerivedFrom("App::Part"))
++        self.assertNotEqual(new, camera)
++        self.assertEqual(new.getParentGeoFeatureGroup(), camera)
++        self.assertEqual(boxes[1].getParentGeoFeatureGroup(), new)
++        self.assertEqual(boxes[2].getParentGeoFeatureGroup(), new)
++        self.assertEqual(boxes[0].getParentGeoFeatureGroup(), camera)
++        for box, before in zip(boxes, where):
++            self.assertLess((box.getGlobalPlacement().Base - before).Length, 1e-9, box.Name)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

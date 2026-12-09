@@ -1,0 +1,128 @@
+From ab37b5031ae6cdda3a3f1cb4ced868b9126289ad Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:35:12 +0900
+Subject: [PATCH 717/802] Spreadsheet: keep moved aliases when undoing
+ row/column changes (FreeCAD#7511, FreeCAD#29862)
+
+Undo/redo restores a sheet with PropertySheet::Paste, which puts the
+cells back in address order. When an alias moves back (e.g. from A3 to
+A2 after undoing a row insertion), the cell that gets it may be handled
+before the cell that loses it; Cell::setAlias and
+PropertySheet::clearAlias then erased the alias -> cell lookup
+(revAliasProp) without checking it still named their cell, so the alias
+was lost ("Property 'Ceil_Height' not found", getCellFromAlias None).
+Only erase the lookup (and the legacy dynamic property) when it still
+names the cell.
+
+Tests: SpreadsheetCases.testUndoInsertRowsKeepsAlias,
+SpreadsheetCases.testUndoRemoveRowsKeepsAliasesBelow.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Spreadsheet/App/Cell.cpp          | 12 +++++--
+ src/Mod/Spreadsheet/App/PropertySheet.cpp |  7 +++-
+ src/Mod/Spreadsheet/TestSpreadsheet.py    | 40 +++++++++++++++++++++++
+ 3 files changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Spreadsheet/App/Cell.cpp b/src/Mod/Spreadsheet/App/Cell.cpp
+index 32641ead1..4a47a13f3 100644
+--- a/src/Mod/Spreadsheet/App/Cell.cpp
++++ b/src/Mod/Spreadsheet/App/Cell.cpp
+@@ -652,7 +652,12 @@ void Cell::setAlias(const std::string& n)
+     if (alias != n) {
+         PropertySheet::AtomicPropertyChange signaller(*owner);
+ 
+-        owner->revAliasProp.erase(alias);
++        // Undo/redo (PropertySheet::Paste) puts the cells back in address order, so the old
++        // alias may already belong to another cell: forget it only if it still names this one
++        auto own = owner->revAliasProp.find(alias);
++        if (own != owner->revAliasProp.end() && own->second == address) {
++            owner->revAliasProp.erase(own);
++        }
+ 
+         // Cell that had the new alias so far, if another one
+         App::CellAddress previousAddress;
+@@ -670,8 +675,9 @@ void Cell::setAlias(const std::string& n)
+             owner->aliasProp.erase(address);
+         }
+ 
+-        if (!alias.empty()) {
+-            // The property may have been added in Sheet::updateAlias
++        if (!alias.empty() && owner->revAliasProp.find(alias) == owner->revAliasProp.end()) {
++            // The property may have been added in Sheet::updateAlias (kept when another cell
++            // has taken the alias)
+             auto* docObj = static_cast<App::DocumentObject*>(owner->getContainer());
+             docObj->removeDynamicProperty(alias.c_str());
+         }
+diff --git a/src/Mod/Spreadsheet/App/PropertySheet.cpp b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+index 65699cd35..e01c82ed7 100644
+--- a/src/Mod/Spreadsheet/App/PropertySheet.cpp
++++ b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+@@ -914,7 +914,12 @@ void PropertySheet::clearAlias(CellAddress address)
+     // Remove alias if it exists
+     std::map<CellAddress, std::string>::iterator j = aliasProp.find(address);
+     if (j != aliasProp.end()) {
+-        revAliasProp.erase(j->second);
++        // the alias may have been given to another cell already (undo/redo pastes cells in
++        // address order); keep it for that one
++        auto rev = revAliasProp.find(j->second);
++        if (rev != revAliasProp.end() && rev->second == address) {
++            revAliasProp.erase(rev);
++        }
+         aliasProp.erase(j);
+     }
+ }
+diff --git a/src/Mod/Spreadsheet/TestSpreadsheet.py b/src/Mod/Spreadsheet/TestSpreadsheet.py
+index c7fa7add2..05fd11a0d 100644
+--- a/src/Mod/Spreadsheet/TestSpreadsheet.py
++++ b/src/Mod/Spreadsheet/TestSpreadsheet.py
+@@ -1690,6 +1690,46 @@ class SpreadsheetCases(unittest.TestCase):
+         self.doc.recompute()
+         sheet.setAlias("C3", "test")
+ 
++    def testUndoInsertRowsKeepsAlias(self):
++        """Undoing a row insertion keeps the alias that moved (issue #7511)"""
++        self.doc.UndoMode = 1
++        sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
++        sheet.set("A2", "2500")
++        sheet.setAlias("A2", "Ceil_Height")
++        sheet.set("B2", "=Ceil_Height * 2")
++        self.doc.recompute()
++
++        self.doc.openTransaction("insert row")
++        sheet.insertRows("1", 1)
++        self.doc.commitTransaction()
++        self.doc.recompute()
++        self.doc.undo()
++        self.doc.recompute()
++
++        self.assertEqual(sheet.getCellFromAlias("Ceil_Height"), "A2")
++        self.assertNotIn("Invalid", sheet.State)
++        self.assertEqual(sheet.get("B2"), 5000)
++
++    def testUndoRemoveRowsKeepsAliasesBelow(self):
++        """Undoing a row removal keeps aliases below an empty row (issue #29862)"""
++        self.doc.UndoMode = 1
++        sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
++        for row, alias in ((1, "a"), (2, "b"), (3, "c"), (5, "d")):
++            sheet.set("B%d" % row, str(row * 10))
++            sheet.setAlias("B%d" % row, alias)
++        self.doc.recompute()
++
++        self.doc.openTransaction("remove row")
++        sheet.removeRows("3", 1)
++        self.doc.commitTransaction()
++        self.doc.recompute()
++        self.doc.undo()
++        self.doc.recompute()
++
++        for row, alias in ((1, "a"), (2, "b"), (3, "c"), (5, "d")):
++            self.assertEqual(sheet.getCellFromAlias(alias), "B%d" % row, alias)
++            self.assertEqual(getattr(sheet, alias), row * 10, alias)
++
+     def test_cross_link_empty_property_name(self):
+         # https://forum.freecad.org/viewtopic.php?f=3&t=58603
+         base = FreeCAD.newDocument("base")
+-- 
+2.43.0
+

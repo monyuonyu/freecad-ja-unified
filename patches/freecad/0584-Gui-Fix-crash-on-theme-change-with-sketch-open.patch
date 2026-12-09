@@ -1,0 +1,208 @@
+From 69a19468457cfb383a6731e8f4260f1959ccdfe5 Mon Sep 17 00:00:00 2001
+From: Valentin Pohu <pohuvalentin@gmail.com>
+Date: Thu, 3 Dec 2026 10:18:47 +0100
+Subject: [PATCH 584/802] Gui : Fix crash on theme change with sketch open
+
+---
+ src/Gui/Widgets.cpp             |  10 +--
+ tests/src/Gui/CMakeLists.txt    |   1 +
+ tests/src/Gui/StatefulLabel.cpp | 152 ++++++++++++++++++++++++++++++++
+ 3 files changed, 158 insertions(+), 5 deletions(-)
+ create mode 100644 tests/src/Gui/StatefulLabel.cpp
+
+diff --git a/src/Gui/Widgets.cpp b/src/Gui/Widgets.cpp
+index fb69eea56..c90b989c7 100644
+--- a/src/Gui/Widgets.cpp
++++ b/src/Gui/Widgets.cpp
+@@ -1025,13 +1025,13 @@ void StatefulLabel::setState(QString state)
+             return;
+         }
+         // else the stylesheet sets our appearance: make sure it recalculates the appearance:
+-        this->setStyleSheet(QString());
+-        this->setStyle(qApp->style());
+-        this->style()->unpolish(this);
+-        this->style()->polish(this);
++        // A blank sheet, not an empty one, repolishes the label and lets it follow the application
++        // style. setStyle() would tie it to a base style that Qt deletes on a theme change
++        this->setStyleSheet(QStringLiteral(" "));
+     }
+     else {
+-        if (styleSheet().isEmpty()) {
++        // The blank sheet above counts as empty
++        if (styleSheet().trimmed().isEmpty()) {
+             this->setStyleSheet(_defaultStyle);
+             _styleCache[state] = this->styleSheet();
+         }
+diff --git a/tests/src/Gui/CMakeLists.txt b/tests/src/Gui/CMakeLists.txt
+index 6d8e891fa..f689d3af4 100644
+--- a/tests/src/Gui/CMakeLists.txt
++++ b/tests/src/Gui/CMakeLists.txt
+@@ -38,6 +38,7 @@ setup_qt_test(ObjectSelection)
+ setup_qt_test(TranslatorLocale)
+ setup_qt_test(InputField)
+ setup_qt_test(QuantitySpinBox)
++setup_qt_test(StatefulLabel)
+ setup_qt_test(NumericLocaleConsumers)
+ 
+ target_link_libraries(Gui_tests_run PRIVATE
+diff --git a/tests/src/Gui/StatefulLabel.cpp b/tests/src/Gui/StatefulLabel.cpp
+new file mode 100644
+index 000000000..c697c85cf
+--- /dev/null
++++ b/tests/src/Gui/StatefulLabel.cpp
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <string>
++
++#include <QApplication>
++#include <QProxyStyle>
++#include <QSet>
++#include <QStyleFactory>
++#include <QTest>
++
++#include <App/Application.h>
++#include <Base/Color.h>
++
++#include <Gui/Widgets.h>
++#include <src/App/InitApplication.h>
++
++namespace
++{
++const std::string preferences = "User parameter:BaseApp/Preferences/Mod/TestStatefulLabel";
++
++class RecordingStyle: public QProxyStyle
++{
++public:
++    RecordingStyle()
++        : QProxyStyle(QStringLiteral("Fusion"))
++    {}
++
++    using QProxyStyle::polish;
++
++    void polish(QWidget* widget) override
++    {
++        polished.insert(widget);
++        QProxyStyle::polish(widget);
++    }
++
++    QSet<QWidget*> polished;
++};
++}  // namespace
++
++class testStatefulLabel: public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        tests::initApplication();
++    }
++
++    void init()
++    {
++        userColours()->SetUnsigned("Chosen", Base::Color::asPackedRGB<QColor>(Qt::magenta));
++        qApp->setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
++        qApp->setStyleSheet(QStringLiteral(
++            "Gui--StatefulLabel[state=\"empty\"] { color: blue; }"
++            "Gui--StatefulLabel[state=\"solver_failed\"] { color: red; font-weight: bold; }"
++        ));
++    }
++
++    void cleanup()
++    {
++        qApp->setStyleSheet(QString());
++        userColours()->RemoveUnsigned("Chosen");
++    }
++
++    void test_StateChangesAppearance()
++    {
++        Gui::StatefulLabel label;
++        registerStates(label);
++
++        for (int i = 0; i < 2; ++i) {
++            label.setState(QStringLiteral("empty"));
++            QCOMPARE(label.palette().color(QPalette::WindowText), QColor(Qt::blue));
++            QVERIFY(!label.font().bold());
++
++            label.setState(QStringLiteral("solver_failed"));
++            QCOMPARE(label.palette().color(QPalette::WindowText), QColor(Qt::red));
++            QVERIFY(label.font().bold());
++        }
++    }
++
++    void test_BoldDoesNotStickAfterUserColour()
++    {
++        Gui::StatefulLabel label;
++        registerStates(label);
++
++        label.setState(QStringLiteral("chosen"));
++        QCOMPARE(label.palette().color(QPalette::WindowText), QColor(Qt::magenta));
++
++        label.setState(QStringLiteral("solver_failed"));
++        QVERIFY(label.font().bold());
++
++        label.setState(QStringLiteral("empty"));
++        QCOMPARE(label.palette().color(QPalette::WindowText), QColor(Qt::blue));
++        QVERIFY(!label.font().bold());
++    }
++
++    void test_UnknownStateUsesDefaultStyle()
++    {
++        Gui::StatefulLabel label;
++        registerStates(label);
++        label.setDefaultStyle(QStringLiteral("Gui--StatefulLabel { color: cyan; }"));
++
++        label.setState(QStringLiteral("solver_failed"));
++        label.setState(QStringLiteral("unknown"));
++        QCOMPARE(label.palette().color(QPalette::WindowText), QColor(Qt::cyan));
++        QVERIFY(!label.font().bold());
++    }
++
++    void test_FollowsApplicationStyle_data()
++    {
++        QTest::addColumn<QString>("last");
++        QTest::newRow("application style sheet") << QStringLiteral("empty");
++        QTest::newRow("user colour") << QStringLiteral("chosen");
++    }
++
++    void test_FollowsApplicationStyle()
++    {
++        QFETCH(QString, last);
++        Gui::StatefulLabel label;
++        registerStates(label);
++        label.setState(QStringLiteral("empty"));
++        label.setState(last);
++
++        // The application deletes its former style here
++        auto style = new RecordingStyle;
++        qApp->setStyle(style);
++        QVERIFY(style->polished.contains(&label));
++
++        label.setState(QStringLiteral("empty"));
++        qApp->setStyleSheet(QStringLiteral("Gui--StatefulLabel[state=\"empty\"] { color: yellow; }"));
++        QCOMPARE(label.palette().color(QPalette::WindowText), QColor(Qt::yellow));
++    }
++
++private:
++    static ParameterGrp::handle userColours()
++    {
++        return App::GetApplication().GetParameterGroupByPath(preferences.c_str());
++    }
++
++    static void registerStates(Gui::StatefulLabel& label)
++    {
++        label.setParameterGroup(preferences);
++        label.registerState(QStringLiteral("empty"), QColor(Qt::black));
++        label.registerState(QStringLiteral("solver_failed"), QColor(Qt::black));
++        label.registerState(QStringLiteral("chosen"), QColor(Qt::black), std::string("Chosen"));
++    }
++};
++
++QTEST_MAIN(testStatefulLabel)
++
++#include "StatefulLabel.moc"
+-- 
+2.43.0
+

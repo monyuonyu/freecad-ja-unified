@@ -1,0 +1,438 @@
+From 19479a1f722697315c16c12f87d4052b1ce3a713 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 08:48:50 +0900
+Subject: [PATCH 572/802] Gui: drag the compass ring of the navigation cube to
+ turn the view about Z
+
+The navigation cube shows the compass ring of SoNaviCube with the setting
+"Show compass ring" (NaviCube/ShowCompass), on by default in the
+integrated environment and off in FreeCAD as before.
+
+Dragging the ring (or a label) turns the camera about the world Z axis
+through the focal point so that the ring follows the mouse; the elevation
+stays the same. A click on a label views from that direction, level, with
+the animation of the cube faces: south is the front view, north the rear,
+east the right and west the left. Hover colours and tooltips as on the
+cube. The labels are translatable (Gui::NaviCubeCompass "N", "E", "S",
+"W") and drawn again when the language changes, in the cube's font.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/NaviCube.cpp                          | 190 +++++++++++++++++-
+ src/Gui/NaviCube.h                            |   4 +
+ .../PreferencePages/DlgSettingsNavigation.cpp |   3 +
+ .../PreferencePages/DlgSettingsNavigation.ui  |  16 ++
+ src/Gui/View3DSettings.cpp                    |   4 +
+ 5 files changed, 215 insertions(+), 2 deletions(-)
+
+diff --git a/src/Gui/NaviCube.cpp b/src/Gui/NaviCube.cpp
+index 49b615c16..0d384e883 100644
+--- a/src/Gui/NaviCube.cpp
++++ b/src/Gui/NaviCube.cpp
+@@ -50,6 +50,7 @@
+ #include <QApplication>
+ #include <QCursor>
+ #include <QElapsedTimer>
++#include <QFontMetricsF>
+ #include <QImage>
+ #include <QMenu>
+ #include <QPainterPath>
+@@ -83,7 +84,8 @@ enum class FaceType
+     Main,
+     Edge,
+     Corner,
+-    Button
++    Button,
++    Compass
+ };
+ 
+ class NaviCubeImplementation
+@@ -93,6 +95,7 @@ public:
+     ~NaviCubeImplementation();
+     void createContextMenu(const std::vector<std::string>& cmd);
+     void createCubeFaceTextures();
++    void createCompassTextures(QFont font);
+ 
+     void moveToCorner(NaviCube::Corner c);
+     void setLabels(const std::vector<std::string>& labels);
+@@ -116,6 +119,7 @@ private:
+     bool hasDraggedPastThreshold(short x, short y) const;
+     void startCameraRotationDrag();
+     void updateCameraRotationDrag(short x, short y);
++    void updateCompassDrag(short x, short y);
+     PickId pickFace(short x, short y);
+ 
+     void prepare();
+@@ -161,6 +165,8 @@ public:
+     bool faceShading = false;
+     bool pickZones = false;
+     bool showTips = false;
++    bool showCompass = false;
++    QString compassLanguage;  // "N" in the language its labels were drawn in
+     PickId tipId = PickId::None;
+     void showTip(PickId pick);
+     QString tipText(PickId pick) const;
+@@ -180,7 +186,8 @@ private:
+     {
+         None,
+         MoveNaviCube,
+-        RotateCamera
++        RotateCamera,
++        TurnCompass
+     };
+ 
+     bool mouseDown = false;
+@@ -391,6 +398,17 @@ void NaviCube::setShowTips(bool show)
+     naviCubeImplementation->showTips = show;
+ }
+ 
++void NaviCube::setShowCompass(bool show)
++{
++    naviCubeImplementation->showCompass = show;
++    naviCubeImplementation->requestRedraw();
++}
++
++bool NaviCube::defaultShowCompass()
++{
++    return App::isSingleWorkbench();
++}
++
+ void NaviCube::setFaceShading(bool shading)
+ {
+     naviCubeImplementation->faceShading = shading;
+@@ -579,6 +597,12 @@ FaceType NaviCubeImplementation::getFaceType(PickId id) const
+         case PickId::Home:
+         case PickId::ViewMenu:
+             return FaceType::Button;
++        case PickId::CompassRing:
++        case PickId::CompassNorth:
++        case PickId::CompassEast:
++        case PickId::CompassSouth:
++        case PickId::CompassWest:
++            return FaceType::Compass;
+     }
+ }
+ 
+@@ -679,6 +703,18 @@ SbRotation NaviCubeImplementation::getFaceRotation(PickId id) const
+         case PickId::Home:
+         case PickId::ViewMenu:
+             return SbRotation();
++
++        // The directions of the compass: from the south (-Y) is from the front
++        case PickId::CompassNorth:
++            return getFaceRotation(PickId::Rear);
++        case PickId::CompassEast:
++            return getFaceRotation(PickId::Right);
++        case PickId::CompassSouth:
++            return getFaceRotation(PickId::Front);
++        case PickId::CompassWest:
++            return getFaceRotation(PickId::Left);
++        case PickId::CompassRing:
++            return SbRotation();
+     }
+ }
+ 
+@@ -834,6 +870,69 @@ void NaviCubeImplementation::createCubeFaceTextures()
+ 
+         soNaviCube->setLabelImage(pickId, SbVec2s(w, h), 4, pixels.data());
+     }
++    createCompassTextures(font);
++}
++
++namespace
++{
++/// The image as the textures of SoNaviCube take it: RGBA rows from the bottom
++std::vector<unsigned char> texturePixels(const QImage& image)
++{
++#if QT_VERSION < QT_VERSION_CHECK(6, 9, 0)
++    const QImage rgba = image.mirrored().convertToFormat(QImage::Format_RGBA8888);
++#else
++    const QImage rgba = image.flipped(Qt::Vertical).convertToFormat(QImage::Format_RGBA8888);
++#endif
++    const auto w = static_cast<size_t>(rgba.width());
++    std::vector<unsigned char> pixels(w * static_cast<size_t>(rgba.height()) * 4U);
++    for (int y = 0; y < rgba.height(); ++y) {
++        std::memcpy(pixels.data() + static_cast<size_t>(y) * w * 4U, rgba.constScanLine(y), w * 4U);
++    }
++    return pixels;
++}
++}  // namespace
++
++void NaviCubeImplementation::createCompassTextures(QFont font)
++{
++    // The four directions in the language of the user ("N" is 北 in Japanese). In a context of
++    // their own, kept out of the fallback by source text: "N" is also a unit of force
++    static const std::array<const char*, 4> letters = {
++        QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "N"),
++        QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "E"),
++        QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "S"),
++        QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "W"),
++    };
++    constexpr int texSize = 64;
++    compassLanguage = QApplication::translate("Gui::NaviCubeCompass", "N");
++    for (int i = 0; i < 4; ++i) {
++        const QString text = QApplication::translate("Gui::NaviCubeCompass", letters[i]);
++        QImage image(texSize, texSize, QImage::Format_ARGB32);
++        image.fill(qRgba(255, 255, 255, 0));
++        // As large as fits, the same for every letter
++        font.setPixelSize(texSize);
++        QFontMetricsF fm(font);
++        qreal widest = 1.0;
++        for (const char* letter : letters) {
++            const QRectF br
++                = fm.tightBoundingRect(QApplication::translate("Gui::NaviCubeCompass", letter));
++            widest = std::max({widest, br.width(), br.height()});
++        }
++        font.setPixelSize(std::max(8, static_cast<int>(texSize * 0.8 * texSize / widest)));
++        QPainter paint(&image);
++        paint.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
++        paint.setPen(Qt::white);
++        paint.setFont(font);
++        // Centered by the ink of the letter, not by the line of text
++        const QRectF ink = QFontMetricsF(font).tightBoundingRect(text);
++        const QPointF origin(
++            (texSize - ink.width()) / 2.0 - ink.left(),
++            (texSize - ink.height()) / 2.0 - ink.top()
++        );
++        paint.drawText(origin, text);
++        paint.end();
++        const std::vector<unsigned char> pixels = texturePixels(image);
++        soNaviCube->setCompassLabelImage(i, SbVec2s(texSize, texSize), 4, pixels.data());
++    }
+ }
+ 
+ void NaviCubeImplementation::setSize(int size)
+@@ -859,6 +958,11 @@ void NaviCubeImplementation::prepare()
+ 
+ bool NaviCubeImplementation::readyToRender()
+ {
++    // The labels of the compass again when the language changed
++    if (prepared && showCompass
++        && QApplication::translate("Gui::NaviCubeCompass", "N") != compassLanguage) {
++        prepared = false;
++    }
+     prepare();
+     return prepared;
+ }
+@@ -883,6 +987,7 @@ bool NaviCubeImplementation::populateRenderParams(
+     soNaviCube->showButtons = hovering || !buttonsOnHover;
+     soNaviCube->faceShading = faceShading;
+     soNaviCube->pickZones = pickZones;
++    soNaviCube->showCompass = showCompass;
+     soNaviCube->hiliteId = static_cast<int>(hiliteId);
+     soNaviCube->baseColor.setValue(baseColor.redF(), baseColor.greenF(), baseColor.blueF());
+     soNaviCube->baseAlpha = static_cast<float>(baseColor.alphaF());
+@@ -992,6 +1097,10 @@ bool NaviCubeImplementation::mousePressed(short x, short y)
+         || faceType == FaceType::Corner;
+     dragMode = dragAllowed ? (draggable ? MouseDragMode::MoveNaviCube : MouseDragMode::RotateCamera)
+                            : MouseDragMode::None;
++    if (faceType == FaceType::Compass) {
++        // The ring and its labels turn the view about the vertical axis
++        dragMode = draggable ? MouseDragMode::MoveNaviCube : MouseDragMode::TurnCompass;
++    }
+     return true;
+ }
+ 
+@@ -1126,6 +1235,9 @@ bool NaviCubeImplementation::mouseReleased(short x, short y)
+             }
+         }
+         resetClickState();
++        if (releasedDragMode == MouseDragMode::TurnCompass) {
++            setHilite(pickFace(x, y));
++        }
+     }
+     else {
+         PickId pickId = pickFace(x, y);
+@@ -1158,6 +1270,14 @@ bool NaviCubeImplementation::mouseReleased(short x, short y)
+             }
+             setHilite(PickId::None);
+         }
++        else if (faceType == FaceType::Compass) {
++            // A direction: view from there, level. A click on the ring itself does nothing
++            resetClickState();
++            if (pickId != PickId::CompassRing) {
++                viewer->setCameraOrientation(getFaceRotation(pickId));
++            }
++            setHilite(pickId);
++        }
+         else if (faceType == FaceType::Button) {
+             // Handle the menu
+             if (pickId == PickId::ViewMenu) {
+@@ -1272,6 +1392,40 @@ void NaviCubeImplementation::updateCameraRotationDrag(short x, short y)
+     requestRedraw(false);
+ }
+ 
++void NaviCubeImplementation::updateCompassDrag(short x, short y)
++{
++    const qreal size = getPhysicalCubeWidgetSize();
++    SoCamera* camera = viewer->getSoRenderManager()->getCamera();
++    if (size <= 0 || !camera || (x == lastDragPos[0] && y == lastDragPos[1])) {
++        return;
++    }
++    // The cube is drawn in a square of the size around (0, 0); the ring is projected in it from
++    // 0 to 1, y up
++    const auto toOverlay = [size](short px, short py) {
++        return SbVec2f(
++            0.5F + static_cast<float>(px) / static_cast<float>(size),
++            0.5F + static_cast<float>(py) / static_cast<float>(size)
++        );
++    };
++    populateRenderParams(1.0F, 0, 0, static_cast<int>(size), static_cast<int>(size));
++    const float angle
++        = soNaviCube->compassAngleDelta(toOverlay(lastDragPos[0], lastDragPos[1]), toOverlay(x, y));
++    lastDragPos = SbVec2s(x, y);
++    if (angle == 0.0F) {
++        return;
++    }
++
++    // The ring follows the mouse: the world turns by the angle about its Z axis, so the camera
++    // turns the other way about the focal point. Its elevation stays the same
++    const SbRotation turn(SbVec3f(0.0F, 0.0F, 1.0F), -angle);
++    const SbVec3f focal = viewer->getFocalPoint();
++    SbVec3f offset;
++    turn.multVec(camera->position.getValue() - focal, offset);
++    camera->orientation = camera->orientation.getValue() * turn;
++    camera->position = focal + offset;
++    requestRedraw(false);
++}
++
+ bool NaviCubeImplementation::mouseMoved(short x, short y)
+ {
+     qreal physicalCubeWidgetSize = getPhysicalCubeWidgetSize();
+@@ -1325,6 +1479,20 @@ bool NaviCubeImplementation::mouseMoved(short x, short y)
+         return true;
+     }
+ 
++    if (mouseDown && dragMode == MouseDragMode::TurnCompass) {
++        if (!dragStarted && hasDraggedPastThreshold(x, y)) {
++            dragStarted = true;
++            if (auto* navigation = viewer->navigationStyle()) {
++                navigation->stopAnimating();
++            }
++            setHilite(PickId::CompassRing);
++        }
++        if (dragStarted) {
++            updateCompassDrag(x, y);
++        }
++        return true;
++    }
++
+     // Button controls do not start drags, but NaviCube still owns the mouse sequence until release.
+     return mouseDown;
+ }
+@@ -1404,6 +1572,24 @@ QString NaviCubeImplementation::tipText(PickId pick) const
+             return tr("Home view");
+         case PickId::ViewMenu:
+             return tr("More views and settings");
++        case PickId::CompassRing:
++            return tr("Drag to turn the view around the vertical axis");
++        case PickId::CompassNorth:
++        case PickId::CompassEast:
++        case PickId::CompassSouth:
++        case PickId::CompassWest: {
++            (void)QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "north");
++            (void)QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "east");
++            (void)QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "south");
++            (void)QT_TRANSLATE_NOOP("Gui::NaviCubeCompass", "west");
++            const char* direction = pick == PickId::CompassNorth ? "north"
++                : pick == PickId::CompassEast                    ? "east"
++                : pick == PickId::CompassSouth                   ? "south"
++                                                                 : "west";
++            return tr("View from the %1")
++                       .arg(QApplication::translate("Gui::NaviCubeCompass", direction))
++                + QLatin1Char('\n') + tr("Drag to turn the view around the vertical axis");
++        }
+         default:
+             return {};
+     }
+diff --git a/src/Gui/NaviCube.h b/src/Gui/NaviCube.h
+index 434b124c5..0e8a82825 100644
+--- a/src/Gui/NaviCube.h
++++ b/src/Gui/NaviCube.h
+@@ -83,6 +83,10 @@ public:
+     void setPickZones(bool zones);
+     /// Tell in a tooltip what a click on the part under the mouse does
+     void setShowTips(bool show);
++    /// Show a compass ring around the base of the cube: dragging it turns the view about the
++    /// vertical axis, a click on a direction (north +Y, east +X, south, west) views from there
++    void setShowCompass(bool show);
++    static bool defaultShowCompass();
+     // Label order: front, top, right, rear, bottom, left
+     void setNaviCubeLabels(const std::vector<std::string>& labels);
+     static void setNaviCubeCommands(const std::vector<std::string>& cmd);
+diff --git a/src/Gui/PreferencePages/DlgSettingsNavigation.cpp b/src/Gui/PreferencePages/DlgSettingsNavigation.cpp
+index 3d26b29c4..831ef0676 100644
+--- a/src/Gui/PreferencePages/DlgSettingsNavigation.cpp
++++ b/src/Gui/PreferencePages/DlgSettingsNavigation.cpp
+@@ -138,6 +138,7 @@ void DlgSettingsNavigation::saveSettings()
+     ui->prefCubeSize->onSave();
+     ui->naviCubeBaseColor->onSave();
+     ui->naviCubeInactiveOpacity->onSave();
++    ui->naviCubeCompass->onSave();
+     ui->legacySpaceMouseDevices->onSave();
+     if (property("LegacySpaceMouse").toBool() != ui->legacySpaceMouseDevices->isChecked()) {
+         requireRestart();
+@@ -193,9 +194,11 @@ void DlgSettingsNavigation::loadSettings()
+         Base::Color::fromPackedRGBA<QColor>(static_cast<uint32_t>(NaviCube::defaultBaseColor()))
+     );
+     ui->naviCubeInactiveOpacity->setValue(NaviCube::defaultInactiveOpacity());
++    ui->naviCubeCompass->setChecked(NaviCube::defaultShowCompass());
+     ui->prefCubeSize->onRestore();
+     ui->naviCubeBaseColor->onRestore();
+     ui->naviCubeInactiveOpacity->onRestore();
++    ui->naviCubeCompass->onRestore();
+     ui->legacySpaceMouseDevices->onRestore();
+     setProperty("LegacySpaceMouse", ui->legacySpaceMouseDevices->isChecked());
+ 
+diff --git a/src/Gui/PreferencePages/DlgSettingsNavigation.ui b/src/Gui/PreferencePages/DlgSettingsNavigation.ui
+index 8e0d2bb24..76d2fc8f3 100644
+--- a/src/Gui/PreferencePages/DlgSettingsNavigation.ui
++++ b/src/Gui/PreferencePages/DlgSettingsNavigation.ui
+@@ -273,6 +273,22 @@
+         </property>
+        </widget>
+       </item>
++      <item row="4" column="0" colspan="2">
++       <widget class="Gui::PrefCheckBox" name="naviCubeCompass">
++        <property name="toolTip">
++         <string>Shows a ring with the directions north, east, south and west around the base of the cube. Drag the ring to turn the view around the vertical axis, click a direction to view from there</string>
++        </property>
++        <property name="text">
++         <string>Show compass ring</string>
++        </property>
++        <property name="prefEntry" stdset="0">
++         <cstring>ShowCompass</cstring>
++        </property>
++        <property name="prefPath" stdset="0">
++         <cstring>NaviCube</cstring>
++        </property>
++       </widget>
++      </item>
+      </layout>
+     </widget>
+    </item>
+diff --git a/src/Gui/View3DSettings.cpp b/src/Gui/View3DSettings.cpp
+index 1b5dccc38..b6bed4564 100644
+--- a/src/Gui/View3DSettings.cpp
++++ b/src/Gui/View3DSettings.cpp
+@@ -614,6 +614,7 @@ void NaviCubeSettings::applySettings()
+     parameterChanged("FaceShading");
+     parameterChanged("PickZones");
+     parameterChanged("ShowTips");
++    parameterChanged("ShowCompass");
+     parameterChanged("TextFront");  // Updates all labels
+ }
+ 
+@@ -639,6 +640,9 @@ void NaviCubeSettings::parameterChanged(const char* Name)
+     else if (strcmp(Name, "ShowTips") == 0) {
+         nc->setShowTips(hGrp->GetBool("ShowTips", modern));
+     }
++    else if (strcmp(Name, "ShowCompass") == 0) {
++        nc->setShowCompass(hGrp->GetBool("ShowCompass", NaviCube::defaultShowCompass()));
++    }
+     else if (strcmp(Name, "CornerNaviCube") == 0) {
+         nc->setCorner(static_cast<NaviCube::Corner>(hGrp->GetInt("CornerNaviCube", 1)));
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,204 @@
+From 5b32ababa16d5f4771e0e079abb4cc8c1413848c Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Tue, 20 Oct 2026 10:30:22 +0200
+Subject: [PATCH 639/802] Assembly: traverse plain groups when listing
+ component candidates
+
+A plain group containing the active assembly was rejected as an ancestor
+before its subtree was visited, hiding unrelated sibling components.
+
+Allow traversal of structural DocumentObjectGroup ancestors. Their rows
+remain noninsertable and each child still receives the dependency check.
+Keep real Part/Assembly ancestors and actual dependents excluded.
+
+Five permanent GUI cases change from two failures to all passing. Two
+additional controls perform actual root/grouped component insertion and
+check membership, source identity and geometry. Existing insertion23 passes.
+Headless test discovery retains the established GUI-only skip guard.
+
+Fix https://github.com/FreeCAD/FreeCAD/issues/26537
+
+Assisted-by: GPT-6 (Codex)
+---
+ .../AssemblyTests/TestGroupedInsertGui.py     | 119 ++++++++++++++++++
+ src/Mod/Assembly/CMakeLists.txt               |   1 +
+ src/Mod/Assembly/CommandInsertLink.py         |   6 +-
+ src/Mod/Assembly/TestAssemblyWorkbench.py     |   2 +
+ 4 files changed, 127 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Assembly/AssemblyTests/TestGroupedInsertGui.py
+
+diff --git a/src/Mod/Assembly/AssemblyTests/TestGroupedInsertGui.py b/src/Mod/Assembly/AssemblyTests/TestGroupedInsertGui.py
+new file mode 100644
+index 000000000..658326c23
+--- /dev/null
++++ b/src/Mod/Assembly/AssemblyTests/TestGroupedInsertGui.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Insert Component tree regressions for assemblies organized in plain groups."""
++
++import unittest
++
++import FreeCAD as App
++
++if App.GuiUp:
++    import FreeCADGui as Gui
++    import AssemblyGui  # noqa: F401
++    import Part  # noqa: F401
++    import CommandInsertLink
++    from PySide import QtCore, QtWidgets
++
++
++@unittest.skipIf(not App.GuiUp, "GUI tests require FreeCAD GUI mode")
++class TestGroupedAssemblyInsert(unittest.TestCase):
++    def setUp(self):
++        self.previous = App.activeDocument().Name if App.activeDocument() else None
++        self.doc = App.newDocument("GroupedAssembly26537")
++        self.assembly = self.doc.addObject("Assembly::AssemblyObject", "Assembly")
++        self.source = self.doc.addObject("App::Part", "SourcePart")
++        self.source.newObject("Part::Box", "SourceBox")
++        self.task = None
++        self.form = None
++        pref = CommandInsertLink.Preferences.preferences()
++        self.saved_preferences = {
++            key: pref.GetBool(key) if key in pref.GetBools() else None
++            for key in ("InsertShowOnlyParts", "InsertRigidSubAssemblies")
++        }
++
++    def tearDown(self):
++        try:
++            if self.task is not None:
++                try:
++                    self.task.reject()
++                finally:
++                    self.form.deleteLater()
++                    self.task.deleteLater()
++                    QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
++                    QtWidgets.QApplication.processEvents()
++        finally:
++            pref = CommandInsertLink.Preferences.preferences()
++            for key, value in self.saved_preferences.items():
++                if value is None:
++                    pref.RemBool(key)
++                else:
++                    pref.SetBool(key, value)
++            if self.doc.Name in App.listDocuments():
++                App.closeDocument(self.doc.Name)
++            if self.previous in App.listDocuments():
++                App.setActiveDocument(self.previous)
++
++    def _listed(self, only_parts=False):
++        self.doc.recompute()
++        self.task = CommandInsertLink.TaskAssemblyInsertLink(
++            self.assembly, Gui.activeDocument().activeView())
++        # Keep both native QObject wrappers until normal task teardown.
++        self.form = self.task.form
++        self.form.CheckBox_ShowOnlyParts.setChecked(only_parts)
++        self.task.buildPartList()
++        listed = set()
++        iterator = QtWidgets.QTreeWidgetItemIterator(self.form.partList)
++        while iterator.value():
++            item = iterator.value()
++            obj = item.data(0, QtCore.Qt.UserRole)
++            if obj is not None:
++                listed.add((obj.Document.Name, obj.Name))
++            iterator += 1
++        return listed
++
++    def _key(self, obj):
++        return (obj.Document.Name, obj.Name)
++
++    def test_root_level_source_control(self):
++        listed = self._listed()
++        self.assertIn(self._key(self.source), listed)
++        self.assertNotIn(self._key(self.assembly), listed)
++
++    def test_same_plain_group_sibling_is_available(self):
++        group = self.doc.addObject("App::DocumentObjectGroup", "Group")
++        group.Group = [self.assembly, self.source]
++        self.assertIn(group, self.assembly.InListRecursive)
++        self.assertNotIn(self.source, self.assembly.InListRecursive)
++        listed = self._listed()
++        self.assertIn(self._key(self.source), listed)
++        self.assertNotIn(self._key(self.assembly), listed)
++        self.assertNotIn(self._key(group), listed)
++
++    def test_nested_plain_group_sibling_is_available_in_parts_filter(self):
++        outer = self.doc.addObject("App::DocumentObjectGroup", "Outer")
++        inner = self.doc.addObject("App::DocumentObjectGroup", "Inner")
++        outer.Group = [self.assembly, inner]
++        inner.Group = [self.source]
++        self.assertIn(outer, self.assembly.InListRecursive)
++        self.assertNotIn(self.source, self.assembly.InListRecursive)
++        listed = self._listed(only_parts=True)
++        self.assertIn(self._key(self.source), listed)
++        self.assertNotIn(self._key(self.assembly), listed)
++        self.assertNotIn(self._key(outer), listed)
++        self.assertNotIn(self._key(inner), listed)
++
++    def test_real_part_ancestor_remains_unavailable(self):
++        parent = self.doc.addObject("App::Part", "ParentPart")
++        parent.addObject(self.assembly)
++        self.assertIn(parent, self.assembly.InListRecursive)
++        listed = self._listed()
++        self.assertNotIn(self._key(parent), listed)
++        self.assertNotIn(self._key(self.assembly), listed)
++        self.assertIn(self._key(self.source), listed)
++
++    def test_real_assembly_ancestor_remains_unavailable(self):
++        parent = self.doc.addObject("Assembly::AssemblyObject", "ParentAssembly")
++        parent.addObject(self.assembly)
++        self.assertIn(parent, self.assembly.InListRecursive)
++        listed = self._listed()
++        self.assertNotIn(self._key(parent), listed)
++        self.assertNotIn(self._key(self.assembly), listed)
++        self.assertIn(self._key(self.source), listed)
+diff --git a/src/Mod/Assembly/CMakeLists.txt b/src/Mod/Assembly/CMakeLists.txt
+index 975da1c33..d66190593 100644
+--- a/src/Mod/Assembly/CMakeLists.txt
++++ b/src/Mod/Assembly/CMakeLists.txt
+@@ -60,6 +60,7 @@ SET(AssemblyTests_SRCS
+     AssemblyTests/TestCore.py
+     AssemblyTests/TestCommandCreateView.py
+     AssemblyTests/TestCommandInsertLink.py
++    AssemblyTests/TestGroupedInsertGui.py
+     AssemblyTests/TestSimulationExport.py
+     AssemblyTests/mocks/__init__.py
+     AssemblyTests/mocks/MockGui.py
+diff --git a/src/Mod/Assembly/CommandInsertLink.py b/src/Mod/Assembly/CommandInsertLink.py
+index 899a0debe..e0e298871 100644
+--- a/src/Mod/Assembly/CommandInsertLink.py
++++ b/src/Mod/Assembly/CommandInsertLink.py
+@@ -244,7 +244,11 @@ class TaskAssemblyInsertLink(QtCore.QObject):
+                     if obj == self.assembly:
+                         continue  # Skip current assembly
+ 
+-                    if obj in self.assembly.InListRecursive:
++                    # Plain groups are not insertable; traverse them so unrelated
++                    # siblings of the active assembly remain available.
++                    if obj in self.assembly.InListRecursive and not obj.isDerivedFrom(
++                        "App::DocumentObjectGroup"
++                    ):
+                         continue  # Prevent dependency loop.
+                         # For instance if asm1/asm2 with asm2 active, we don't want to have asm1 in the list
+ 
+diff --git a/src/Mod/Assembly/TestAssemblyWorkbench.py b/src/Mod/Assembly/TestAssemblyWorkbench.py
+index 6608609fe..c7af7b866 100644
+--- a/src/Mod/Assembly/TestAssemblyWorkbench.py
++++ b/src/Mod/Assembly/TestAssemblyWorkbench.py
+@@ -25,11 +25,13 @@ import TestApp
+ 
+ from AssemblyTests.TestCore import TestCore
+ from AssemblyTests.TestCommandInsertLink import TestCommandInsertLink
++from AssemblyTests.TestGroupedInsertGui import TestGroupedAssemblyInsert
+ from AssemblyTests.TestCommandCreateView import TestCommandCreateView
+ from AssemblyTests.TestSimulationExport import TestSimulationExport
+ 
+ # Use the modules so that code checkers don't complain (flake8)
+ True if TestCore else False
+ True if TestCommandInsertLink else False
++True if TestGroupedAssemblyInsert else False
+ True if TestCommandCreateView else False
+ True if TestSimulationExport else False
+-- 
+2.43.0
+

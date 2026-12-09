@@ -1,0 +1,225 @@
+From b2d2d7ac3e32391e670f981a88a53f67100b9771 Mon Sep 17 00:00:00 2001
+From: Robert Blenis <r.blenis@radlab1.com>
+Date: Fri, 9 Oct 2026 06:29:13 -0400
+Subject: [PATCH 591/802] TechDraw: don't mark unchanged drawings modified on
+ open
+
+Opening a drawing left it dirty even with no edits. Skip writes
+that don't change anything (dimension refs, Visibility, projection
+X/Y), and wait for the whole group's HLR before positioning items.
+
+Assisted-by: grok-4.7 (xAI)
+
+Adapted for freecad-plus: the ViewProviderPage.cpp hunk re-made for our LF copy of the file (upstream has CRLF), and the CMakeLists.txt / TestTechDrawApp.py hunks re-placed because our tree has no TDTest/PythonFeatureTest.py.
+---
+ src/Gui/ViewProviderDocumentObject.cpp        |  7 ++-
+ src/Mod/TechDraw/App/DrawProjGroupItem.cpp    | 21 +++++--
+ src/Mod/TechDraw/App/DrawViewDimension.cpp    | 13 ++++
+ src/Mod/TechDraw/CMakeLists.txt               |  1 +
+ src/Mod/TechDraw/Gui/ViewProviderPage.cpp     |  7 ++-
+ .../TDTest/DrawViewDimensionRestoreTest.py    | 63 +++++++++++++++++++
+ src/Mod/TechDraw/TestTechDrawApp.py           |  1 +
+ 7 files changed, 105 insertions(+), 8 deletions(-)
+ create mode 100644 src/Mod/TechDraw/TDTest/DrawViewDimensionRestoreTest.py
+
+diff --git a/src/Gui/ViewProviderDocumentObject.cpp b/src/Gui/ViewProviderDocumentObject.cpp
+index eb7db185d..caac16374 100644
+--- a/src/Gui/ViewProviderDocumentObject.cpp
++++ b/src/Gui/ViewProviderDocumentObject.cpp
+@@ -359,8 +359,11 @@ void ViewProviderDocumentObject::show()
+         return;
+     }
+ 
+-    // use this bit to check whether 'Visibility' must be adjusted
+-    if (!Visibility.testStatus(App::Property::User2)) {
++    // use this bit to check whether 'Visibility' must be adjusted.
++    // PropertyBool::setValue signals even when the stored value does not
++    // change, and TouchDocument then marks the Gui document modified.
++    // Showing an object that is already visible must not ask the user to save.
++    if (!Visibility.testStatus(App::Property::User2) && !Visibility.getValue()) {
+         Visibility.setStatus(App::Property::User2, true);
+         Visibility.setValue(true);
+         Visibility.setStatus(App::Property::User2, false);
+diff --git a/src/Mod/TechDraw/App/DrawProjGroupItem.cpp b/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
+index f65da082c..e611ad016 100644
+--- a/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
++++ b/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
+@@ -142,7 +142,12 @@ void DrawProjGroupItem::postHlrTasks()
+     if (pGroup) {
+         //DPGI has no geometry until HLR has finished, and the DPG can not properly
+         //AutoDistibute until all its items have geometry.
+-        autoPosition();
++        // Positioning now, while a sibling is still in HLR, uses that
++        // sibling's empty or stale size and moves this view. After the last
++        // item reports ready, the group repositions every item anyway.
++        if (!pGroup->waitingForChildren()) {
++            autoPosition();
++        }
+ 
+         pGroup->reportReady();     //tell the parent DPG we are ready
+     }
+@@ -160,11 +165,17 @@ void DrawProjGroupItem::autoPosition()
+     Base::Vector3d newPos;
+     if (pGroup && pGroup->AutoDistribute.getValue()) {
+         newPos = pGroup->getXYPosition(Type.getValueAsString());
+-        X.setValue(newPos.x);
+-        Y.setValue(newPos.y);
++        // This runs after every HLR pass, including the one after a file is
++        // opened. Writing the same X/Y touches the view and marks the
++        // document modified, so only write a position that moved.
++        if (!DrawUtil::fpCompare(X.getValue(), newPos.x)
++            || !DrawUtil::fpCompare(Y.getValue(), newPos.y)) {
++            X.setValue(newPos.x);
++            Y.setValue(newPos.y);
++            purgeTouched();               //prevents "still touched after recompute" message
++            pGroup->purgeTouched();  //changing dpgi x, y marks parent dpg as touched
++        }
+         requestPaint();
+-        purgeTouched();               //prevents "still touched after recompute" message
+-        pGroup->purgeTouched();  //changing dpgi x, y marks parent dpg as touched
+     }
+ }
+ 
+diff --git a/src/Mod/TechDraw/App/DrawViewDimension.cpp b/src/Mod/TechDraw/App/DrawViewDimension.cpp
+index dd8a7c4c9..ccd01e49d 100644
+--- a/src/Mod/TechDraw/App/DrawViewDimension.cpp
++++ b/src/Mod/TechDraw/App/DrawViewDimension.cpp
+@@ -1854,6 +1854,14 @@ void DrawViewDimension::setReferences2d(const ReferenceVector& refsAll)
+         subNames.push_back(ref.getSubName());
+     }
+ 
++    // Autocorrect calls this with the reference that is already stored.
++    // PropertyLinkSubList::setValues signals even then, which marks the
++    // document modified.
++    if (objects == References2D.getValues() && subNames == References2D.getSubValues()) {
++        m_referencesCorrect = true;
++        return;
++    }
++
+     References2D.setValues(objects, subNames);
+     m_referencesCorrect = true;
+ }
+@@ -1888,6 +1896,11 @@ void DrawViewDimension::setReferences3d(const ReferenceVector &refsAll)
+         }
+     }
+ 
++    if (objects == References3D.getValues() && subNames == References3D.getSubValues()) {
++        m_referencesCorrect = true;
++        return;
++    }
++
+     References3D.setValues(objects, subNames);
+     m_referencesCorrect = true;
+ }
+diff --git a/src/Mod/TechDraw/CMakeLists.txt b/src/Mod/TechDraw/CMakeLists.txt
+index 3385e1f07..5363b6cff 100644
+--- a/src/Mod/TechDraw/CMakeLists.txt
++++ b/src/Mod/TechDraw/CMakeLists.txt
+@@ -186,6 +186,7 @@ SET(TDTest_SRCS
+     TDTest/DrawViewSymbolTest.py
+     TDTest/DrawViewDraftTest.py
+     TDTest/DrawViewDimensionTest.py
++    TDTest/DrawViewDimensionRestoreTest.py
+     TDTest/DrawViewPartTest.py
+     TDTest/DrawViewSectionTest.py
+     TDTest/DrawViewBalloonTest.py
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderPage.cpp b/src/Mod/TechDraw/Gui/ViewProviderPage.cpp
+index d776ca60d..13bd4b5c9 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderPage.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderPage.cpp
+@@ -320,7 +320,12 @@ bool ViewProviderPage::showMDIViewPage()
+ 
+     setGrid();
+ 
+-    Visibility.setValue(true);
++    // PropertyBool::setValue signals even when the value does not change, and
++    // that marks the Gui document modified. Showing a page that is already
++    // visible must not ask the user to save.
++    if (!Visibility.getValue()) {
++        Visibility.setValue(true);
++    }
+ 
+     return true;
+ }
+diff --git a/src/Mod/TechDraw/TDTest/DrawViewDimensionRestoreTest.py b/src/Mod/TechDraw/TDTest/DrawViewDimensionRestoreTest.py
+new file mode 100644
+index 000000000..11e75994a
+--- /dev/null
++++ b/src/Mod/TechDraw/TDTest/DrawViewDimensionRestoreTest.py
+@@ -0,0 +1,63 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++import os
++import tempfile
++import unittest
++
++import FreeCAD
++
++
++class _Observer:
++    def __init__(self):
++        self.hits = []
++
++    def slotChangedObject(self, obj, prop):
++        document = getattr(obj, "Document", None)
++        if document is not None and getattr(document, "Restoring", False):
++            return
++        if prop in ("References2D", "SavedGeometry", "BoxCorners"):
++            self.hits.append((obj.Name, prop))
++
++
++class DrawViewDimensionRestoreTest(unittest.TestCase):
++    def test_reopen_does_not_rewrite_reference(self):
++        """Opening a drawing must not rewrite an unchanged dimension reference."""
++        from TDTest.TechDrawTestUtilities import createPageWithSVGTemplate
++
++        doc = FreeCAD.newDocument("TDDimRestore")
++        try:
++            doc.addObject("Part::Box", "Box")
++            page = createPageWithSVGTemplate(doc)
++            view = doc.addObject("TechDraw::DrawViewPart", "View")
++            page.addView(view)
++            view.Source = [doc.Box]
++            dimension = doc.addObject("TechDraw::DrawViewDimension", "Dimension")
++            page.addView(dimension)
++            dimension.Type = "Distance"
++            dimension.References2D = [(view, "Edge1")]
++            doc.recompute()
++            self.assertEqual(dimension.References2D[0][1], ("Edge1",))
++
++            saved = os.path.join(tempfile.mkdtemp(prefix="td-dim-restore-"), "dim.FCStd")
++            doc.saveAs(saved)
++        finally:
++            FreeCAD.closeDocument("TDDimRestore")
++
++        observer = _Observer()
++        FreeCAD.addDocumentObserver(observer)
++        try:
++            reopened = FreeCAD.openDocument(saved)
++            reopened.recompute()
++            self.assertEqual(observer.hits, [])
++            restored = reopened.getObject("Dimension")
++            self.assertEqual(restored.References2D[0][1], ("Edge1",))
++            # A real reference change must still be stored.
++            restored.References2D = [(reopened.getObject("View"), "Edge2")]
++            self.assertEqual(restored.References2D[0][1], ("Edge2",))
++            FreeCAD.closeDocument(reopened.Name)
++        finally:
++            FreeCAD.removeDocumentObserver(observer)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/TechDraw/TestTechDrawApp.py b/src/Mod/TechDraw/TestTechDrawApp.py
+index 0926e253e..08980cb07 100644
+--- a/src/Mod/TechDraw/TestTechDrawApp.py
++++ b/src/Mod/TechDraw/TestTechDrawApp.py
+@@ -31,4 +31,5 @@ from TDTest.DrawViewSymbolTest import DrawViewSymbolTest  # noqa: F401
+ from TDTest.DrawViewDraftTest import DrawViewDraftTest  # noqa: F401
+ from TDTest.DrawProjectionGroupTest import DrawProjectionGroupTest  # noqa: F401
+ from TDTest.DrawViewScaleTypeTest import DrawViewScaleTypeTest  # noqa: F401
++from TDTest.DrawViewDimensionRestoreTest import DrawViewDimensionRestoreTest  # noqa: F401
+ 
+-- 
+2.43.0
+

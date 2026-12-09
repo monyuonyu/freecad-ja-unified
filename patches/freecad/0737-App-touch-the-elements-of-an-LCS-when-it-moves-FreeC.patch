@@ -1,0 +1,119 @@
+From 694adcb8fdcca6fe9486d6bcddf5cda36f7c9e15 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:27:40 +0900
+Subject: [PATCH 737/802] App: touch the elements of an LCS when it moves
+ (FreeCAD#31919)
+
+A sketch that uses an axis, plane or point of a Local Coordinate System
+as external geometry depends on that element only. The element moves
+with the LCS while its own placement stays, so moving the LCS (e.g. by
+its AttachmentOffset) left the sketch out of date until it was
+recomputed by hand.
+
+When the Placement of the LCS really changes (not on restore, undo or
+the same value set again), touch its datum elements so their dependents
+are recomputed. Test: TestPartApp.PartAttachNestedLCS.testSketchFollowsMovedLCS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Datums.cpp          | 28 ++++++++++++++++++++++++++++
+ src/App/Datums.h            |  6 ++++++
+ src/Mod/Part/TestPartApp.py | 24 ++++++++++++++++++++++++
+ 3 files changed, 58 insertions(+)
+
+diff --git a/src/App/Datums.cpp b/src/App/Datums.cpp
+index da91e3c98..bc7d20e2f 100644
+--- a/src/App/Datums.cpp
++++ b/src/App/Datums.cpp
+@@ -236,6 +236,34 @@ short LocalCoordinateSystem::mustExecute() const
+     return DocumentObject::mustExecute();
+ }
+ 
++void LocalCoordinateSystem::onBeforeChange(const Property* prop)
++{
++    if (prop == &Placement) {
++        placementBefore = Placement.getValue();
++    }
++    GeoFeature::onBeforeChange(prop);
++}
++
++void LocalCoordinateSystem::onChanged(const Property* prop)
++{
++    // An object that uses an axis, plane or point of the LCS (a sketch's external geometry)
++    // depends on the element only. The element moves with the LCS while its own placement stays,
++    // so nothing told the user that it is out of date (#31919): touch the elements when the LCS
++    // really moves. Not for the same value set again, or the recompute that the touch starts
++    // (which recomputes the LCS once more) would touch them again.
++    if (prop == &Placement && !isRestoring() && getDocument()
++        && !getDocument()->testStatus(Document::Restoring)
++        && !getDocument()->isPerformingTransaction()
++        && !(Placement.getValue() == placementBefore)) {
++        for (auto obj : OriginFeatures.getValues()) {
++            if (obj && obj->isAttachedToDocument()) {
++                obj->touch();
++            }
++        }
++    }
++    GeoFeature::onChanged(prop);
++}
++
+ App::DocumentObjectExecReturn* LocalCoordinateSystem::execute()
+ {
+     try {  // try to find all base axis and planes in the origin
+diff --git a/src/App/Datums.h b/src/App/Datums.h
+index b253a7018..7e6234b7c 100644
+--- a/src/App/Datums.h
++++ b/src/App/Datums.h
+@@ -232,8 +232,14 @@ protected:
+     /// Removes all planes and axis if they are still linked to the document
+     void unsetupObject() override;
+     void onDocumentRestored() override;
++    void onBeforeChange(const Property* prop) override;
++    /// Touches the datum elements when the LCS moves (see the .cpp)
++    void onChanged(const Property* prop) override;
+ 
+ private:
++    /// Placement before the change being made, to tell a move from setting the same value again
++    Base::Placement placementBefore;
++
+     struct SetupData;
+     void setupDatumElement(App::PropertyLink& featProp, const SetupData& data);
+ 
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index fb362b6f1..bf157e67e 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -1138,6 +1138,30 @@ class PartAttachNestedLCS(unittest.TestCase):
+         normal = feat.Placement.Rotation.multVec(FreeCAD.Vector(0, 0, 1))
+         self.assertAlmostEqual(abs(normal.y), 1.0, places=9, msg=str(normal))
+         self.assertAlmostEqual(feat.Placement.Base.y, 2.0, places=9)
++    def testSketchFollowsMovedLCS(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/31919
++        # A sketch that uses a point of an LCS as external geometry depends on the point only,
++        # which moves with the LCS while its own placement stays: a normal recompute must still
++        # bring the sketch along.
++        try:
++            import Sketcher  # noqa: F401
++        except ImportError:
++            self.skipTest("Sketcher is not available")
++        lcs = self.Doc.addObject("Part::LocalCoordinateSystem", "LCS")
++        lcs.Placement.Base = FreeCAD.Vector(50, 100, 0)
++        origin = [o for o in lcs.OriginFeatures if o.Role == "Origin"][0]
++        sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch")
++        sketch.addExternal(origin.Name, "")
++        self.Doc.recompute()
++
++        def points():
++            return [(round(g.X, 6), round(g.Y, 6)) for g in sketch.ExternalGeo if hasattr(g, "X")]
++
++        self.assertEqual(points(), [(50, 100)])
++        lcs.Placement.Base = FreeCAD.Vector(70, 100, 0)
++        self.Doc.recompute()
++        self.assertEqual(points(), [(70, 100)])
++        self.assertNotIn("Touched", sketch.State)
+ 
+     def tearDown(self):
+         FreeCAD.closeDocument(self.Doc.Name)
+-- 
+2.43.0
+

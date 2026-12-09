@@ -1,0 +1,214 @@
+From fdc7d4ad837136c0495692e41cd998966003a3e0 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Wed, 9 Dec 2026 13:22:06 +0900
+Subject: [PATCH 720/802] App: follow relabeled objects in label references
+ when merging a project (FreeCAD#6284)
+
+From AstoCAD 565efa5ce524e11bcc648f1a442986d589657525 (LGPL-2.1), with the
+DocumentObject.cpp hunks adapted by hand to our onProposedLabelChange.
+
+When a project is merged twice, the second copies get new unique labels.
+Name references in the imported expressions were remapped through the
+reader's name map, but label references such as <<Cube>>.Width were kept,
+so the second copy still referenced the first copy's object. Labels that
+change while imported objects are restored are now recorded in
+ExpressionImporter and used by ObjectIdentifier::String::checkImport for
+quoted label references. The map only lives during one importObjects call.
+
+Test: DocumentExpressionCases.testMergeProjectRelabelsLabelReferences.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/DocumentObject.cpp   |  9 ++++++
+ src/App/Expression.cpp       | 17 ++++++++++++
+ src/App/ExpressionParser.h   |  6 ++++
+ src/App/ObjectIdentifier.cpp |  8 +++++-
+ src/Mod/Test/Document.py     | 53 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 92 insertions(+), 1 deletion(-)
+
+diff --git a/src/App/DocumentObject.cpp b/src/App/DocumentObject.cpp
+index 63bb54b73..5e07b3b1b 100644
+--- a/src/App/DocumentObject.cpp
++++ b/src/App/DocumentObject.cpp
+@@ -37,6 +37,7 @@
+ #include <Base/Writer.h>
+ 
+ #include "Expression.h"
++#include "ExpressionParser.h"
+ #include "Application.h"
+ #include "ElementNamingUtils.h"
+ #include "Document.h"
+@@ -1080,6 +1081,7 @@ DocumentObject::onProposedLabelChange(std::string& newLabel)
+             && !doc->testStatus(App::Document::Importing))) {
+         return {};
+     }
++    const std::string proposedLabel = newLabel;
+     static ParameterGrp::handle _hPGrp;
+     if (!_hPGrp) {
+         _hPGrp = App::GetApplication().GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document");
+@@ -1110,6 +1112,13 @@ DocumentObject::onProposedLabelChange(std::string& newLabel)
+     // Despite our efforts to make a unique label, onBeforeLabelChange can change it.
+     onBeforeChangeLabel(newLabel);
+ 
++    if (doc->testStatus(App::Document::Importing) && testStatus(ObjectStatus::Restore)
++        && !proposedLabel.empty() && newLabel != proposedLabel) {
++        // The label restored from the imported file was changed. Remember it so that
++        // label references in the imported expressions can be mapped in afterRestore().
++        ExpressionParser::ExpressionImporter::addLabel(proposedLabel, newLabel);
++    }
++
+     if (oldLabel == newLabel || getDocument()->testStatus(App::Document::Restoring)) {
+         // Don't update label reference if we are restoring or if the label is unchanged.
+         // When importing (which also counts as restoring), it is possible the
+diff --git a/src/App/Expression.cpp b/src/App/Expression.cpp
+index 48cdd5510..a205f0073 100644
+--- a/src/App/Expression.cpp
++++ b/src/App/Expression.cpp
+@@ -41,6 +41,7 @@
+ #include <numbers>
+ #include <cctype>
+ #include <limits>
++#include <map>
+ #include <sstream>
+ #include <stack>
+ #include <string>
+@@ -3533,20 +3534,36 @@ void RangeExpression::_offsetCells(int rowOffset, int colOffset, ExpressionVisit
+ ////////////////////////////////////////////////////////////////////////////////////
+ 
+ static Base::XMLReader *_Reader = nullptr;
++// Labels of imported objects that were changed on restore, old label -> new label
++static std::map<std::string, std::string> _LabelMap;
+ ExpressionParser::ExpressionImporter::ExpressionImporter(Base::XMLReader &reader) {
+     assert(!_Reader);
+     _Reader = &reader;
++    _LabelMap.clear();
+ }
+ 
+ ExpressionParser::ExpressionImporter::~ExpressionImporter() {
+     assert(_Reader);
+     _Reader = nullptr;
++    _LabelMap.clear();
+ }
+ 
+ Base::XMLReader *ExpressionParser::ExpressionImporter::reader() {
+     return _Reader;
+ }
+ 
++void ExpressionParser::ExpressionImporter::addLabel(const std::string &oldLabel,
++                                                    const std::string &newLabel) {
++    if (_Reader) {
++        _LabelMap[oldLabel] = newLabel;
++    }
++}
++
++std::string ExpressionParser::ExpressionImporter::getLabel(const std::string &oldLabel) {
++    auto it = _LabelMap.find(oldLabel);
++    return it != _LabelMap.end() ? it->second : std::string();
++}
++
+ namespace App {
+ 
+ namespace ExpressionParser {
+diff --git a/src/App/ExpressionParser.h b/src/App/ExpressionParser.h
+index ca2577189..8734b33f3 100644
+--- a/src/App/ExpressionParser.h
++++ b/src/App/ExpressionParser.h
+@@ -675,6 +675,12 @@ public:
+     explicit ExpressionImporter(Base::XMLReader& reader);
+     ~ExpressionImporter();
+     static Base::XMLReader* reader();
++    /// Record that an imported object restored with label \a oldLabel got \a newLabel instead,
++    /// e.g. to keep labels unique
++    static void addLabel(const std::string& oldLabel, const std::string& newLabel);
++    /// Return the new label of an imported object restored with label \a oldLabel, or an empty
++    /// string if that label was not changed
++    static std::string getLabel(const std::string& oldLabel);
+ };
+ 
+ AppExport bool isModuleImported(PyObject*);
+diff --git a/src/App/ObjectIdentifier.cpp b/src/App/ObjectIdentifier.cpp
+index 0328a36cc..7bf4085b3 100644
+--- a/src/App/ObjectIdentifier.cpp
++++ b/src/App/ObjectIdentifier.cpp
+@@ -1456,7 +1456,13 @@ void ObjectIdentifier::String::checkImport(const App::DocumentObject* owner,
+             }
+         }
+         else if (str.back() != '@') {
+-            str = reader->getName(str.c_str());
++            // A label reference (<<label>>) to an imported object whose label was
++            // changed on import (e.g. to keep it unique) must follow the new label.
++            std::string label;
++            if (isRealString()) {
++                label = ExpressionParser::ExpressionImporter::getLabel(str);
++            }
++            str = label.empty() ? std::string(reader->getName(str.c_str())) : label;
+         }
+         else {
+             str.resize(str.size() - 1);
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index 08b3c1bf0..e9ef5ca33 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -2278,6 +2278,59 @@ class DocumentExpressionCases(unittest.TestCase):
+         self.Doc.recompute()
+         self.assertEqual(obj.Float, 12345678901.0)
+ 
++    def testMergeProjectRelabelsLabelReferences(self):
++        # issue #6284: merging a project whose objects get new unique labels
++        # must update the label references (<<label>>) in the merged expressions
++        params = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Document")
++        hadDuplicateLabels = "DuplicateLabels" in params.GetBools()
++        oldDuplicateLabels = params.GetBool("DuplicateLabels", False)
++        params.SetBool("DuplicateLabels", False)
++        fileName = os.path.join(tempfile.gettempdir(), "MergeLabelReferences.FCStd")
++        try:
++            src = FreeCAD.newDocument("MergeLabelSource")
++            box = src.addObject("App::FeatureTest", "Box")
++            box.Label = "Cube"
++            box.Float = 3.0
++            other = src.addObject("App::FeatureTest", "Other")
++            other.Float = 5.0
++            user = src.addObject("App::FeatureTest", "User")
++            user.setExpression("Float", "<<Cube>>.Float")
++            user.setExpression("Integer", "Other.Float")
++            src.saveAs(fileName)
++            FreeCAD.closeDocument(src.Name)
++
++            self.Doc.mergeProject(fileName)
++            self.Doc.mergeProject(fileName)
++            self.Doc.recompute()
++            self.assertEqual(self.Doc.getObject("Box001").Label, "Cube001")
++            first = self.Doc.getObject("User")
++            second = self.Doc.getObject("User001")
++            self.assertIn(("Float", "<<Cube>>.Float"), first.ExpressionEngine)
++            self.assertIn(("Float", "<<Cube001>>.Float"), second.ExpressionEngine)
++            self.assertIn(("Integer", "Other001.Float"), second.ExpressionEngine)
++
++            # the merged expression follows the merged object, not the first copy
++            self.Doc.getObject("Box001").Float = 7.0
++            self.Doc.recompute()
++            self.assertEqual(first.Float, 3.0)
++            self.assertEqual(second.Float, 7.0)
++
++            # copying objects within the document keeps working as before:
++            # a copied reference follows the copied object, an uncopied one
++            # keeps pointing to the original object
++            copiedBox, copiedUser = self.Doc.copyObject([self.Doc.getObject("Box"), first])
++            self.assertNotEqual(copiedBox.Label, "Cube")
++            self.assertIn(("Float", "<<%s>>.Float" % copiedBox.Label), copiedUser.ExpressionEngine)
++            alone = self.Doc.copyObject(second)
++            self.assertIn(("Float", "<<Cube001>>.Float"), alone.ExpressionEngine)
++        finally:
++            if hadDuplicateLabels:
++                params.SetBool("DuplicateLabels", oldDuplicateLabels)
++            else:
++                params.RemBool("DuplicateLabels")
++            if os.path.exists(fileName):
++                os.remove(fileName)
++
+     def testCyclicDependencyOnPlacement(self):
+         obj = self.Doc.addObject("App::FeaturePython", "Python")
+         obj.addProperty("App::PropertyPlacement", "Placement")
+-- 
+2.43.0
+

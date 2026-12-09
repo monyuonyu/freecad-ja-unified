@@ -1,0 +1,194 @@
+From 576a430709247c6529a93110173b8c4c3ef2b392 Mon Sep 17 00:00:00 2001
+From: Joao Matos <joao@tritao.eu>
+Date: Tue, 18 Feb 2025 20:28:01 +0000
+Subject: [PATCH 585/802] App: Break infinite cycle in
+ `GroupExtension::removeObjectsFromDocument`.
+
+The existing code could end up in an infinite loop when removing group
+objects from the document using
+`GroupExtension::removeObjectsFromDocument`.
+
+The code ends up in `Document::removeObject(const char* sName)` which
+will return early in case the object is pending recompute:
+
+```cpp
+    if (object->testStatus(ObjectStatus::PendingRecompute)) {
+        // ...
+FC_MSG("pending remove of " << sName << " after recomputing
+document " << getName());
+        d->pendingRemove.emplace_back(object);
+        return;
+    }
+```
+
+When this happens, the group size remains the same, since the object has
+not been removed yet.
+
+The main loop in `GroupExtension::removeObjectsFromDocument()` was
+processing objects as long as the group was not empty:
+
+```cpp
+while (Group.getSize() > 0)
+```
+
+But this condition would remain true forever. This tracks which object
+are pending removal to break out of the cycle.
+
+Adapted for freecad-plus: src/App/Document.cpp is LF in our tree (CRLF upstream), so its hunks
+were converted to LF; the other three files are CRLF here as upstream. Apply with git am --keep-cr.
+---
+ src/App/Document.cpp       | 19 ++++++++++++++-----
+ src/App/DocumentObject.h   |  1 +
+ src/App/GroupExtension.cpp | 26 +++++++++++++++++++++++---
+ src/Mod/Test/Document.py   | 31 +++++++++++++++++++++++++++++++
+ 4 files changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index 789631141..1ba8f2fd7 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -3593,19 +3593,27 @@ void Document::removeObject(const char* sName)
+         return;
+     }
+ 
+-    if (pos->second->testStatus(ObjectStatus::Remove)) {
+-        FC_LOG("Avoid recursive deletion of " << pos->second->getFullName());
++    auto object = pos->second;
++    if (object->testStatus(ObjectStatus::Remove)) {
++        FC_LOG("Avoid recursive deletion of " << object->getFullName());
+         return;
+     }
+ 
+-    if (pos->second->testStatus(ObjectStatus::PendingRecompute)) {
++    if (object->testStatus(ObjectStatus::PendingRecompute)) {
+         // TODO: shall we allow removal if there is active undo transaction?
++        if (object->testStatus(ObjectStatus::PendingRemoval)) {
++            FC_LOG("Object " << object->getFullName() << " is already pending removal");
++            return;
++        }
+         FC_MSG("pending remove of " << sName << " after recomputing document " << getName());
+-        d->pendingRemove.emplace_back(pos->second);
++        object->setStatus(ObjectStatus::PendingRemoval, true);
++        d->pendingRemove.emplace_back(object);
+         return;
+     }
+ 
+-    _removeObject(pos->second, RemoveObjectOption::MayRemoveWhileRecomputing | RemoveObjectOption::MayDestroyOutOfTransaction);
++    _removeObject(object,
++                  RemoveObjectOption::MayRemoveWhileRecomputing
++                      | RemoveObjectOption::MayDestroyOutOfTransaction);
+ }
+ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions options)
+ {
+@@ -3652,6 +3660,7 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
+     }
+ 
+     // Mark the object as about to be removed
++    pcObject->setStatus(ObjectStatus::PendingRemoval, false);
+     pcObject->setStatus(ObjectStatus::Remove, true);
+     if (!d->undoing && !d->rollback) {
+         pcObject->unsetupObject();
+diff --git a/src/App/DocumentObject.h b/src/App/DocumentObject.h
+index 19c725317..734f28f8c 100644
+--- a/src/App/DocumentObject.h
++++ b/src/App/DocumentObject.h
+@@ -72,6 +72,7 @@ enum ObjectStatus
+     Recompute2 = 9, ///< Whether the object is going to be recomputed in the second pass.
+     PartialObject = 10, ///< Whether this is a partially loaded object.
+     PendingRecompute = 11, ///< Whether the object is in the recomputation queue, set by Document.
++    PendingRemoval = 12, ///< Whether the object is pending removal, set by Document.
+     ObjImporting = 13, ///< Whether the object is being imported.
+     NoTouch = 14, ///< Whether the object should be touched on a property change.
+     GeoExcluded = 15, ///< Whether the object is a member but not claimed by a GeoFeatureGroup.
+diff --git a/src/App/GroupExtension.cpp b/src/App/GroupExtension.cpp
+index f4d1e126a..54af5f667 100644
+--- a/src/App/GroupExtension.cpp
++++ b/src/App/GroupExtension.cpp
+@@ -30,6 +30,8 @@
+ #include "GeoFeatureGroupExtension.h"
+ #include "GroupExtensionPy.h"
+ 
++#include <string>
++
+ 
+ using namespace App;
+ namespace sp = std::placeholders;
+@@ -164,12 +166,30 @@ std::vector<DocumentObject*> GroupExtension::removeObjects(std::vector<DocumentO
+ 
+ void GroupExtension::removeObjectsFromDocument()
+ {
+-    while (Group.getSize() > 0) {
++    auto nextObjectToRemove = [this]() -> DocumentObject* {
++        for (auto docObject : Group.getValues()) {
++            if (!docObject || !docObject->isAttachedToDocument()
++                || docObject->testStatus(ObjectStatus::PendingRemoval)) {
++                continue;
++            }
++            return docObject;
++        }
++        return nullptr;
++    };
++
++    while (auto objectToRemove = nextObjectToRemove()) {
+         // Remove the objects step by step because it can happen
+         // that an object is part of several groups and thus a
+         // double destruction could be possible
+-        const std::vector<DocumentObject*>& grp = Group.getValues();
+-        removeObjectFromDocument(grp.front());
++        auto document = objectToRemove->getDocument();
++        const std::string objectName = objectToRemove->getNameInDocument();
++        removeObjectFromDocument(objectToRemove);
++
++        auto objectAfterRemoval = document->getObject(objectName.c_str());
++        if (objectAfterRemoval && !objectAfterRemoval->testStatus(ObjectStatus::PendingRemoval)
++            && hasObject(objectAfterRemoval, false)) {
++            break;
++        }
+     }
+ }
+ 
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index 316dd765b..08b3c1bf0 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -1706,6 +1706,37 @@ class DocumentGroupCases(unittest.TestCase):
+         self.Doc.removeObject("Label_2")
+         self.Doc.removeObject("Label_3")
+ 
++    def testRemoveObjectsFromDocumentDuringRecompute(self):
++        class GroupRemover:
++            def execute(self, obj):
++                obj.Document.Group.removeObjectsFromDocument()
++
++        class NoOp:
++            def execute(self, obj):
++                pass
++
++        remover = self.Doc.addObject("App::FeaturePython", "Remover")
++        remover.Proxy = GroupRemover()
++        group = self.Doc.addObject("App::DocumentObjectGroup", "Group")
++
++        def add_child(name):
++            child = self.Doc.addObject("App::FeaturePython", name)
++            child.Proxy = NoOp()
++            child.addProperty("App::PropertyLink", "Dependency")
++            child.Dependency = remover
++            group.addObject(child)
++            child.touch()
++            return child.Name
++
++        child_names = [add_child("Child1"), add_child("Child2")]
++
++        remover.touch()
++        self.Doc.recompute()
++
++        for child_name in child_names:
++            self.assertIsNone(self.Doc.getObject(child_name))
++        self.assertEqual(group.Group, [])
++
+     def testGroupAndGeoFeatureGroup(self):
+ 
+         # an object can only be in one group at once, that must be enforced
+-- 
+2.43.0
+

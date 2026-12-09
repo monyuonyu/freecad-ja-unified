@@ -1,0 +1,250 @@
+From d41d170077a53a94096f1164dffd370a878e357d Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Wed, 9 Dec 2026 13:22:48 +0900
+Subject: [PATCH 721/802] Gui: ask before overwriting a project file changed on
+ disk (FreeCAD#8924)
+
+From AstoCAD c1e655eecf18e55ef51b05197a27028d334134e9 (LGPL-2.1); the
+include hunk was adapted to our Document.cpp.
+
+Save silently overwrote a project file that another FreeCAD instance or
+program had changed after this session opened it. Gui::Document now
+remembers the file's modification time when the document finishes
+restoring and after each save of that file (signalFinishSave), and
+before Save, Save All and saving dependent documents it compares the
+time on disk; if it differs, it asks whether to overwrite. App-level
+saves from scripts without GUI are unchanged.
+
+Test: GuiDocument.TestGuiDocument.testSaveAsksBeforeOverwritingFileChangedOnDisk.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Document.cpp        | 67 ++++++++++++++++++++++++++++++++++++-
+ src/Mod/Test/GuiDocument.py | 63 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 129 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 13c685a2b..45ab34161 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -32,6 +32,7 @@
+ #include <mutex>
+ #include <QApplication>
+ #include <QCheckBox>
++#include <QDateTime>
+ #include <QFileInfo>
+ #include <QDir>
+ #include <QMessageBox>
+@@ -119,6 +120,10 @@ struct DocumentP
+     std::map<SoSeparator*, ViewProviderDocumentObject*> _CoinMap;
+     std::map<std::string, ViewProvider*> _ViewProviderMapAnnotation;
+     std::list<ViewProviderDocumentObject*> _redoViewProviders;
++    // The project file as this session last read or wrote it, to detect
++    // changes made to it outside of this session before overwriting it
++    std::string _diskFileName;
++    QDateTime _diskFileTime;
+ 
+     using Connection = fastsignals::connection;
+     using AdvancedConnection = fastsignals::advanced_connection;
+@@ -131,6 +136,7 @@ struct DocumentP
+     Connection connectRestDocument;
+     Connection connectStartLoadDocument;
+     Connection connectFinishLoadDocument;
++    Connection connectFinishSaveDocument;
+     Connection connectShowHidden;
+     Connection connectFinishRestoreDocument;
+     Connection connectFinishRestoreObject;
+@@ -234,6 +240,44 @@ struct DocumentP
+         return svp;
+     }
+ 
++    static QDateTime diskFileTime(const std::string& fileName)
++    {
++        QFileInfo fi(QString::fromStdString(fileName));
++        return fi.exists() ? fi.lastModified() : QDateTime();
++    }
++
++    void rememberDiskFile(const std::string& fileName)
++    {
++        _diskFileName = fileName;
++        _diskFileTime = diskFileTime(fileName);
++    }
++
++    // Ask before overwriting a project file that was changed on disk after this
++    // session last read or wrote it, e.g. by another FreeCAD instance.
++    bool confirmOverwriteIfChangedOnDisk() const
++    {
++        const std::string fileName = _pcDocument->FileName.getStrValue();
++        if (fileName.empty() || fileName != _diskFileName || !_diskFileTime.isValid()) {
++            return true;
++        }
++        const QDateTime current = diskFileTime(fileName);
++        if (!current.isValid() || current == _diskFileTime) {
++            return true;
++        }
++        int ret = QMessageBox::warning(
++            getMainWindow(),
++            QObject::tr("File changed on disk"),
++            QObject::tr(
++                "The file '%1' has been modified outside of this session since it was "
++                "opened or last saved.\n\nDo you want to overwrite it?"
++            )
++                .arg(QString::fromStdString(fileName)),
++            QMessageBox::Yes | QMessageBox::No,
++            QMessageBox::No
++        );
++        return ret == QMessageBox::Yes;
++    }
++
+     void setParentViewProvider(ViewProviderDocumentObject* vp)
+     {
+         _editViewProviderParent = vp;
+@@ -510,6 +554,14 @@ Document::Document(App::Document* pcDocument, Application* app)
+     d->connectFinishLoadDocument = App::GetApplication().signalFinishRestoreDocument.connect(
+         std::bind(&Gui::Document::slotFinishRestoreDocument, this, sp::_1)
+     );
++    d->connectFinishSaveDocument = pcDocument->signalFinishSave.connect(
++        [this](const App::Document& doc, const std::string& fileName) {
++            // Save Copy writes another file: keep the time of the project file
++            if (doc.FileName.getStrValue() == fileName) {
++                d->rememberDiskFile(fileName);
++            }
++        }
++    );
+     d->connectShowHidden = App::GetApplication().signalShowHidden.connect(
+         std::bind(&Gui::Document::slotShowHidden, this, sp::_1)
+     );
+@@ -587,6 +639,7 @@ Document::~Document()
+     d->connectRestDocument.disconnect();
+     d->connectStartLoadDocument.disconnect();
+     d->connectFinishLoadDocument.disconnect();
++    d->connectFinishSaveDocument.disconnect();
+     d->connectShowHidden.disconnect();
+     d->connectFinishRestoreObject.disconnect();
+     d->connectExportObjects.disconnect();
+@@ -1653,6 +1706,10 @@ bool Document::save()
+             return false;
+         }
+ 
++        if (!d->confirmOverwriteIfChangedOnDisk()) {
++            return false;
++        }
++
+         try {
+             std::vector<App::Document*> docs;
+             std::map<App::Document*, bool> dmap;
+@@ -1708,6 +1765,11 @@ bool Document::save()
+             Gui::WaitCursor wc;
+             // save all documents
+             for (auto doc : docs) {
++                auto gdoc = Application::Instance->getDocument(doc);
++                if (gdoc && gdoc != this && !gdoc->d->confirmOverwriteIfChangedOnDisk()) {
++                    continue;
++                }
++
+                 // Changed 'mustExecute' status may be triggered by saving external document
+                 if (!dmap[doc] && doc->mustExecute()) {
+                     App::AutoTransaction trans(doc, "Recompute");
+@@ -1719,7 +1781,6 @@ bool Document::save()
+                 }
+ 
+                 Command::doCommand(Command::Doc, "App.getDocument(\"%s\").save()", doc->getName());
+-                auto gdoc = Application::Instance->getDocument(doc);
+                 if (gdoc) {
+                     gdoc->setModified(false);
+                 }
+@@ -1854,6 +1915,9 @@ void Document::saveAll()
+                 break;
+             }
+         }
++        else if (!gdoc->d->confirmOverwriteIfChangedOnDisk()) {
++            continue;
++        }
+         Gui::WaitCursor wc;
+ 
+         try {
+@@ -2100,6 +2164,7 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
+     if (d->_pcDocument != &doc) {
+         return;
+     }
++    d->rememberDiskFile(doc.FileName.getStrValue());
+     d->connectActObjectBlocker.unblock();
+     App::DocumentObject* act = doc.getActiveObject();
+     if (act) {
+diff --git a/src/Mod/Test/GuiDocument.py b/src/Mod/Test/GuiDocument.py
+index a59cadca4..af5ef043d 100644
+--- a/src/Mod/Test/GuiDocument.py
++++ b/src/Mod/Test/GuiDocument.py
+@@ -311,6 +311,69 @@ class TestGuiDocument(unittest.TestCase):
+             ]
+             self.assertEqual(deprecations, [])
+ 
++    def _guiSaveAnswering(self, button):
++        """Save the Gui document, answering any message box with the given button."""
++        boxes = []
++        start = time.monotonic()
++
++        def answer():
++            modal = QtWidgets.QApplication.activeModalWidget()
++            if isinstance(modal, QtWidgets.QMessageBox):
++                boxes.append(modal.text())
++                if modal.button(button):
++                    modal.button(button).click()
++                else:
++                    modal.reject()
++            elif modal is not None and time.monotonic() - start > 10:
++                modal.reject()
++
++        poll = QtCore.QTimer()
++        poll.setInterval(50)
++        poll.timeout.connect(answer)
++        poll.start()
++        try:
++            result = FreeCADGui.getDocument(self.doc.Name).save()
++        finally:
++            poll.stop()
++        return result, boxes
++
++    def testSaveAsksBeforeOverwritingFileChangedOnDisk(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/8924
++        yes = QtWidgets.QMessageBox.StandardButton.Yes
++        no = QtWidgets.QMessageBox.StandardButton.No
++        with tempfile.TemporaryDirectory() as temp_dir:
++            path = os.path.join(temp_dir, "ChangedOnDisk.FCStd")
++            self.doc.saveAs(path)
++
++            # saving again without outside changes must not ask
++            self.doc.addObject("App::FeaturePython", "First")
++            result, boxes = self._guiSaveAnswering(no)
++            self.assertTrue(result)
++            self.assertEqual(boxes, [])
++
++            # another program writes the file
++            stat = os.stat(path)
++            changed = stat.st_mtime_ns + 10_000_000_000
++            os.utime(path, ns=(stat.st_atime_ns, changed))
++
++            self.doc.addObject("App::FeaturePython", "Second")
++            result, boxes = self._guiSaveAnswering(no)
++            self.assertFalse(result)
++            self.assertEqual(len(boxes), 1)
++            self.assertIn("ChangedOnDisk.FCStd", boxes[0])
++            self.assertEqual(os.stat(path).st_mtime_ns, changed)
++
++            result, boxes = self._guiSaveAnswering(yes)
++            self.assertTrue(result)
++            self.assertEqual(len(boxes), 1)
++            self.assertNotEqual(os.stat(path).st_mtime_ns, changed)
++
++            # the overwritten file is the reference again
++            self.doc.addObject("App::FeaturePython", "Third")
++            result, boxes = self._guiSaveAnswering(no)
++            self.assertTrue(result)
++            self.assertEqual(boxes, [])
++
+     def testRecoverySnapshotIncludesGuiDocument(self):
+         self.doc.addObject("App::FeaturePython", "RecoveryGuiObject")
+ 
+-- 
+2.43.0
+

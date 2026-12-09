@@ -1,0 +1,113 @@
+From baf261c7c5833b56129182b6b37537bd6ed96d98 Mon Sep 17 00:00:00 2001
+From: Vishal Ram K N <vishalramkn@gmail.com>
+Date: Mon, 9 Nov 2026 19:58:28 +0530
+Subject: [PATCH 587/802] PartDesign: Report an error when Draft produces an
+ invalid solid
+
+Assisted-by: Claude Opus 5.5 (claude-opus-5-5)
+---
+ src/Mod/PartDesign/App/FeatureDraft.cpp       |  8 +++
+ .../PartDesign/PartDesignTests/TestDraft.py   | 58 +++++++++++++++++++
+ 2 files changed, 66 insertions(+)
+
+diff --git a/src/Mod/PartDesign/App/FeatureDraft.cpp b/src/Mod/PartDesign/App/FeatureDraft.cpp
+index 0297747eb..32b0c9934 100644
+--- a/src/Mod/PartDesign/App/FeatureDraft.cpp
++++ b/src/Mod/PartDesign/App/FeatureDraft.cpp
+@@ -331,6 +331,14 @@ App::DocumentObjectExecReturn* Draft::execute()
+             );
+         }
+ 
++        // OCCT can return an invalid solid, for example with large draft angles on
++        // rounded corners: https://github.com/Open-Cascade-SAS/OCCT/issues/1729
++        if (!shape.isValid()) {
++            return new App::DocumentObjectExecReturn(
++                QT_TRANSLATE_NOOP("Exception", "The draft produced an invalid solid. Try a smaller angle or a different neutral plane.")
++            );
++        }
++
+         if (!isSingleSolidRuleSatisfied(shape.getShape())) {
+             return new App::DocumentObjectExecReturn(QT_TRANSLATE_NOOP(
+                 "Exception",
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestDraft.py b/src/Mod/PartDesign/PartDesignTests/TestDraft.py
+index 01f6d743e..c0748d002 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestDraft.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestDraft.py
+@@ -21,9 +21,11 @@
+ # *                                                                         *
+ # ***************************************************************************
+ 
++import math
+ import unittest
+ 
+ import FreeCAD
++import Part
+ 
+ App = FreeCAD
+ 
+@@ -79,6 +81,62 @@ class TestDraft(unittest.TestCase):
+             self.Doc.recompute()
+         self.assertAlmostEqual(self.Draft.Shape.Volume, 1500)
+ 
++    def testDraftDoesNotKeepInvalidShape(self):
++        # Some OCCT versions build an invalid solid for this model. The feature
++        # must then report an error instead of keeping that shape.
++        halfSize = 25.0
++        radius = 4.0
++        inner = halfSize - radius
++        normal = App.Vector(0, 0, 1)
++
++        def arc(x, y, start):
++            circle = Part.Circle(App.Vector(x, y, 0), normal, radius)
++            return Part.ArcOfCircle(circle, start, start + math.pi / 2)
++
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        self.Doc.recompute()
++        planes = {
++            feature.Role: feature
++            for feature in body.Origin.OriginFeatures
++            if feature.Role.endswith("_Plane")
++        }
++        sketch = body.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.AttachmentSupport = [(planes["XZ_Plane"], "")]
++        sketch.MapMode = "FlatFace"
++        sketch.addGeometry(
++            [
++                Part.LineSegment(App.Vector(-inner, -halfSize, 0), App.Vector(inner, -halfSize, 0)),
++                arc(inner, -inner, -math.pi / 2),
++                Part.LineSegment(App.Vector(halfSize, -inner, 0), App.Vector(halfSize, inner, 0)),
++                arc(inner, inner, 0),
++                Part.LineSegment(App.Vector(inner, halfSize, 0), App.Vector(-inner, halfSize, 0)),
++                arc(-inner, inner, math.pi / 2),
++                Part.LineSegment(App.Vector(-halfSize, inner, 0), App.Vector(-halfSize, -inner, 0)),
++                arc(-inner, -inner, math.pi),
++            ],
++            False,
++        )
++        pad = body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = sketch
++        pad.Length = 250.0
++        self.Doc.recompute()
++
++        caps = [
++            "Face" + str(index + 1)
++            for index, face in enumerate(pad.Shape.Faces)
++            if face.Surface.TypeId == "Part::GeomPlane" and abs(face.normalAt(0, 0).y) > 0.99
++        ]
++        self.assertEqual(len(caps), 2)
++
++        draft = body.newObject("PartDesign::Draft", "Draft")
++        draft.Base = (pad, caps)
++        draft.Angle = 45.0
++        draft.NeutralPlane = (planes["XZ_Plane"], [""])
++        self.Doc.recompute()
++
++        if "Invalid" not in draft.State:
++            self.assertTrue(draft.Shape.isValid())
++
+     def tearDown(self):
+         # closing doc
+         FreeCAD.closeDocument("PartDesignTestDraft")
+-- 
+2.43.0
+

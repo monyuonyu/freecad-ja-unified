@@ -1,0 +1,143 @@
+From 90d174a7ff18117c88d9893a94615898fcfe1220 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:27:18 +0900
+Subject: [PATCH 691/802] PartDesign: refill the pattern feature list when
+ switching back to tool shapes (FreeCAD#32951)
+
+onModeChanged cleared the feature list when switching to "Transform body"
+but never filled it again when switching back to "Transform tool shapes",
+although the Originals property is only hidden in the body mode. Refill the
+list from the originals, sharing the code that fills it on setup. Adds a GUI
+test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Gui/TaskTransformedParameters.cpp         | 30 +++++++++----
+ .../PartDesignTests/TestTaskPanelsGui.py      | 45 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  1 +
+ 3 files changed, 67 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+index 826e354a4..b581bc9e2 100644
+--- a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+@@ -56,6 +56,22 @@ using namespace Gui;
+ 
+ /* TRANSLATOR PartDesignGui::TaskTransformedParameters */
+ 
++namespace
++{
++void fillFeatureList(QListWidget* list, const std::vector<App::DocumentObject*>& originals)
++{
++    list->clear();
++    for (auto obj : originals) {
++        if (obj) {
++            auto item = new QListWidgetItem();
++            item->setText(QString::fromUtf8(obj->Label.getValue()));
++            item->setData(Qt::UserRole, QString::fromUtf8(obj->getNameInDocument()));
++            list->addItem(item);
++        }
++    }
++}
++}  // namespace
++
+ TaskTransformedParameters::TaskTransformedParameters(
+     ViewProviderTransformed* TransformedView,
+     QWidget* parent
+@@ -140,16 +156,8 @@ void TaskTransformedParameters::setupUI()
+             break;
+     }
+ 
+-    std::vector<App::DocumentObject*> originals = pcTransformed->getSortedOriginals();
+     // Fill data into dialog elements
+-    for (auto obj : originals) {
+-        if (obj) {
+-            auto item = new QListWidgetItem();
+-            item->setText(QString::fromUtf8(obj->Label.getValue()));
+-            item->setData(Qt::UserRole, QString::fromUtf8(obj->getNameInDocument()));
+-            ui->listWidgetFeatures->addItem(item);
+-        }
+-    }
++    fillFeatureList(ui->listWidgetFeatures, pcTransformed->getSortedOriginals());
+ 
+     setupParameterUI(ui->featureUI);  // create parameter UI widgets
+     this->groupLayout()->addWidget(proxy);
+@@ -306,6 +314,10 @@ void TaskTransformedParameters::onModeChanged(int mode_id)
+     if (mode == Mode::WholeShape) {
+         ui->listWidgetFeatures->clear();
+     }
++    else {
++        // the originals are only hidden in the whole shape mode, show them again
++        fillFeatureList(ui->listWidgetFeatures, pcTransformed->getSortedOriginals());
++    }
+     setupTransaction();
+     recomputeFeature();
+ }
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+index 839f283a0..b85859c2a 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -176,3 +176,48 @@ class TestDatumTransformGui(unittest.TestCase):
+                 Gui.getDocument(self.doc.Name).resetEdit()
+                 processEvents()
+                 self.assertFalse(Gui.Control.activeDialog())
++
++
++class TestTransformedModeSwitchGui(unittest.TestCase):
++    """Switching a pattern back to "Transform tool shapes" lists the features again (issue #32951)."""
++
++    def setUp(self):
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("TransformedModeSwitch")
++
++    def tearDown(self):
++        if Gui.getDocument(self.doc.Name).getInEdit():
++            Gui.getDocument(self.doc.Name).resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    def testFeatureListAfterModeSwitch(self):
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        self.doc.recompute()
++        pattern = body.newObject("PartDesign::LinearPattern", "LinearPattern")
++        pattern.Originals = [box]
++        pattern.Direction = (body.Origin.OriginFeatures[0], [""])
++        pattern.Length = 30
++        pattern.Occurrences = 2
++        self.doc.recompute()
++        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(pattern.Name))
++        processEvents()
++        mw = Gui.getMainWindow()
++        lists = [
++            w
++            for w in mw.findChildren(QtWidgets.QListWidget, "listWidgetFeatures")
++            if w.isVisible()
++        ]
++        self.assertEqual(len(lists), 1)
++        featureList = lists[0]
++        self.assertEqual(featureList.count(), 1)
++        mw.findChild(QtWidgets.QRadioButton, "radioTransformBody").click()
++        processEvents()
++        self.assertEqual(featureList.count(), 0)
++        mw.findChild(QtWidgets.QRadioButton, "radioTransformToolShapes").click()
++        processEvents()
++        self.assertEqual(featureList.count(), 1)
++        self.assertEqual(featureList.item(0).data(QtCore.Qt.UserRole), box.Name)
++        self.assertEqual(pattern.Originals, [box])
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 5d04bb0fa..cd33e08fb 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -44,6 +44,7 @@ from PartDesignTests.TestHoleThreadClipGui import TestHoleThreadClipGui
+ from PartDesignTests.TestHoleThreadTextureGui import TestHoleThreadTextureGui
+ from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui, TestSketchGroupTooltipGui
+ from PartDesignTests.TestTaskPanelsGui import TestPadUpToLcsPlaneGui, TestDatumTransformGui
++from PartDesignTests.TestTaskPanelsGui import TestTransformedModeSwitchGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

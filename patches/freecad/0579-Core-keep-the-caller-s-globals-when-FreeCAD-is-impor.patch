@@ -1,0 +1,156 @@
+From 2761cfc2b34b4f7ae9e9fcf58fc19cbd9e4fbb87 Mon Sep 17 00:00:00 2001
+From: Ayushjo <ayushs24101@iiitnr.edu.in>
+Date: Mon, 7 Dec 2026 16:24:34 +0530
+Subject: [PATCH 579/802] Core: keep the caller's globals when FreeCAD is
+ imported as a library
+
+Adapted for freecad-plus: the contract test hunk moved from TestFreeCADInit.py to
+FreeCADInitTests.py (the 26.3 name, as the author notes), and the ctest is appended to
+tests/src/App/CMakeLists.txt without the WIN32 environment block our tree does not have.
+The FreeCADInit.py/FreeCADGuiInit.py hunks carry CRLF like the files (gh pr diff drops the CR).
+---
+ src/App/FreeCADInit.py                        | 10 ++++++-
+ src/Gui/FreeCADGuiInit.py                     |  9 ++++++
+ src/Mod/Test/FreeCADInitTests.py              | 12 ++++++++
+ tests/src/App/CMakeLists.txt                  |  7 +++++
+ .../src/App/PythonImportKeepsCallerGlobals.py | 28 +++++++++++++++++++
+ 5 files changed, 65 insertions(+), 1 deletion(-)
+ create mode 100644 tests/src/App/PythonImportKeepsCallerGlobals.py
+
+diff --git a/src/App/FreeCADInit.py b/src/App/FreeCADInit.py
+index 7e22da1d6..0728fa3a6 100644
+--- a/src/App/FreeCADInit.py
++++ b/src/App/FreeCADInit.py
+@@ -37,6 +37,9 @@
+ # |      | FreeCADGuiInit   | only if Gui is up           |
+ # +------+------------------+-----------------------------+
+ 
++# When FreeCAD is imported as a library these globals are the caller's, see Transient.cleanup
++_globals_before_init = dict(globals())
++
+ import FreeCAD
+ 
+ App = FreeCAD
+@@ -742,6 +745,8 @@ class Transient:
+ 
+     @classmethod
+     def cleanup(cls) -> None:
++        before = _globals_before_init
++
+         # Remove imports
+         # os: kept for backwards compat
+         keep = set(("__builtins__", "FreeCAD", "App", "os", "sys", "traceback", "inspect"))
+@@ -751,10 +756,13 @@ class Transient:
+                 del globals()[name]
+ 
+         # Remove transient symbols
+-        cls.names.extend(("transient", cls.__name__))
++        cls.names.extend(("transient", cls.__name__, "_globals_before_init"))
+         for name in cls.names:
+             del globals()[name]
+ 
++        # Give back what was removed but existed before this script
++        globals().update((name, value) for name, value in before.items() if name not in globals())
++
+ 
+ transient = Transient()
+ 
+diff --git a/src/Gui/FreeCADGuiInit.py b/src/Gui/FreeCADGuiInit.py
+index cbe01a14d..e4327bd31 100644
+--- a/src/Gui/FreeCADGuiInit.py
++++ b/src/Gui/FreeCADGuiInit.py
+@@ -35,6 +35,9 @@
+ # | >>>> | FreeCADGuiInit   | only if Gui is up           |
+ # +------+------------------+-----------------------------+
+ 
++# When FreeCADGui is used as a library these globals are the caller's, see the cleanup at the end
++_globals_before_gui_init = dict(globals())
++
+ from enum import IntEnum, Enum
+ from dataclasses import dataclass
+ import traceback
+@@ -581,3 +584,9 @@ if not typing.TYPE_CHECKING:
+     del StandardWorkbench
+     del App.__ModCache__, ModGui, DirModGui, ExtModGui
+     del typing, re, Path, importlib
++
++    # Give back what was removed but existed before this script
++    globals().update(
++        (name, value) for name, value in _globals_before_gui_init.items() if name not in globals()
++    )
++    del _globals_before_gui_init
+diff --git a/src/Mod/Test/FreeCADInitTests.py b/src/Mod/Test/FreeCADInitTests.py
+index 1f545cdd2..46b879be3 100644
+--- a/src/Mod/Test/FreeCADInitTests.py
++++ b/src/Mod/Test/FreeCADInitTests.py
+@@ -109,6 +109,18 @@ class FreeCADInitContractTest(unittest.TestCase):
+         self.assertIs(getattr(main, "IntEnum"), IntEnum)
+         self.assertIs(getattr(main, "datetime"), datetime)
+ 
++    def test_bootstrap_helpers_are_removed(self) -> None:
++        main = sys.modules["__main__"]
++        for name in (
++            "dataclasses",
++            "platform",
++            "Transient",
++            "transient",
++            "_globals_before_init",
++            "_globals_before_gui_init",
++        ):
++            self.assertFalse(hasattr(main, name), name)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/src/App/CMakeLists.txt b/tests/src/App/CMakeLists.txt
+index c52a8ee65..80461ac31 100644
+--- a/tests/src/App/CMakeLists.txt
++++ b/tests/src/App/CMakeLists.txt
+@@ -38,3 +38,10 @@ target_link_libraries(App_tests_run PRIVATE
+     ${Python3_LIBRARIES}
+     FreeCADApp
+ )
++
++add_test(
++    NAME PythonImportKeepsCallerGlobals
++    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/PythonImportKeepsCallerGlobals.py
++            $<TARGET_FILE_DIR:FreeCADMainPy>
++)
++set_tests_properties(PythonImportKeepsCallerGlobals PROPERTIES TIMEOUT 60)
+diff --git a/tests/src/App/PythonImportKeepsCallerGlobals.py b/tests/src/App/PythonImportKeepsCallerGlobals.py
+new file mode 100644
+index 000000000..5d439f750
+--- /dev/null
++++ b/tests/src/App/PythonImportKeepsCallerGlobals.py
+@@ -0,0 +1,28 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++"""Check that importing FreeCAD in a host Python interpreter keeps the caller's globals."""
++
++import os
++import re
++import sys
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++utils = "caller"
++module_dir = sys.argv[1]
++sys.path.insert(0, module_dir)
++if sys.platform == "win32":
++    os.add_dll_directory(module_dir)
++user_directory = TemporaryDirectory(prefix="FreeCAD-PythonImportKeepsCallerGlobals-")
++os.environ["FREECAD_USER_HOME"] = user_directory.name
++os.environ["FREECAD_USER_DATA"] = user_directory.name
++
++import FreeCAD
++
++missing = [name for name in ("re", "Path", "utils") if name not in globals()]
++if missing:
++    sys.exit(f"import FreeCAD removed {missing} from the caller")
++if re.sub("a", "b", "a") != "b" or Path is not sys.modules["pathlib"].Path or utils != "caller":
++    sys.exit("import FreeCAD changed the caller's globals")
++if "Transient" in globals() or "_globals_before_init" in globals():
++    sys.exit("import FreeCAD left its own helpers behind")
+-- 
+2.43.0
+

@@ -1,0 +1,191 @@
+From d43023b0c8666a5023f45ff980e122deef81e97a Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Wed, 9 Dec 2026 13:49:31 +0900
+Subject: [PATCH 734/802] Gui: only hide the top imported objects in
+ Std_LinkImport (FreeCAD#28656)
+
+From AstoCAD f7a364e4ebbed17cfed50c53515271623d628be7 (LGPL-2.1); the
+test registration was adapted by hand.
+
+Std_LinkImport and Std_LinkImportAll hid every object returned by
+Document::importLinks(), i.e. the linked object and all its
+dependencies. For a link to a container (Body, App::Part) this also hid
+the children the link displays, so the link showed nothing. Only the
+imported objects that no other imported object uses (the ones the links
+now point to) are hidden; the others keep their visibility.
+
+Test: TestLinkImportVisibilityGui.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CommandLink.cpp                     | 30 +++++++--
+ src/Mod/Test/CMakeLists.txt                 |  1 +
+ src/Mod/Test/InitGui.py                     |  1 +
+ src/Mod/Test/TestLinkImportVisibilityGui.py | 71 +++++++++++++++++++++
+ 4 files changed, 97 insertions(+), 6 deletions(-)
+ create mode 100644 src/Mod/Test/TestLinkImportVisibilityGui.py
+
+diff --git a/src/Gui/CommandLink.cpp b/src/Gui/CommandLink.cpp
+index 8d75ea050..6ac669c48 100644
+--- a/src/Gui/CommandLink.cpp
++++ b/src/Gui/CommandLink.cpp
+@@ -20,6 +20,7 @@
+  *                                                                          *
+  ****************************************************************************/
+ 
++#include <set>
+ #include <sstream>
+ #include <QMessageBox>
+ 
+@@ -687,6 +688,27 @@ static std::map<App::Document*, std::vector<App::DocumentObject*>> getLinkImport
+     return objMap;
+ }
+ 
++// Hide the imported objects that the links now display, i.e. the ones that are
++// not used by another imported object. The other imported objects (e.g. the
++// children of an imported container) keep the visibility they had in the source
++// document, otherwise a link to an imported container or body shows nothing.
++static void hideImportedObjects(const std::vector<App::DocumentObject*>& objs)
++{
++    const std::set<App::DocumentObject*> imported(objs.begin(), objs.end());
++    for (auto obj : objs) {
++        bool usedByImported = false;
++        for (auto parent : obj->getInList()) {
++            if (parent != obj && imported.count(parent) > 0) {
++                usedByImported = true;
++                break;
++            }
++        }
++        if (!usedByImported) {
++            obj->Visibility.setValue(false);
++        }
++    }
++}
++
+ bool StdCmdLinkImport::isActive()
+ {
+     auto links = getLinkImportSelections();
+@@ -710,9 +732,7 @@ void StdCmdLinkImport::activated(int)
+         for (auto& v : getLinkImportSelections()) {
+             auto doc = v.first;
+             // TODO: Is it possible to do this using interpreter?
+-            for (auto obj : doc->importLinks(v.second)) {
+-                obj->Visibility.setValue(false);
+-            }
++            hideImportedObjects(doc->importLinks(v.second));
+         }
+         Command::commitCommand();
+     }
+@@ -757,9 +777,7 @@ void StdCmdLinkImportAll::activated(int)
+         wc.setIgnoreEvents(WaitCursor::NoEvents);
+         auto doc = App::GetApplication().getActiveDocument();
+         if (doc) {
+-            for (auto obj : doc->importLinks()) {
+-                obj->Visibility.setValue(false);
+-            }
++            hideImportedObjects(doc->importLinks());
+         }
+         Command::commitCommand();
+     }
+diff --git a/src/Mod/Test/CMakeLists.txt b/src/Mod/Test/CMakeLists.txt
+index 567efa08c..9c505771d 100644
+--- a/src/Mod/Test/CMakeLists.txt
++++ b/src/Mod/Test/CMakeLists.txt
+@@ -53,6 +53,7 @@ SET(Test_SRCS
+     TestStatusTipGui.py
+     TestUserEditModeGui.py
+     TestPlacementResetGui.py
++    TestLinkImportVisibilityGui.py
+ )
+ 
+ SET(TestData_SRCS
+diff --git a/src/Mod/Test/InitGui.py b/src/Mod/Test/InitGui.py
+index fe59a4056..21cccbc84 100644
+--- a/src/Mod/Test/InitGui.py
++++ b/src/Mod/Test/InitGui.py
+@@ -118,4 +118,5 @@ FreeCAD.__unit_test__ += [
+     "TestStatusTipGui",
+     "TestUserEditModeGui",
+     "TestPlacementResetGui",
++    "TestLinkImportVisibilityGui",
+ ]
+diff --git a/src/Mod/Test/TestLinkImportVisibilityGui.py b/src/Mod/Test/TestLinkImportVisibilityGui.py
+new file mode 100644
+index 000000000..7e241ba69
+--- /dev/null
++++ b/src/Mod/Test/TestLinkImportVisibilityGui.py
+@@ -0,0 +1,71 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""GUI regression tests for the visibility of objects imported by Std_LinkImport."""
++
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++
++
++class TestLinkImportVisibilityGui(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.mkdtemp()
++        self.src = App.newDocument("LinkImportSource")
++        self.dst = App.newDocument("LinkImportTarget")
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        for name in (self.dst.Name, self.src.Name):
++            if name in App.listDocuments():
++                App.closeDocument(name)
++        shutil.rmtree(self.tmpdir, ignore_errors=True)
++
++    def makeLinkedContainer(self):
++        part = self.src.addObject("App::Part", "Container")
++        shown = self.src.addObject("Part::Box", "Shown")
++        shown.Label = "ShownChild"
++        hidden = self.src.addObject("Part::Box", "Hidden")
++        hidden.Label = "HiddenChild"
++        part.addObject(shown)
++        part.addObject(hidden)
++        hidden.Visibility = False
++        self.src.recompute()
++        self.src.saveAs(os.path.join(self.tmpdir, "LinkImportSource.FCStd"))
++        self.dst.saveAs(os.path.join(self.tmpdir, "LinkImportTarget.FCStd"))
++
++        link = self.dst.addObject("App::Link", "Link")
++        link.setLink(part)
++        self.dst.recompute()
++        return link
++
++    def importLink(self, link, command):
++        App.setActiveDocument(self.dst.Name)
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(link)
++        Gui.runCommand(command)
++        Gui.Selection.clearSelection()
++        imported = link.LinkedObject
++        self.assertIsNotNone(imported)
++        self.assertEqual(imported.Document, self.dst)
++        return imported
++
++    def checkImported(self, imported):
++        # issue #28656: only the imported object that the link displays is hidden,
++        # its children keep their visibility, otherwise the link shows nothing
++        self.assertFalse(imported.Visibility)
++        children = {obj.Label: obj for obj in imported.Group}
++        self.assertIn("ShownChild", children)
++        self.assertIn("HiddenChild", children)
++        self.assertTrue(children["ShownChild"].Visibility)
++        self.assertFalse(children["HiddenChild"].Visibility)
++
++    def testLinkImportKeepsChildVisibility(self):
++        link = self.makeLinkedContainer()
++        self.checkImported(self.importLink(link, "Std_LinkImport"))
++
++    def testLinkImportAllKeepsChildVisibility(self):
++        link = self.makeLinkedContainer()
++        self.checkImported(self.importLink(link, "Std_LinkImportAll"))
+-- 
+2.43.0
+

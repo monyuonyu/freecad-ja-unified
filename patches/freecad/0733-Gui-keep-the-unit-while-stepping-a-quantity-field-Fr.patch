@@ -1,0 +1,127 @@
+From 2eb92f13e81e3c0a3911c2053f6a56b0ea19156c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:49:10 +0900
+Subject: [PATCH 733/802] Gui: keep the unit while stepping a quantity field
+ (FreeCAD#28187)
+
+QuantitySpinBox::stepBy() picked the stepping unit from the value on
+every step. Stepping a Hole diameter (minimum 1e-6 mm) down to its
+minimum showed "1.00 nm", and the next steps up went on by 1 nm. A step
+that directly follows a step (no edit in between, value unchanged) now
+keeps the unit of that step; a new value or a pending edit still picks
+the unit from the value as before.
+
+Test: testQuantitySpinBox::test_SteppingBackFromATinyMinimumKeepsTheUnit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/QuantitySpinBox.cpp       | 30 +++++++++++++++++++++++++-----
+ tests/src/Gui/QuantitySpinBox.cpp | 31 +++++++++++++++++++++++++++++++
+ 2 files changed, 56 insertions(+), 5 deletions(-)
+
+diff --git a/src/Gui/QuantitySpinBox.cpp b/src/Gui/QuantitySpinBox.cpp
+index 72c624e5c..16d3d5a16 100644
+--- a/src/Gui/QuantitySpinBox.cpp
++++ b/src/Gui/QuantitySpinBox.cpp
+@@ -21,6 +21,7 @@
+  ***************************************************************************/
+ 
+ #include <limits>
++#include <optional>
+ #include <QApplication>
+ #include <QDebug>
+ #include <QFocusEvent>
+@@ -134,6 +135,10 @@ public:
+     Base::Quantity cached;
+     Base::Unit unit;
+     App::QuantityInputUnit displayUnit;
++    // The unit of the last step and the quantity it gave: consecutive steps keep that unit even
++    // when the result is shown in another one (e.g. 1e-6 mm clamped at the minimum is "1.00 nm")
++    std::optional<App::QuantityInputUnit> stepUnit;
++    Base::Quantity steppedQuantity;
+     double maximum;
+     double minimum;
+     double singleStep;
+@@ -916,17 +921,32 @@ void QuantitySpinBox::stepBy(int steps)
+ 
+     // Re-select the display unit for the value being stepped. A pending edit can cross a
+     // magnitude-dependent schema threshold, in which case the cached display unit is stale.
+-    double displayFactor;
+-    QString displaySymbol;
+-    getUserString(base, displayFactor, displaySymbol);
+-    const App::QuantityInputUnit steppingUnit {base.getUnit(), displaySymbol.toStdString()};
+-    Q_UNUSED(displayFactor);
++    // Steps that follow a step keep its unit: otherwise stepping down to a tiny minimum switches
++    // to nm and stepping up again goes on by 1 nm.
++    const bool continuesStepping = !d->pendingEmit && d->stepUnit
++        && d->stepUnit->getUnit() == base.getUnit()
++        && d->steppedQuantity.getUnit() == base.getUnit()
++        && d->steppedQuantity.getValue() == base.getValue();
++    std::optional<App::QuantityInputUnit> selectedUnit;
++    if (continuesStepping) {
++        selectedUnit = d->stepUnit;
++    }
++    else {
++        double displayFactor;
++        QString displaySymbol;
++        getUserString(base, displayFactor, displaySymbol);
++        Q_UNUSED(displayFactor);
++        selectedUnit.emplace(base.getUnit(), displaySymbol.toStdString());
++    }
++    const App::QuantityInputUnit steppingUnit = *selectedUnit;
+ 
+     const double displayScale = steppingUnit.getScale().getValue();
+     const double displayedValue = base.getValue() / displayScale;
+     const double steppedValue = displayedValue + steps * d->singleStep;
+     Quantity quant(steppedValue * displayScale, steppingUnit.getUnit());
+     commitQuantity(quant, TextPolicy::ReformatEditor, true);
++    d->stepUnit = steppingUnit;
++    d->steppedQuantity = d->quantity;
+     update();
+     selectNumber();
+ }
+diff --git a/tests/src/Gui/QuantitySpinBox.cpp b/tests/src/Gui/QuantitySpinBox.cpp
+index 18275316a..17c9eb57f 100644
+--- a/tests/src/Gui/QuantitySpinBox.cpp
++++ b/tests/src/Gui/QuantitySpinBox.cpp
+@@ -778,6 +778,37 @@ private Q_SLOTS:
+         QCOMPARE(spinBox.text(), QStringLiteral("21.0 m"));
+     }
+ 
++    void test_SteppingBackFromATinyMinimumKeepsTheUnit()  // NOLINT
++    {
++        // issue #28187: stepping down to a 1e-6 mm minimum showed "1.00 nm", and stepping up
++        // again went on in nm (2 nm, 3 nm, ...) instead of mm
++        tests::ScopedLocaleEnvironment localeState {
++            {.qtLocale = "en_US",
++             .formattingLocale = "en_US",
++             .icuLocale = "en_US",
++             .useQtSeparators = true}
++        };
++
++        Base::UnitsApi::setSchema(standardSchema.toStdString());
++        QuantitySpinBoxWithLineEdit spinBox;
++        spinBox.setUnit(Base::Unit::Length);
++        spinBox.setSingleStep(1.0);
++        spinBox.setMinimum(1e-6);
++        spinBox.setValue(Base::Quantity(3.0, "mm"));
++        spinBox.show();
++
++        for (int i = 0; i < 4; ++i) {
++            spinBox.stepBy(-1);
++        }
++        QCOMPARE(spinBox.rawValue(), 1e-6);
++
++        spinBox.stepBy(1);
++        QVERIFY(qAbs(spinBox.rawValue() - 1.000001) < 1e-9);
++        spinBox.stepBy(1);
++        QVERIFY(qAbs(spinBox.rawValue() - 2.000001) < 1e-9);
++        QVERIFY(spinBox.text().endsWith(QStringLiteral("mm")));
++    }
++
+     void test_UnboundQuantityGrammarPreservesComments()  // NOLINT
+     {
+         tests::ScopedLocaleEnvironment localeState {
+-- 
+2.43.0
+

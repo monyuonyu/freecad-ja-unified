@@ -1,0 +1,109 @@
+From 3792bb9f2cd7595ef99e15d4b77367365bb683d2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:49:49 +0900
+Subject: [PATCH 784/802] Part: ThreePointsPlane from two edges that share a
+ vertex (FreeCAD#34687)
+
+AttachEngine3D took the start and end points of the referenced edges and
+stopped at the first three. With two edges sharing a vertex those three
+points include the shared one twice, so the mode failed with "some of 3
+points are coincident" or "points are collinear" although the edges
+define a plane. Collect all points and, when the first three do not
+define a plane, use the first three that do. Unchanged when the first
+three points already work.
+Test: RegressionTests.test_issue_34687_three_points_plane_from_two_edges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/Attacher.cpp              | 32 ++++++++++++++++++++--
+ src/Mod/Part/parttests/regression_tests.py | 24 ++++++++++++++++
+ 2 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Part/App/Attacher.cpp b/src/Mod/Part/App/Attacher.cpp
+index f61fb6a50..877579e64 100644
+--- a/src/Mod/Part/App/Attacher.cpp
++++ b/src/Mod/Part/App/Attacher.cpp
+@@ -1987,9 +1987,6 @@ Base::Placement AttachEngine3D::_calculateAttachedPlacement(
+                     points.push_back(crv.Value(u1));
+                     points.push_back(crv.Value(u2));
+                 }
+-                if (points.size() >= 3) {
+-                    break;
+-                }
+             }
+ 
+             if (points.size() < 3) {
+@@ -2003,6 +2000,35 @@ Base::Placement AttachEngine3D::_calculateAttachedPlacement(
+             gp_Pnt p1 = points[1];
+             gp_Pnt p2 = points[2];
+ 
++            // Edges give two points each, so the first three points may coincide,
++            // e.g. two edges sharing a vertex (#34687). Then use the first three
++            // points that define a plane.
++            auto definesPlane = [](const gp_Pnt& a, const gp_Pnt& b, const gp_Pnt& c) {
++                gp_Vec ab(a, b);
++                gp_Vec ac(a, c);
++                if (ab.Magnitude() < Precision::Confusion()
++                    || ac.Magnitude() < Precision::Confusion()) {
++                    return false;
++                }
++                return ab.Normalized().Crossed(ac.Normalized()).Magnitude()
++                    >= Precision::Confusion();
++            };
++            if (!definesPlane(p0, p1, p2)) {
++                bool found = false;
++                for (std::size_t i = 0; i < points.size() && !found; ++i) {
++                    for (std::size_t j = i + 1; j < points.size() && !found; ++j) {
++                        for (std::size_t k = j + 1; k < points.size() && !found; ++k) {
++                            if (definesPlane(points[i], points[j], points[k])) {
++                                p0 = points[i];
++                                p1 = points[j];
++                                p2 = points[k];
++                                found = true;
++                            }
++                        }
++                    }
++                }
++            }
++
+             gp_Vec vec01(p0, p1);
+             gp_Vec vec02(p0, p2);
+             if (vec01.Magnitude() < Precision::Confusion()
+diff --git a/src/Mod/Part/parttests/regression_tests.py b/src/Mod/Part/parttests/regression_tests.py
+index 7543c3582..e3a20fa09 100644
+--- a/src/Mod/Part/parttests/regression_tests.py
++++ b/src/Mod/Part/parttests/regression_tests.py
+@@ -461,6 +461,30 @@ class RegressionTests(unittest.TestCase):
+         volumes = sorted(round(s.Volume) for s in Part.getShape(array).Solids)
+         self.assertEqual(volumes, [1000, 1000, 2000])
+ 
++    def test_issue_34687_three_points_plane_from_two_edges(self):
++        """
++        34687: attachment mode ThreePointsPlane with two edges that share a vertex must give the
++        plane of the two edges instead of "points are coincident/collinear".
++        """
++        box = self.Doc.addObject("Part::Box", "Box")
++        box.Length, box.Width, box.Height = 10, 20, 30
++        self.Doc.recompute()
++        edges = box.Shape.Edges
++        for i, a in enumerate(edges):
++            for j, b in enumerate(edges):
++                if i == j or not any(
++                    va.Point.isEqual(vb.Point, 1e-7) for va in a.Vertexes for vb in b.Vertexes
++                ):
++                    continue
++                attacher = Part.AttachEngine("Attacher::AttachEngine3D")
++                attacher.Mode = "ThreePointsPlane"
++                attacher.References = [(box, f"Edge{i + 1}"), (box, f"Edge{j + 1}")]
++                placement = attacher.calculateAttachedPlacement(FreeCAD.Placement())
++                normal = placement.Rotation.multVec(Vector(0, 0, 1))
++                for edge in (a, b):
++                    direction = edge.Vertexes[1].Point - edge.Vertexes[0].Point
++                    self.assertAlmostEqual(normal.dot(direction), 0.0, places=7)
++
+     def test_getSortedClusters(self):
+         "Part.getSortedClusters() may crash with short edges"
+         poly = self.Doc.addObject("Part::RegularPolygon", "RegularPolygon")
+-- 
+2.43.0
+

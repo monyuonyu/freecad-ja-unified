@@ -1,0 +1,231 @@
+From 0c8b8aaf80e134d955cf9880a86f12c107c90b23 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Fri, 20 Nov 2026 15:47:55 +0100
+Subject: [PATCH 618/802] PartDesign: keep coplanar same-object Loft faces as
+ one profile
+
+Faces of one object in a single plane form a multi-face profile; only
+faces in different planes are split into profile and sections.
+Add GUI regressions for the preselection cases.
+
+Assisted-by: Claude Opus 5.5 (claude-opus-5-5)
+
+Adapted for freecad-plus: the #include <gp_Pln.hxx> hunk uses our include block as context (App/Application.h follows the OCC includes); TestPartDesignGui.py is CRLF here, apply with git am --keep-cr.
+---
+ src/Mod/PartDesign/CMakeLists.txt             |   1 +
+ src/Mod/PartDesign/Gui/Command.cpp            |  28 +++-
+ .../PartDesignTests/TestLoftSelectionGui.py   | 124 ++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |   1 +
+ 4 files changed, 152 insertions(+), 2 deletions(-)
+ create mode 100644 src/Mod/PartDesign/PartDesignTests/TestLoftSelectionGui.py
+
+diff --git a/src/Mod/PartDesign/CMakeLists.txt b/src/Mod/PartDesign/CMakeLists.txt
+index c09f3111b..7f09ebd86 100644
+--- a/src/Mod/PartDesign/CMakeLists.txt
++++ b/src/Mod/PartDesign/CMakeLists.txt
+@@ -68,6 +68,7 @@ set(PartDesign_TestScripts
+ 
+ if(BUILD_GUI)
+     list(APPEND PartDesign_TestScripts
++        PartDesignTests/TestLoftSelectionGui.py
+         PartDesignTests/TestMaterial.py
+         PartDesignTests/TestSuppressed.py
+     )
+diff --git a/src/Mod/PartDesign/Gui/Command.cpp b/src/Mod/PartDesign/Gui/Command.cpp
+index 3dc6a65cc..7ed19083e 100644
+--- a/src/Mod/PartDesign/Gui/Command.cpp
++++ b/src/Mod/PartDesign/Gui/Command.cpp
+@@ -35,6 +35,7 @@
+ #include <TopLoc_Location.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Face.hxx>
++#include <gp_Pln.hxx>
+ 
+ 
+ #include <App/Application.h>
+@@ -913,6 +914,27 @@ bool importExternalElements(App::PropertyLinkSub& prop, std::vector<App::SubObje
+     return false;
+ }
+ 
++/// Returns true if all faces of the object lie in one plane, so they can form one Loft profile.
++static bool areCoplanarFaces(App::DocumentObject* obj, const std::vector<std::string>& faces)
++{
++    std::vector<Part::TopoShape> shapes;
++    for (const auto& face : faces) {
++        shapes.push_back(
++            Part::Feature::getTopoShape(
++                obj,
++                Part::ShapeOption::NeedSubElement | Part::ShapeOption::ResolveLink
++                    | Part::ShapeOption::Transform,
++                face.c_str()
++            )
++        );
++        if (shapes.back().isNull()) {
++            return false;
++        }
++    }
++    gp_Pln plane;
++    return Part::TopoShape().makeElementCompound(shapes).findPlane(plane);
++}
++
+ 
+ void prepareProfileBased(
+     PartDesign::Body* pcActiveBody,
+@@ -957,8 +979,10 @@ void prepareProfileBased(
+             && !feature->isDerivedFrom<Part::Part2DObject>() && cmdSubs.size() > 1
+             && std::all_of(cmdSubs.begin(), cmdSubs.end(), [](const std::string& sub) {
+                    return sub.compare(0, 4, "Face") == 0;
+-               })) {
+-            // SelectionEx groups faces of one object; only the first face is the profile.
++               })
++            && !areCoplanarFaces(feature, cmdSubs)) {
++            // SelectionEx groups faces of one object. Coplanar faces form one multi-face
++            // profile; faces in different planes are a profile followed by sections.
+             sameObjectSections.assign(cmdSubs.begin() + 1, cmdSubs.end());
+             cmdSubs.resize(1);
+         }
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestLoftSelectionGui.py b/src/Mod/PartDesign/PartDesignTests/TestLoftSelectionGui.py
+new file mode 100644
+index 000000000..f3be7074c
+--- /dev/null
++++ b/src/Mod/PartDesign/PartDesignTests/TestLoftSelectionGui.py
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Regression coverage for loft preselection grouped by owning object."""
++
++import unittest
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++import PartDesign
++import Sketcher
++
++
++class TestLoftSelectionGui(unittest.TestCase):
++    def setUp(self):
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("LoftSelectionGui")
++        self.body = self.doc.addObject("PartDesign::Body", "Body")
++        Gui.activeDocument().activeView().setActiveObject("pdbody", self.body)
++        Gui.Selection.clearSelection()
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        if Gui.getDocument(self.doc.Name).getInEdit():
++            Gui.getDocument(self.doc.Name).resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    def makeBox(self, z=0, height=10):
++        box = self.body.newObject("PartDesign::Feature", "Box")
++        box.Shape = Part.makeBox(2, 3, height, App.Vector(0, 0, z))
++        self.doc.recompute()
++        faces = sorted(
++            (face.CenterOfMass.z, "Face%d" % (index + 1))
++            for index, face in enumerate(box.Shape.Faces)
++            if abs(face.normalAt(0, 0).z) > 0.99
++        )
++        self.assertEqual(len(faces), 2)
++        return box, [name for z, name in faces]
++
++    def selectedLoft(self, selections):
++        for obj, subname in selections:
++            Gui.Selection.addSelection(self.doc.Name, obj.Name, subname)
++        Gui.runCommand("PartDesign_AdditiveLoft", 0)
++        Gui.updateGui()
++        self.doc.recompute()
++        lofts = [obj for obj in self.body.Group if obj.TypeId == "PartDesign::AdditiveLoft"]
++        self.assertEqual(len(lofts), 1)
++        return lofts[0]
++
++    def assertValidLoft(self, loft, volume):
++        self.assertFalse(loft.Shape.isNull(), loft.State)
++        self.assertTrue(loft.Shape.isValid())
++        self.assertAlmostEqual(loft.Shape.Volume, volume)
++
++    def testExplicitFaceProfileAndSectionControl(self):
++        box, faces = self.makeBox()
++        loft = self.body.newObject("PartDesign::AdditiveLoft", "Loft")
++        loft.Profile = (box, [faces[0]])
++        loft.Sections = [(box, [faces[1]])]
++        self.doc.recompute()
++        self.assertValidLoft(loft, 60)
++
++    def checkFacesOfSameObject(self, reverse):
++        box, faces = self.makeBox()
++        if reverse:
++            faces.reverse()
++        loft = self.selectedLoft([(box, name) for name in faces])
++        # The object-grouped selection must become separate loft sections.
++        self.assertEqual(loft.Profile, (box, [faces[0]]))
++        self.assertEqual(len(loft.Sections), 1)
++        self.assertEqual(loft.Sections[0][0], box)
++        self.assertEqual(tuple(loft.Sections[0][1]), (faces[1],))
++        self.assertValidLoft(loft, 60)
++
++    def testFacesOfSameObjectBecomeProfileAndSection(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/32016
++        self.checkFacesOfSameObject(reverse=False)
++
++    def testFacesOfSameObjectKeepSelectionOrder(self):
++        self.checkFacesOfSameObject(reverse=True)
++
++    def testCoplanarFacesOfSameObjectStayOneProfile(self):
++        # A slot splits the top of the box into two coplanar faces: a multi-face profile.
++        slotted = self.body.newObject("PartDesign::Feature", "Slotted")
++        slotted.Shape = Part.makeBox(4, 3, 10).cut(Part.makeBox(2, 3, 2, App.Vector(1, 0, 8)))
++        self.doc.recompute()
++        faces = [
++            "Face%d" % (index + 1)
++            for index, face in enumerate(slotted.Shape.Faces)
++            if face.normalAt(0, 0).z > 0.99 and abs(face.CenterOfMass.z - 10) < 1e-6
++        ]
++        self.assertEqual(len(faces), 2)
++        loft = self.selectedLoft([(slotted, name) for name in faces])
++        self.assertEqual(loft.Profile, (slotted, faces))
++        self.assertEqual(len(loft.Sections), 0)
++
++    def testFacesOfDifferentObjectsKeepExistingSections(self):
++        bottom, bottom_faces = self.makeBox(z=0, height=1)
++        top, top_faces = self.makeBox(z=9, height=1)
++        loft = self.selectedLoft([(bottom, bottom_faces[0]), (top, top_faces[1])])
++        self.assertEqual(loft.Profile, (bottom, [bottom_faces[0]]))
++        self.assertEqual(len(loft.Sections), 1)
++        self.assertEqual(loft.Sections[0][0], top)
++        self.assertEqual(tuple(loft.Sections[0][1]), (top_faces[1],))
++        self.assertValidLoft(loft, 60)
++
++    def testWholeSketchSelectionKeepsWholeProfiles(self):
++        sketches = []
++        for z in (0, 10):
++            sketch = self.body.newObject("Sketcher::SketchObject", "Sketch")
++            sketch.Placement = App.Placement(App.Vector(0, 0, z), App.Rotation())
++            points = [App.Vector(x, y, 0) for x, y in ((0, 0), (2, 0), (2, 3), (0, 3))]
++            sketch.addGeometry(
++                [Part.LineSegment(points[index], points[(index + 1) % 4]) for index in range(4)],
++                False,
++            )
++            sketches.append(sketch)
++        self.doc.recompute()
++        loft = self.selectedLoft([(sketch, "") for sketch in sketches])
++        self.assertEqual(loft.Profile, (sketches[0], []))
++        self.assertEqual(len(loft.Sections), 1)
++        self.assertEqual(loft.Sections[0][0], sketches[1])
++        self.assertEqual(tuple(loft.Sections[0][1]), ("",))
++        self.assertValidLoft(loft, 60)
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 50b083a93..cfb20fd5f 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -39,6 +39,7 @@ from PySide.QtGui import QApplication
+ from PartDesignTests.TestMaterial import TestMaterial
+ from PartDesignTests.TestActiveObject import TestActiveObject
+ from PartDesignTests.TestSuppressed import TestSuppressedStrikethrough
++from PartDesignTests.TestLoftSelectionGui import TestLoftSelectionGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

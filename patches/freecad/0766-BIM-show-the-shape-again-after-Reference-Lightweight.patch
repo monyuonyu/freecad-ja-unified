@@ -1,0 +1,173 @@
+From 99c61da2677c8d64261df641d7fbef74615bcf3d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:27:48 +0900
+Subject: [PATCH 766/802] BIM: show the shape again after Reference Lightweight
+ -> Normal (FreeCAD#26091)
+
+When a Reference switched to Lightweight, the view provider kept copies of
+its display-mode nodes, taken after the shape had been cleared, and put
+those copies back when switching to Normal. The Part view provider keeps
+updating its original nodes, so the restored copies stayed without faces.
+Keep (and ref) the original nodes instead and put them back.
+Test: TestArchReferenceGui.test_lightweight_back_to_normal_shows_faces.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/ArchReference.py                 | 15 +++-
+ src/Mod/BIM/CMakeLists.txt                   |  1 +
+ src/Mod/BIM/TestArchGui.py                   |  1 +
+ src/Mod/BIM/bimtests/TestArchReferenceGui.py | 88 ++++++++++++++++++++
+ 4 files changed, 101 insertions(+), 4 deletions(-)
+ create mode 100644 src/Mod/BIM/bimtests/TestArchReferenceGui.py
+
+diff --git a/src/Mod/BIM/ArchReference.py b/src/Mod/BIM/ArchReference.py
+index 83bc819b6..2ef1633c4 100644
+--- a/src/Mod/BIM/ArchReference.py
++++ b/src/Mod/BIM/ArchReference.py
+@@ -805,10 +805,15 @@ class ViewProviderArchReference:
+             )
+             return
+ 
+-        # keep a copy of the original nodes
+-        self.orig_flatlines = switch.getChild(0).copy()
+-        self.orig_shaded = switch.getChild(1).copy()
+-        self.orig_wireframe = switch.getChild(2).copy()
++        # keep the original nodes themselves (not copies): the view provider
++        # keeps updating them, so they show the shape again when restored
++        if not getattr(self, "orig_flatlines", None):
++            self.orig_flatlines = switch.getChild(0)
++            self.orig_shaded = switch.getChild(1)
++            self.orig_wireframe = switch.getChild(2)
++            # hold them while they are out of the scene
++            for node in (self.orig_flatlines, self.orig_shaded, self.orig_wireframe):
++                node.ref()
+ 
+         # replace root node of object
+         switch.replaceChild(0, flatlines)
+@@ -841,6 +846,8 @@ class ViewProviderArchReference:
+         switch.replaceChild(0, self.orig_flatlines)
+         switch.replaceChild(1, self.orig_shaded)
+         switch.replaceChild(2, self.orig_wireframe)
++        for node in (self.orig_flatlines, self.orig_shaded, self.orig_wireframe):
++            node.unref()
+ 
+         # discard old content
+         self.orig_flatlines = None
+diff --git a/src/Mod/BIM/CMakeLists.txt b/src/Mod/BIM/CMakeLists.txt
+index 506d52c70..4e672ce08 100644
+--- a/src/Mod/BIM/CMakeLists.txt
++++ b/src/Mod/BIM/CMakeLists.txt
+@@ -262,6 +262,7 @@ SET(bimtests_SRCS
+     bimtests/TestArchEquipment.py
+     bimtests/TestArchFrame.py
+     bimtests/TestArchReference.py
++    bimtests/TestArchReferenceGui.py
+     bimtests/TestArchSchedule.py
+     bimtests/TestArchSiteGui.py
+     bimtests/TestArchTruss.py
+diff --git a/src/Mod/BIM/TestArchGui.py b/src/Mod/BIM/TestArchGui.py
+index 28aeea7cc..c3d101e20 100644
+--- a/src/Mod/BIM/TestArchGui.py
++++ b/src/Mod/BIM/TestArchGui.py
+@@ -37,3 +37,4 @@ from bimtests.TestArchWindowGui import TestArchWindowGui
+ from bimtests.TestWebGLExportGui import TestWebGLExportGui
+ from bimtests.TestArchCoveringGui import TestArchCoveringGui
+ from bimtests.TestBimIfcQuantitiesGui import TestBimIfcQuantitiesGui
++from bimtests.TestArchReferenceGui import TestArchReferenceGui
+diff --git a/src/Mod/BIM/bimtests/TestArchReferenceGui.py b/src/Mod/BIM/bimtests/TestArchReferenceGui.py
+new file mode 100644
+index 000000000..af2fcf65e
+--- /dev/null
++++ b/src/Mod/BIM/bimtests/TestArchReferenceGui.py
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# SPDX-FileCopyrightText: 2026 The FreeCAD project
++# SPDX-FileNotice: Part of the FreeCAD project.
++
++################################################################################
++#                                                                              #
++#   FreeCAD is free software: you can redistribute it and/or modify            #
++#   it under the terms of the GNU Lesser General Public License as             #
++#   published by the Free Software Foundation, either version 2.1              #
++#   of the License, or (at your option) any later version.                     #
++#                                                                              #
++#   FreeCAD is distributed in the hope that it will be useful,                 #
++#   but WITHOUT ANY WARRANTY; without even the implied warranty                #
++#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.                    #
++#   See the GNU Lesser General Public License for more details.                #
++#                                                                              #
++#   You should have received a copy of the GNU Lesser General Public           #
++#   License along with FreeCAD. If not, see https://www.gnu.org/licenses       #
++#                                                                              #
++################################################################################
++
++import os
++import shutil
++import tempfile
++
++import FreeCAD
++import FreeCADGui
++import Arch
++from bimtests import TestArchBaseGui
++
++
++class TestArchReferenceGui(TestArchBaseGui.TestArchBaseGui):
++
++    def _face_indices(self, node):
++        """Number of face indices of the first SoBrepFaceSet below node."""
++        from pivy import coin
++
++        sa = coin.SoSearchAction()
++        sa.setType(coin.SoType.fromName("SoBrepFaceSet"))
++        sa.setInterest(coin.SoSearchAction.FIRST)
++        sa.apply(node)
++        path = sa.getPath()
++        if not path:
++            return 0
++        return path.getTail().coordIndex.getNum()
++
++    def test_lightweight_back_to_normal_shows_faces(self):
++        """Switching ReferenceMode Lightweight -> Normal shows the faces again.
++
++        https://github.com/FreeCAD/FreeCAD/issues/26091
++        """
++        tmpdir = tempfile.mkdtemp()
++        filename = os.path.join(tmpdir, "TestArchReferenceGuiSource.FCStd")
++        source = FreeCAD.newDocument("TestArchReferenceGuiSource")
++        try:
++            source.addObject("Part::Box", "Box")
++            source.recompute()
++            source.saveAs(filename)
++        finally:
++            FreeCAD.closeDocument(source.Name)
++            FreeCAD.setActiveDocument(self.document.Name)
++
++        try:
++            ref = Arch.makeReference(filename, "Box")
++            self.document.recompute()
++            self.pump_gui_events()
++            switch = ref.ViewObject.SwitchNode
++            normal = self._face_indices(switch.getChild(1))
++            self.assertGreater(normal, 0)
++
++            # stand-in for the OpenInventor data a BuildingPart saves in its file
++            ref.ViewObject.Proxy.getInventorString = lambda obj: (
++                "#Inventor V2.1 ascii\n"
++                "Separator { Cube { width 2 height 2 depth 2 } }\n"
++                "Separator { Cube { width 2 height 2 depth 2 } }\n"
++            )
++            ref.ReferenceMode = "Lightweight"
++            self.document.recompute()
++            self.pump_gui_events()
++            self.assertEqual(self._face_indices(switch.getChild(1)), 0)
++
++            ref.ReferenceMode = "Normal"
++            self.document.recompute()
++            self.pump_gui_events()
++            self.assertAlmostEqual(ref.Shape.Volume, 1000.0, places=3)
++            self.assertEqual(self._face_indices(switch.getChild(1)), normal)
++        finally:
++            shutil.rmtree(tmpdir, ignore_errors=True)
+-- 
+2.43.0
+

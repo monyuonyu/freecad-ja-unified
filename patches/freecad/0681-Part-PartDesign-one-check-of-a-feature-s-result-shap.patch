@@ -1,0 +1,147 @@
+From 32bb3d24f051fb6502b47822f2e4e200f066b6a7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:19:05 +0900
+Subject: [PATCH 681/802] Part, PartDesign: one check of a feature's result
+ shape
+
+A result without a solid where a solid is required is an error ("Resulting shape is not
+a solid"); a result that does not pass isValid() gives a warning naming the feature.
+Part::Feature::checkResultShape() is that check. PartDesign features (but the base
+feature and Python features) run it after every recompute, so a boolean that OCC could
+not do no longer empties the body silently (FreeCAD#30907, #26508, #8640). Part Loft and
+Sweep run it too (#31307).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/PartFeature.cpp     | 16 ++++++++++++++++
+ src/Mod/Part/App/PartFeature.h       |  6 ++++++
+ src/Mod/Part/App/PartFeatures.cpp    |  5 ++++-
+ src/Mod/PartDesign/App/Feature.cpp   | 15 ++++++++++++++-
+ src/Mod/PartDesign/App/Feature.h     |  2 ++
+ src/Mod/PartDesign/App/FeatureBase.h |  4 ++++
+ 6 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Part/App/PartFeature.cpp b/src/Mod/Part/App/PartFeature.cpp
+index 8996c10f9..713269f7a 100644
+--- a/src/Mod/Part/App/PartFeature.cpp
++++ b/src/Mod/Part/App/PartFeature.cpp
+@@ -2020,6 +2020,22 @@ bool Feature::getCameraAlignmentDirection(
+     return GeoFeature::getCameraAlignmentDirection(directionZ, subnames);
+ }
+ 
++App::DocumentObjectExecReturn* Feature::checkResultShape(const TopoShape& shape, bool solidRequired) const
++{
++    if (solidRequired && (shape.isNull() || shape.countSubShapes(TopAbs_SOLID) == 0)) {
++        return new App::DocumentObjectExecReturn(
++            QT_TRANSLATE_NOOP("Exception", "Resulting shape is not a solid")
++        );
++    }
++    if (!shape.isNull() && !shape.isValid()) {
++        Base::Console().warning(
++            "{}: the result is not a valid shape (Part CheckGeometry shows why)\n",
++            getFullLabel().c_str()
++        );
++    }
++    return App::DocumentObject::StdReturn;
++}
++
+ void Feature::guessNewLink(std::string& replacementName, DocumentObject* base, const char* oldLink)
+ {
+     for (auto& element : Part::Feature::getRelatedElements(base, oldLink)) {
+diff --git a/src/Mod/Part/App/PartFeature.h b/src/Mod/Part/App/PartFeature.h
+index cd96403a1..7e1157aa7 100644
+--- a/src/Mod/Part/App/PartFeature.h
++++ b/src/Mod/Part/App/PartFeature.h
+@@ -211,6 +211,12 @@ public:
+ 
+     static void guessNewLink(std::string& replacementName, DocumentObject* base, const char* oldLink);
+ 
++    /** The one check of a computed result, so that a feature does not fail silently.
++     * No solid where a solid is required is an error (returned, for execute() to return);
++     * a shape that does not pass TopoShape::isValid() gives a warning naming the feature.
++     */
++    App::DocumentObjectExecReturn* checkResultShape(const TopoShape& shape, bool solidRequired) const;
++
+     const std::vector<std::string>& searchElementCache(
+         const std::string& element,
+         Data::SearchOptions options = Data::SearchOption::CheckGeometry,
+diff --git a/src/Mod/Part/App/PartFeatures.cpp b/src/Mod/Part/App/PartFeatures.cpp
+index 0f962b1a1..68d54315c 100644
+--- a/src/Mod/Part/App/PartFeatures.cpp
++++ b/src/Mod/Part/App/PartFeatures.cpp
+@@ -243,6 +243,9 @@ App::DocumentObjectExecReturn* Loft::execute()
+             result.linearize(LinearizeFace::linearizeFaces, LinearizeEdge::noEdges);
+         }
+         this->Shape.setValue(result);
++        if (auto ret = checkResultShape(result, Solid.getValue())) {
++            return ret;
++        }
+         return Part::Feature::execute();
+     }
+     catch (Standard_Failure& e) {
+@@ -346,7 +349,7 @@ App::DocumentObjectExecReturn* Sweep::execute()
+             result.linearize(LinearizeFace::linearizeFaces, LinearizeEdge::noEdges);
+         }
+         this->Shape.setValue(result);
+-        return App::DocumentObject::StdReturn;
++        return checkResultShape(result, Solid.getValue());
+     }
+     catch (Standard_Failure& e) {
+ 
+diff --git a/src/Mod/PartDesign/App/Feature.cpp b/src/Mod/PartDesign/App/Feature.cpp
+index 093706e26..8bb3f2b6f 100644
+--- a/src/Mod/PartDesign/App/Feature.cpp
++++ b/src/Mod/PartDesign/App/Feature.cpp
+@@ -142,7 +142,20 @@ App::DocumentObjectExecReturn* Feature::recompute()
+     }
+ 
+     SuppressedShape.setValue(TopoShape());
+-    return Part::Feature::recompute();
++    App::DocumentObjectExecReturn* ret = Part::Feature::recompute();
++    if (ret == App::DocumentObject::StdReturn && isSolidRequired()) {
++        // A PartDesign feature makes a solid or fails: an empty or solid-less result (a boolean
++        // that OCC could not do, for one) must not pass as up to date and empty the body.
++        ret = checkResultShape(Shape.getShape(), true);
++    }
++    return ret;
++}
++
++bool Feature::isSolidRequired() const
++{
++    // Python features (and the base feature, which holds whatever shape it is given) decide
++    // for themselves
++    return !getPropertyByName("Proxy");
+ }
+ 
+ App::DocumentObjectExecReturn* Feature::recomputePreview()
+diff --git a/src/Mod/PartDesign/App/Feature.h b/src/Mod/PartDesign/App/Feature.h
+index 0e81b04f2..51507c455 100644
+--- a/src/Mod/PartDesign/App/Feature.h
++++ b/src/Mod/PartDesign/App/Feature.h
+@@ -90,6 +90,8 @@ public:
+      *               Default is false.
+      */
+     virtual Part::Feature* getBaseObject(bool silent = false) const;
++    /// Whether recompute() fails when the result has no solid (true for the built-in features)
++    virtual bool isSolidRequired() const;
+     /// Returns the BaseFeature property's shape (if any)
+     virtual const TopoDS_Shape& getBaseShape() const;
+     /// Returns the BaseFeature property's TopoShape (if any)
+diff --git a/src/Mod/PartDesign/App/FeatureBase.h b/src/Mod/PartDesign/App/FeatureBase.h
+index 48b98051a..19032c661 100644
+--- a/src/Mod/PartDesign/App/FeatureBase.h
++++ b/src/Mod/PartDesign/App/FeatureBase.h
+@@ -47,6 +47,10 @@ public:
+     short int mustExecute() const override;
+ 
+     Part::Feature* getBaseObject(bool silent = false) const override;
++    bool isSolidRequired() const override
++    {
++        return false;
++    }
+ 
+     const char* getViewProviderName() const override
+     {
+-- 
+2.43.0
+

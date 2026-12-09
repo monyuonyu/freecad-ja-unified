@@ -1,0 +1,95 @@
+From f53690d63154ec8d60f19a3f07c0c79bb467b5f6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:21:44 +0900
+Subject: [PATCH 702/802] Part: give every edge line a color when
+ LineColorArray is short (FreeCAD#23346)
+
+setHighlightedEdges binds the line material PER_FACE (one color per
+line) but sized diffuseColor to the number of colors given. When the
+shape has more lines than LineColorArray has colors (e.g. a recompute
+added edges), Coin read past the array and drew random colors. Size the
+color list to the number of rendered lines, take each line's color from
+its edge (SoBrepEdgeSet::edgeIndexFromLine) and use LineColor where the
+array has none.
+
+Test: ColorPerFaceTest.testLineColorArrayShorterThanEdges (GUI).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/ViewProviderExt.cpp       | 23 +++++++++++++--------
+ src/Mod/Part/parttests/ColorPerFaceTest.py | 24 ++++++++++++++++++++++
+ 2 files changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 25d57e809..defb849e9 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -884,19 +884,24 @@ void ViewProviderPartExt::setHighlightedEdges(const std::vector<Base::Color>& co
+         pcLineBind->value = SoMaterialBinding::PER_FACE;
+         const int32_t* cindices = this->lineset->coordIndex.getValues(0);
+         int numindices = this->lineset->coordIndex.getNum();
+-        pcLineMaterial->diffuseColor.setNum(size);
+-        SbColor* ca = pcLineMaterial->diffuseColor.startEditing();
+-        int linecount = 0;
+-
++        int numlines = 0;
+         for (int i = 0; i < numindices; ++i) {
+             if (cindices[i] < 0) {
+-                ca[linecount].setValue(colors[linecount].r, colors[linecount].g, colors[linecount].b);
+-                linecount++;
+-                if (linecount >= size) {
+-                    break;
+-                }
++                numlines++;
+             }
+         }
++        // One color per rendered line: Coin reads as many as there are lines, so a color
++        // array shorter than that (the shape got more edges) must not be passed as is.
++        // A line takes the color of its edge, or LineColor when the array has none for it.
++        const Base::Color& defcolor = LineColor.getValue();
++        pcLineMaterial->diffuseColor.setNum(std::max(numlines, 1));
++        SbColor* ca = pcLineMaterial->diffuseColor.startEditing();
++        ca[0].setValue(defcolor.r, defcolor.g, defcolor.b);
++        for (int line = 0; line < numlines; ++line) {
++            const int edge = this->lineset->edgeIndexFromLine(line);
++            const Base::Color& color = (edge >= 1 && edge <= size) ? colors[edge - 1] : defcolor;
++            ca[line].setValue(color.r, color.g, color.b);
++        }
+ 
+         pcLineMaterial->diffuseColor.finishEditing();
+     }
+diff --git a/src/Mod/Part/parttests/ColorPerFaceTest.py b/src/Mod/Part/parttests/ColorPerFaceTest.py
+index 58f63942e..aded7e0b9 100644
+--- a/src/Mod/Part/parttests/ColorPerFaceTest.py
++++ b/src/Mod/Part/parttests/ColorPerFaceTest.py
+@@ -244,3 +244,27 @@ class ColorPerFaceTest(unittest.TestCase):
+ 
+         mat = paths.get(1).getTail()
+         self.assertEqual(mat.diffuseColor.getNum(), 11)
++
++    def testLineColorArrayShorterThanEdges(self):
++        # A line color array with fewer colors than the shape has edges (the shape got more
++        # edges after the colors were set) must still give every rendered line a color:
++        # the missing ones take LineColor instead of whatever lies past the array
++        # (FreeCAD#23346)
++        box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        box.ViewObject.LineColor = (0.0, 0.0, 1.0, 1.0)
++        box.ViewObject.LineColorArray = [(1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0)]
++
++        sa = coin.SoSearchAction()
++        sa.setType(coin.SoMaterial.getClassTypeId())
++        sa.setInterest(coin.SoSearchAction.ALL)
++        sa.apply(box.ViewObject.RootNode)
++        paths = sa.getPaths()
++        materials = [paths.get(i).getTail() for i in range(paths.getLength())]
++        lineMats = [m for m in materials if m.diffuseColor.getNum() == len(box.Shape.Edges)]
++        self.assertEqual(len(lineMats), 1)
++        colors = [tuple(round(c, 3) for c in lineMats[0].diffuseColor[i].getValue())
++                  for i in range(lineMats[0].diffuseColor.getNum())]
++        self.assertEqual(colors[0], (1.0, 0.0, 0.0))
++        self.assertEqual(colors[1], (0.0, 1.0, 0.0))
++        self.assertTrue(all(c == (0.0, 0.0, 1.0) for c in colors[2:]))
+-- 
+2.43.0
+

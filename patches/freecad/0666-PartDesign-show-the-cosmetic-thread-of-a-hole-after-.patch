@@ -1,0 +1,354 @@
+From 3be564e10ce077a7c6d6bff1bb676b59f198b2aa Mon Sep 17 00:00:00 2001
+From: Ayushjo <ayushs24101@iiitnr.edu.in>
+Date: Mon, 7 Dec 2026 15:00:29 +0530
+Subject: [PATCH 666/802] PartDesign: show the cosmetic thread of a hole after
+ reopening the file
+
+---
+ src/Mod/PartDesign/App/FeatureHole.cpp        |  94 ++++++++++-----
+ src/Mod/PartDesign/App/FeatureHole.h          |   5 +-
+ src/Mod/PartDesign/CMakeLists.txt             |   1 +
+ src/Mod/PartDesign/Gui/ViewProviderBody.cpp   |   6 +
+ src/Mod/PartDesign/Gui/ViewProviderBody.h     |   1 +
+ .../TestHoleThreadTextureGui.py               | 108 ++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |   1 +
+ 7 files changed, 187 insertions(+), 29 deletions(-)
+ create mode 100644 src/Mod/PartDesign/PartDesignTests/TestHoleThreadTextureGui.py
+
+diff --git a/src/Mod/PartDesign/App/FeatureHole.cpp b/src/Mod/PartDesign/App/FeatureHole.cpp
+index c687b25f9..00e2ad652 100644
+--- a/src/Mod/PartDesign/App/FeatureHole.cpp
++++ b/src/Mod/PartDesign/App/FeatureHole.cpp
+@@ -1737,6 +1737,59 @@ void Hole::Restore(Base::XMLReader& reader)
+     updateProps();
+ }
+ 
++gp_Vec Hole::locateProfile(TopoShape& profileshape, const TopLoc_Location& invObjLoc) const
++{
++    profileshape.move(invObjLoc);
++
++    // Get vector normal to profile
++    Base::Vector3d SketchVector = guessNormalDirection(profileshape);
++
++    if (Reversed.getValue()) {
++        SketchVector *= -1.0;
++    }
++
++    // Define this as zDir
++    gp_Vec zDir(SketchVector.x, SketchVector.y, SketchVector.z);
++    zDir.Transform(invObjLoc.Transformation());
++
++    gp_Dir holeDirection(zDir);
++    holeDirection.Reverse();
++    const char* startType = StartType.getValueAsString();
++    const double startOffset = std::strcmp(startType, "Profile plane") == 0 ? 0.0
++        : std::strcmp(startType, "Offset") == 0 ? StartOffset.getValue()
++                                                : getStartReferenceOffset(
++                                                      profileshape,
++                                                      StartReference,
++                                                      holeDirection,
++                                                      StartOffset.getValue(),
++                                                      invObjLoc
++                                                  );
++    profileshape = moveProfileToStart(profileshape, holeDirection, startOffset, true);
++    return zDir;
++}
++
++void Hole::onDocumentRestored()
++{
++    ProfileBased::onDocumentRestored();
++
++    // execute() does not run on load, but the cosmetic thread needs the hole locations
++    try {
++        TopoShape profileshape = getProfileShape(
++            Part::ShapeOption::NeedSubElement | Part::ShapeOption::ResolveLink
++            | Part::ShapeOption::Transform | Part::ShapeOption::DontSimplifyCompound
++        );
++        locateProfile(profileshape, getLocation().Inverted());
++        _holeLocations.clear();
++        for (const auto& [baseshape, loc] : findHoleBases(profileshape)) {
++            _holeLocations.push_back(loc);
++        }
++    }
++    catch (const Base::Exception&) {
++    }
++    catch (const Standard_Failure&) {
++    }
++}
++
+ void Hole::updateProps()
+ {
+     onChanged(&Threaded);
+@@ -1808,36 +1861,12 @@ App::DocumentObjectExecReturn* Hole::execute()
+         TopLoc_Location invObjLoc = this->getLocation().Inverted();
+ 
+         base.move(invObjLoc);
+-        profileshape.move(invObjLoc);
+ 
+         /* Build the prototype hole */
+ 
+-        // Get vector normal to profile
+-        Base::Vector3d SketchVector = guessNormalDirection(profileshape);
+-
+-        if (Reversed.getValue()) {
+-            SketchVector *= -1.0;
+-        }
+-
+-        // Define this as zDir
+-        gp_Vec zDir(SketchVector.x, SketchVector.y, SketchVector.z);
+-        zDir.Transform(invObjLoc.Transformation());
++        gp_Vec zDir = locateProfile(profileshape, invObjLoc);
+         gp_Vec xDir = computePerpendicular(zDir);
+ 
+-        gp_Dir holeDirection(zDir);
+-        holeDirection.Reverse();
+-        const char* startType = StartType.getValueAsString();
+-        const double startOffset = std::strcmp(startType, "Profile plane") == 0 ? 0.0
+-            : std::strcmp(startType, "Offset") == 0 ? StartOffset.getValue()
+-                                                    : getStartReferenceOffset(
+-                                                          profileshape,
+-                                                          StartReference,
+-                                                          holeDirection,
+-                                                          StartOffset.getValue(),
+-                                                          invObjLoc
+-                                                      );
+-        profileshape = moveProfileToStart(profileshape, holeDirection, startOffset, true);
+-
+         if (method == "Dimension") {
+             length = Depth.getValue();
+         }
+@@ -2307,6 +2336,15 @@ TopoShape Hole::findHoles(
+         holes.push_back(hole);
+     };
+ 
++    for (const auto& [baseshape, loc] : findHoleBases(profileshape)) {
++        addHole(baseshape, loc);
++    }
++    return TopoShape().makeElementCompound(holes);
++}
++
++std::vector<std::pair<TopoShape, gp_Pnt>> Hole::findHoleBases(const TopoShape& profileshape) const
++{
++    std::vector<std::pair<TopoShape, gp_Pnt>> bases;
+     int baseProfileType = BaseProfileType.getValue();
+ 
+     // Iterate over edges and filter out non-circle/non-arc types
+@@ -2331,7 +2369,7 @@ TopoShape Hole::findHoles(
+             }
+ 
+             gp_Circ circle = adaptor.Circle();
+-            addHole(profileEdge, circle.Axis().Location());
++            bases.emplace_back(profileEdge, circle.Axis().Location());
+         }
+     }
+ 
+@@ -2342,10 +2380,10 @@ TopoShape Hole::findHoles(
+         for (const auto& profileVertex : profileshape.getSubTopoShapes(TopAbs_VERTEX, TopAbs_EDGE)) {
+             TopoDS_Vertex vertex = TopoDS::Vertex(profileVertex.getShape());
+ 
+-            addHole(profileVertex, BRep_Tool::Pnt(vertex));
++            bases.emplace_back(profileVertex, BRep_Tool::Pnt(vertex));
+         }
+     }
+-    return TopoShape().makeElementCompound(holes);
++    return bases;
+ }
+ 
+ std::vector<gp_Pnt> Hole::getHoleLocations() const
+diff --git a/src/Mod/PartDesign/App/FeatureHole.h b/src/Mod/PartDesign/App/FeatureHole.h
+index 428b56def..e214d851d 100644
+--- a/src/Mod/PartDesign/App/FeatureHole.h
++++ b/src/Mod/PartDesign/App/FeatureHole.h
+@@ -142,10 +142,13 @@ public:
+         const TopoShape& profileshape,
+         const TopoDS_Shape& protohole
+     ) const;
++    std::vector<std::pair<TopoShape, gp_Pnt>> findHoleBases(const TopoShape& profileshape) const;
++    gp_Vec locateProfile(TopoShape& profileshape, const TopLoc_Location& invObjLoc) const;
+     std::vector<gp_Pnt> getHoleLocations() const;
+ 
+ protected:
+     void onChanged(const App::Property* prop) override;
++    void onDocumentRestored() override;
+     void setupObject() override;
+ 
+     static const App::PropertyAngle::Constraints floatAngle;
+@@ -201,7 +204,7 @@ private:
+     static const char* ThreadClass_BSF_Enums[];
+ 
+     static const double ThreadRunout[ThreadRunout_size][2];
+-    // Populated during findHoles() and consumed by
++    // Populated during findHoles() and onDocumentRestored() and consumed by
+     // ViewProviderHole for cosmetic thread matching.
+     mutable std::vector<gp_Pnt> _holeLocations;
+ 
+diff --git a/src/Mod/PartDesign/CMakeLists.txt b/src/Mod/PartDesign/CMakeLists.txt
+index 0e3244b1a..a667eb31e 100644
+--- a/src/Mod/PartDesign/CMakeLists.txt
++++ b/src/Mod/PartDesign/CMakeLists.txt
+@@ -72,6 +72,7 @@ if(BUILD_GUI)
+         PartDesignTests/TestMaterial.py
+         PartDesignTests/TestSuppressed.py
+         PartDesignTests/TestHoleThreadClipGui.py
++        PartDesignTests/TestHoleThreadTextureGui.py
+     )
+ endif(BUILD_GUI)
+ 
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderBody.cpp b/src/Mod/PartDesign/Gui/ViewProviderBody.cpp
+index e5ff77243..f62a50179 100644
+--- a/src/Mod/PartDesign/Gui/ViewProviderBody.cpp
++++ b/src/Mod/PartDesign/Gui/ViewProviderBody.cpp
+@@ -142,6 +142,12 @@ void ViewProviderBody::afterRecompute(const App::Document& /* doc */, const std:
+     refreshOverlays();
+ }
+ 
++void ViewProviderBody::finishRestoring()
++{
++    ViewProviderPart::finishRestoring();
++    refreshOverlays();
++}
++
+ void ViewProviderBody::refreshOverlays()
+ {
+     auto* body = getObject<PartDesign::Body>();
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderBody.h b/src/Mod/PartDesign/Gui/ViewProviderBody.h
+index c14b94d21..3df76f828 100644
+--- a/src/Mod/PartDesign/Gui/ViewProviderBody.h
++++ b/src/Mod/PartDesign/Gui/ViewProviderBody.h
+@@ -61,6 +61,7 @@ public:
+     App::PropertyEnumeration DisplayModeBody;
+ 
+     void attach(App::DocumentObject*) override;
++    void finishRestoring() override;
+ 
+     bool doubleClicked() override;
+     void setupContextMenu(QMenu* menu, QObject* receiver, const char* member) override;
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestHoleThreadTextureGui.py b/src/Mod/PartDesign/PartDesignTests/TestHoleThreadTextureGui.py
+new file mode 100644
+index 000000000..34ca50a87
+--- /dev/null
++++ b/src/Mod/PartDesign/PartDesignTests/TestHoleThreadTextureGui.py
+@@ -0,0 +1,108 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# SPDX-FileNotice: Part of the FreeCAD project.
++
++################################################################################
++#                                                                              #
++#   FreeCAD is free software: you can redistribute it and/or modify            #
++#   it under the terms of the GNU Lesser General Public License as             #
++#   published by the Free Software Foundation, either version 2.1              #
++#   of the License, or (at your option) any later version.                     #
++#                                                                              #
++#   FreeCAD is distributed in the hope that it will be useful,                 #
++#   but WITHOUT ANY WARRANTY; without even the implied warranty                #
++#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.                    #
++#   See the GNU Lesser General Public License for more details.                #
++#                                                                              #
++#   You should have received a copy of the GNU Lesser General Public           #
++#   License along with FreeCAD. If not, see https://www.gnu.org/licenses       #
++#                                                                              #
++################################################################################
++
++"""The cosmetic thread of a hole is shown after the file is reopened (issue #34858)."""
++
++import os
++import tempfile
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import TestSketcherApp
++from pivy import coin
++
++
++class TestHoleThreadTextureGui(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmpdir.cleanup)
++        self.path = os.path.join(self.tmpdir.name, "HoleThreadTexture.FCStd")
++        self.doc = App.newDocument("PartDesignTestHoleThreadTextureGui")
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        box.Length = box.Width = box.Height = 20
++        sketch = body.newObject("Sketcher::SketchObject", "SketchHole")
++        sketch.AttachmentSupport = (self.doc.getObject("XY_Plane"), [""])
++        sketch.MapMode = "FlatFace"
++        sketch.AttachmentOffset = App.Placement(App.Vector(0, 0, 20), App.Rotation())
++        TestSketcherApp.CreateCircleSketch(sketch, (6, 10), 1)
++        TestSketcherApp.CreateCircleSketch(sketch, (14, 10), 1)
++        self.doc.recompute()
++        hole = body.newObject("PartDesign::Hole", "Hole")
++        hole.Profile = sketch
++        hole.ThreadType = "ISOMetricProfile"
++        hole.ThreadSize = "M6x1.0"
++        hole.Threaded = True
++        hole.CosmeticThread = True
++        hole.Depth = 10
++        self.doc.recompute()
++        Gui.updateGui()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        Gui.updateGui()
++
++    def reopen(self):
++        self.doc.saveAs(self.path)
++        App.closeDocument(self.doc.Name)
++        Gui.updateGui()
++        self.doc = App.openDocument(self.path)
++        Gui.updateGui()
++
++    def threadPoints(self):
++        search = coin.SoSearchAction()
++        search.setType(coin.SoTexture2.getClassTypeId())
++        search.setInterest(coin.SoSearchAction.ALL)
++        search.apply(self.doc.getObject("Body").ViewObject.RootNode)
++        overlays = []
++        for i in range(search.getPaths().getLength()):
++            separator = search.getPaths().get(i).getNodeFromTail(1)
++            for k in range(separator.getNumChildren()):
++                child = separator.getChild(k)
++                if child.isOfType(coin.SoCoordinate3.getClassTypeId()):
++                    overlays.append(child.point.getNum())
++        return overlays
++
++    def testTextureIsShownAfterReopen(self):
++        before = self.threadPoints()
++        self.assertEqual(len(before), 1)
++        self.assertGreater(before[0], 0)
++        self.reopen()
++        self.assertEqual(self.threadPoints(), before)
++        self.assertNotIn("Touched", self.doc.getObject("Hole").State)
++
++    def testModeledThreadHasNoTextureAfterReopen(self):
++        hole = self.doc.getObject("Hole")
++        hole.ModelThread = True
++        self.doc.recompute()
++        Gui.updateGui()
++        self.assertEqual(self.threadPoints(), [])
++        self.reopen()
++        self.assertEqual(self.threadPoints(), [])
++
++    def testHiddenBodyShowsTextureAfterReopen(self):
++        before = self.threadPoints()
++        self.doc.getObject("Body").ViewObject.Visibility = False
++        self.reopen()
++        self.assertEqual(self.threadPoints(), [])
++        self.doc.getObject("Body").ViewObject.Visibility = True
++        Gui.updateGui()
++        self.assertEqual(self.threadPoints(), before)
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 718b4d439..fac3ffe87 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -41,6 +41,7 @@ from PartDesignTests.TestActiveObject import TestActiveObject
+ from PartDesignTests.TestSuppressed import TestSuppressedStrikethrough
+ from PartDesignTests.TestLoftSelectionGui import TestLoftSelectionGui
+ from PartDesignTests.TestHoleThreadClipGui import TestHoleThreadClipGui
++from PartDesignTests.TestHoleThreadTextureGui import TestHoleThreadTextureGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

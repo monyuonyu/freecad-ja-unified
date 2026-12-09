@@ -1,0 +1,135 @@
+From fe406ce0faa48cca45e83516cdc9746e9060acb8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:47:27 +0900
+Subject: [PATCH 781/802] TechDraw: do not abort when views are deleted during
+ calculation (FreeCAD#33900)
+
+When a page is deleted while its views still compute in the background,
+the tasks call showProgressMessage(getNameInDocument(), ...). The name
+is null once the view is removed, constructing the std::string argument
+throws, and the destructors of DrawViewPart/Section/Detail, which wait
+for the tasks with waitForFinished(), rethrow it and terminate FreeCAD.
+Take the feature name as const char* and skip the message when it is
+null, and keep exceptions from the tasks inside the destructors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawView.cpp        |  6 ++++--
+ src/Mod/TechDraw/App/DrawView.h          |  2 +-
+ src/Mod/TechDraw/App/DrawViewDetail.cpp  | 12 +++++++++---
+ src/Mod/TechDraw/App/DrawViewPart.cpp    | 22 ++++++++++++++++------
+ src/Mod/TechDraw/App/DrawViewSection.cpp | 10 ++++++++--
+ 5 files changed, 38 insertions(+), 14 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawView.cpp b/src/Mod/TechDraw/App/DrawView.cpp
+index c93c69632..c9f1c41c1 100644
+--- a/src/Mod/TechDraw/App/DrawView.cpp
++++ b/src/Mod/TechDraw/App/DrawView.cpp
+@@ -727,9 +727,11 @@ void DrawView::requestPaint()
+     signalGuiPaint(this);
+ }
+ 
+-void DrawView::showProgressMessage(std::string featureName, std::string text)
++void DrawView::showProgressMessage(const char* featureName, std::string text)
+ {
+-    if (Preferences::reportProgress()) {
++    // featureName is null once the view has been removed from the document while a
++    // background task still runs (#33900)
++    if (featureName && Preferences::reportProgress()) {
+         signalProgressMessage(this, featureName, text);
+     }
+ }
+diff --git a/src/Mod/TechDraw/App/DrawView.h b/src/Mod/TechDraw/App/DrawView.h
+index 15bada1fb..d6829efef 100644
+--- a/src/Mod/TechDraw/App/DrawView.h
++++ b/src/Mod/TechDraw/App/DrawView.h
+@@ -108,7 +108,7 @@ public:
+     fastsignals::signal<void (const DrawView*)> signalGuiPaint;
+     fastsignals::signal<void (const DrawView*, std::string, std::string)> signalProgressMessage;
+     void requestPaint(void);
+-    void showProgressMessage(std::string featureName, std::string text);
++    void showProgressMessage(const char* featureName, std::string text);
+ 
+     virtual double getScale(void) const;
+     virtual int getScaleType() const { return ScaleType.getValue(); };
+diff --git a/src/Mod/TechDraw/App/DrawViewDetail.cpp b/src/Mod/TechDraw/App/DrawViewDetail.cpp
+index 4bb7f8446..1ca5c6ac7 100644
+--- a/src/Mod/TechDraw/App/DrawViewDetail.cpp
++++ b/src/Mod/TechDraw/App/DrawViewDetail.cpp
+@@ -105,9 +105,15 @@ DrawViewDetail::DrawViewDetail() : m_waitingForDetail(false), m_saveDvp(nullptr)
+ DrawViewDetail::~DrawViewDetail()
+ {
+     //don't delete this object while it still has dependent tasks running
+-    if (m_detailFuture.isRunning()) {
+-        Base::Console().message("{} is waiting for detail cut to finish\n", Label.getValue());
+-        m_detailFuture.waitForFinished();
++    // an exception from the task is rethrown by waitForFinished(): it must not leave the
++    // destructor (#33900)
++    try {
++        if (m_detailFuture.isRunning()) {
++            Base::Console().message("{} is waiting for detail cut to finish\n", Label.getValue());
++            m_detailFuture.waitForFinished();
++        }
++    }
++    catch (...) {
+     }
+ }
+ 
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index 54d04187e..2cc1a9bb6 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -159,13 +159,23 @@ DrawViewPart::DrawViewPart()
+ DrawViewPart::~DrawViewPart()
+ {
+     //don't delete this object while it still has dependent threads running
+-    if (m_hlrFuture.isRunning()) {
+-        Base::Console().message("{} is waiting for HLR to finish\n", Label.getValue());
+-        m_hlrFuture.waitForFinished();
++    // an exception from a task is rethrown by waitForFinished(): it must not leave the
++    // destructor (#33900)
++    try {
++        if (m_hlrFuture.isRunning()) {
++            Base::Console().message("{} is waiting for HLR to finish\n", Label.getValue());
++            m_hlrFuture.waitForFinished();
++        }
++    }
++    catch (...) {
+     }
+-    if (m_faceFuture.isRunning()) {
+-        Base::Console().message("{} is waiting for face finding to finish\n", Label.getValue());
+-        m_faceFuture.waitForFinished();
++    try {
++        if (m_faceFuture.isRunning()) {
++            Base::Console().message("{} is waiting for face finding to finish\n", Label.getValue());
++            m_faceFuture.waitForFinished();
++        }
++    }
++    catch (...) {
+     }
+     removeAllReferencesFromGeom();
+ }
+diff --git a/src/Mod/TechDraw/App/DrawViewSection.cpp b/src/Mod/TechDraw/App/DrawViewSection.cpp
+index 51fbc9a57..858e11885 100644
+--- a/src/Mod/TechDraw/App/DrawViewSection.cpp
++++ b/src/Mod/TechDraw/App/DrawViewSection.cpp
+@@ -266,8 +266,14 @@ DrawViewSection::DrawViewSection()
+ DrawViewSection::~DrawViewSection()
+ {
+     // don't destroy this object while it has dependent threads running
+-    if (m_cutFuture.isRunning()) {
+-        m_cutFuture.waitForFinished();
++    // an exception from the task is rethrown by waitForFinished(): it must not leave the
++    // destructor (#33900)
++    try {
++        if (m_cutFuture.isRunning()) {
++            m_cutFuture.waitForFinished();
++        }
++    }
++    catch (...) {
+     }
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,153 @@
+From 482c5f1ce6876641029961560646b30dad251f0c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:21:09 +0900
+Subject: [PATCH 735/802] Import: write points of sketches and free vertices to
+ DXF (FreeCAD#30675)
+
+The DXF writer wrote only edges; vertices were written only with the
+ExportPoints option (and then every vertex). A sketch is also projected
+with HLR before export, which keeps only edges, so sketch points were
+always lost.
+
+Write vertices that are not on an edge as POINT entities, and add the
+sketch's free vertices, mapped into the projection plane, to the
+flattened sketch. Test: TestCliExport.DxfPointTest.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/SketchExportHelper.cpp | 30 +++++++++++++-
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp      | 11 ++++++
+ src/Mod/Unified/TestCliExport.py          | 48 +++++++++++++++++++++++
+ 3 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Import/App/SketchExportHelper.cpp b/src/Mod/Import/App/SketchExportHelper.cpp
+index be13fdb5a..5622f9574 100644
+--- a/src/Mod/Import/App/SketchExportHelper.cpp
++++ b/src/Mod/Import/App/SketchExportHelper.cpp
+@@ -29,8 +29,13 @@
+ #include <HLRAlgo_Projector.hxx>
+ #include <HLRBRep_HLRToShape.hxx>
+ #include <BRep_Builder.hxx>
++#include <BRep_Tool.hxx>
+ #include <BRepBuilderAPI_Transform.hxx>
+ #include <Precision.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <gp_Ax3.hxx>
++#include <gp_Trsf.hxx>
+ 
+ 
+ #include <App/DocumentObject.h>
+@@ -111,5 +116,28 @@ TopoDS_Shape SketchExportHelper::getFlatSketchXY(App::DocumentObject* obj)
+         );
+     }
+     const TopoDS_Shape& shape = sketch->Shape.getValue();
+-    return projectShape(shape, projectionCS);
++    TopoDS_Shape projected = projectShape(shape, projectionCS);
++
++    // the projection keeps only edges: the points of the sketch (vertices not on an edge) are
++    // put into the same coordinates of the projection plane and added (#30675)
++    TopExp_Explorer verts(shape, TopAbs_VERTEX, TopAbs_EDGE);
++    if (!verts.More()) {
++        return projected;
++    }
++    gp_Trsf toPlane;
++    toPlane.SetTransformation(gp_Ax3(projectionCS));
++    BRep_Builder builder;
++    TopoDS_Compound comp;
++    builder.MakeCompound(comp);
++    if (!projected.IsNull()) {
++        builder.Add(comp, projected);
++    }
++    for (; verts.More(); verts.Next()) {
++        gp_Pnt p = BRep_Tool::Pnt(TopoDS::Vertex(verts.Current())).Transformed(toPlane);
++        p.SetZ(0.0);
++        TopoDS_Vertex v;
++        builder.MakeVertex(v, p, Precision::Confusion());
++        builder.Add(comp, v);
++    }
++    return comp;
+ }
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index 87270d683..4f77849cb 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -2050,6 +2050,17 @@ void ImpExpDxfWrite::exportShape(const TopoDS_Shape input)
+             writePoint(point);
+         }
+     }
++    else {
++        // vertices that are not on an edge (the points of a sketch, a Part::Vertex) are drawn by
++        // nothing above: write them as POINT, or they are lost (#30675)
++        TopExp_Explorer verts(input, TopAbs_VERTEX, TopAbs_EDGE);
++        for (; verts.More(); verts.Next()) {
++            gp_Pnt p = BRep_Tool::Pnt(TopoDS::Vertex(verts.Current()));
++            double point[3] = {0, 0, 0};
++            gPntToTuple(point, p);
++            writePoint(point);
++        }
++    }
+ }
+ 
+ bool ImpExpDxfWrite::gp_PntEqual(gp_Pnt p1, gp_Pnt p2)
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 199999190..b8f31bb2c 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -720,5 +720,53 @@ Import.writeDXFShape([rounded, Part.makeSphere(5), bare], out, 14)
+             shutil.rmtree(tmp)
+ 
+ 
++class DxfPointTest(unittest.TestCase):
++    """Vertices that are not on an edge (the points of a sketch, a Part::Vertex) were not written
++    to DXF at all (FreeCAD#30675)"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.doc = App.newDocument("CliExportDxfPoint")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp)
++
++    def points(self, path):
++        pts, cur = [], None
++        for c, v in dxf_entities(path):
++            if c == "0":
++                cur = [] if v == "POINT" else None
++                if cur is not None:
++                    pts.append(cur)
++            elif cur is not None and c in ("10", "20"):
++                cur.append(round(float(v), 6))
++        return sorted(tuple(p) for p in pts)
++
++    def test_points_of_sketches(self):
++        import Import
++
++        flat = self.doc.addObject("Sketcher::SketchObject", "Flat")
++        flat.Placement = App.Placement(V(10, 20, 0), App.Rotation())
++        flat.addGeometry(Part.LineSegment(V(0, 0, 0), V(30, 0, 0)))
++        flat.addGeometry(Part.Point(V(5, 7, 0)))
++        upright = self.doc.addObject("Sketcher::SketchObject", "Upright")
++        upright.Placement = App.Placement(V(0, 0, 0), App.Rotation(V(1, 0, 0), 90))
++        upright.addGeometry(Part.LineSegment(V(0, 0, 0), V(0, 30, 0)))
++        upright.addGeometry(Part.Point(V(3, 4, 0)))
++        self.doc.recompute()
++        out = os.path.join(self.tmp, "s.dxf")
++        Import.writeDXFObject([flat, upright], out, 14, False)
++        # the upright sketch is drawn in its own plane, as its lines are
++        self.assertEqual(self.points(out), [(3.0, 4.0), (15.0, 27.0)])
++
++    def test_a_vertex_shape(self):
++        import Import
++
++        out = os.path.join(self.tmp, "v.dxf")
++        Import.writeDXFShape([Part.Vertex(V(1, 2, 0)), Part.makeLine(V(0, 0, 0), V(9, 0, 0))], out, 14)
++        self.assertEqual(self.points(out), [(1.0, 2.0)])
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

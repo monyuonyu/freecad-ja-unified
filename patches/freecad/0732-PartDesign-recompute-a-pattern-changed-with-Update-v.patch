@@ -1,0 +1,116 @@
+From 923a6f489f72e67b24dd876c78415a97648d58a0 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:33:06 +0900
+Subject: [PATCH 732/802] PartDesign: recompute a pattern changed with "Update
+ view" off on OK (FreeCAD#26419)
+
+TaskTransformedParameters is a TaskBox with its own blockUpdate, not a
+TaskFeatureParameters, so TaskDlgFeatureParameters::accept() did not
+see that the update was blocked. It took the pattern as computed, ran
+purgeTouched() on it and only recomputed its parents, so the changed
+occurrences, length, ... were never applied. TaskDlgTransformedParameters
+::accept() now recomputes the feature first when the update is blocked
+(new TaskTransformedParameters::isUpdateBlocked()).
+
+Test: TestPartDesignGui.TestPatternWithoutUpdateView.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Gui/TaskTransformedParameters.cpp         |  8 ++++
+ .../Gui/TaskTransformedParameters.h           |  6 +++
+ src/Mod/PartDesign/TestPartDesignGui.py       | 46 +++++++++++++++++++
+ 3 files changed, 60 insertions(+)
+
+diff --git a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+index b581bc9e2..af0aaa3c1 100644
+--- a/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskTransformedParameters.cpp
+@@ -608,6 +608,14 @@ bool TaskDlgTransformedParameters::accept()
+     parameter->exitSelectionMode();
+     parameter->apply();
+ 
++    // With "Update view" off the changed parameters were not recomputed yet. The base class
++    // takes the feature as computed and clears its touched state, so recompute it here.
++    if (parameter->isUpdateBlocked()) {
++        if (auto feature = getObject()) {
++            feature->recomputeFeature(true);
++        }
++    }
++
+     return TaskDlgFeatureParameters::accept();
+ }
+ 
+diff --git a/src/Mod/PartDesign/Gui/TaskTransformedParameters.h b/src/Mod/PartDesign/Gui/TaskTransformedParameters.h
+index a0682061c..0ca1b5c4d 100644
+--- a/src/Mod/PartDesign/Gui/TaskTransformedParameters.h
++++ b/src/Mod/PartDesign/Gui/TaskTransformedParameters.h
+@@ -93,6 +93,12 @@ public:
+     /// Exit the selection mode of the associated task panel
+     void exitSelectionMode();
+ 
++    /// True when "Update view" is off: changed parameters have not been recomputed yet
++    bool isUpdateBlocked() const
++    {
++        return blockUpdate;
++    }
++
+     static void removeItemFromListWidget(QListWidget* widget, const QString& itemstr);
+ 
+ protected:
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 21f217958..6e88e112f 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -976,3 +976,49 @@ class TestSketchOnFaceOutsideBody(unittest.TestCase):
+         self.assertOnFace(binder, sketch, cylinder.Shape.Faces[top])
+         xAxis = sketch.Placement.Rotation.multVec(App.Vector(1, 0, 0))
+         self.assertLess((xAxis - App.Vector(1, 0, 0)).Length, 1e-6)
++
++
++class TestPatternWithoutUpdateView(unittest.TestCase):
++    """issue #26419: with "Update view" off, OK must still recompute the changed pattern"""
++
++    def setUp(self):
++        self.Doc = App.newDocument("PartDesignPatternUpdateView")
++        self.Body = self.Doc.addObject("PartDesign::Body", "Body")
++        self.Box = self.Body.newObject("PartDesign::AdditiveBox", "Box")
++        self.Box.Length = self.Box.Width = self.Box.Height = 10
++        self.Pattern = self.Body.newObject("PartDesign::LinearPattern", "LinearPattern")
++        self.Pattern.Originals = [self.Box]
++        self.Pattern.Direction = (self.Body.Origin.OriginFeatures[0], [""])
++        self.Pattern.Length = 40
++        self.Pattern.Occurrences = 2
++        self.Doc.recompute()
++        self.assertAlmostEqual(self.Pattern.Shape.Volume, 2000, places=3)
++
++    def tearDown(self):
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.Doc.Name)
++
++    def testOccurrencesChangedWithUpdateViewOff(self):
++        Gui.getDocument(self.Doc.Name).setEdit(self.Pattern.Name)
++        QApplication.processEvents()
++        updateView = Gui.getMainWindow().findChild(QtGui.QCheckBox, "checkBoxUpdateView")
++        self.assertIsNotNone(updateView)
++        updateView.setChecked(False)
++        # the first direction's field (a second direction has its own, set to 1)
++        spins = Gui.getMainWindow().findChildren(QtGui.QSpinBox, "spinOccurrences")
++        spins = [spin for spin in spins if spin.text() == "2"]
++        self.assertEqual(len(spins), 1)
++        occurrences = spins[0]
++        # a Gui::UIntSpinBox: its QSpinBox value is shifted, so enter the text
++        occurrences.lineEdit().setText("3")
++        occurrences.interpretText()
++        QApplication.processEvents()
++        self.assertEqual(self.Pattern.Occurrences, 3)
++
++        Gui.Control.activeTaskDialog().accept()
++        QApplication.processEvents()
++        self.Doc.recompute()
++
++        self.assertNotIn("Touched", self.Pattern.State)
++        self.assertAlmostEqual(self.Pattern.Shape.Volume, 3000, places=3)
+-- 
+2.43.0
+

@@ -1,0 +1,114 @@
+From 825e9676fa212b427fcef8b02c3de7920d9a6f48 Mon Sep 17 00:00:00 2001
+From: MrPanda009 <shrey33005@gmail.com>
+Date: Sat, 5 Dec 2026 15:48:16 +0530
+Subject: [PATCH 659/802] Spreadsheet: Fix open-ended ranges including styled
+ empty cells
+
+Open-ended ranges used getValue(), which also returns empty cells that only
+have styling, so they extended past styled blank cells. Check
+getExpression() instead so only cells with real content count. This fixes
+Configuration Table setup failing with "Expects cell A10 evaluates to
+string" when a blank cell was styled.
+
+Adds regression tests for both range directions.
+
+Fixes #34677
+
+Adapted for freecad-plus: the test goes to src/Mod/Spreadsheet/TestSpreadsheet.py (our tree has not moved the Spreadsheet tests to SpreadsheetTests/)
+---
+ src/Mod/Spreadsheet/App/PropertySheet.cpp | 10 +++--
+ src/Mod/Spreadsheet/TestSpreadsheet.py    | 50 +++++++++++++++++++++++
+ 2 files changed, 57 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Spreadsheet/App/PropertySheet.cpp b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+index 2e75a005a..65699cd35 100644
+--- a/src/Mod/Spreadsheet/App/PropertySheet.cpp
++++ b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+@@ -2135,8 +2135,12 @@ App::Range PropertySheet::getRange(const char* range, bool silent) const
+     else {
+         std::string addr(range, sep);
+ 
+-        auto findCell = [this, &addr](CellAddress caddr, int r, int c) -> CellAddress {
+-            if (!getValue(caddr)) {
++        auto hasContent = [this](CellAddress address) {
++            const auto* cell = getValue(address);
++            return cell && cell->getExpression();
++        };
++        auto findCell = [&addr, &hasContent](CellAddress caddr, int r, int c) -> CellAddress {
++            if (!hasContent(caddr)) {
+                 return CellAddress();
+             }
+             if (addr == "-") {
+@@ -2148,7 +2152,7 @@ App::Range PropertySheet::getRange(const char* range, bool silent) const
+             for (;;) {
+                 caddr.setRow(caddr.row() + r);
+                 caddr.setCol(caddr.col() + c);
+-                if (!caddr.isValid() || !getValue(caddr)) {
++                if (!caddr.isValid() || !hasContent(caddr)) {
+                     break;
+                 }
+             }
+diff --git a/src/Mod/Spreadsheet/TestSpreadsheet.py b/src/Mod/Spreadsheet/TestSpreadsheet.py
+index 87437e48f..c7fa7add2 100644
+--- a/src/Mod/Spreadsheet/TestSpreadsheet.py
++++ b/src/Mod/Spreadsheet/TestSpreadsheet.py
+@@ -1964,6 +1964,56 @@ class SpreadsheetCases(unittest.TestCase):
+         non_empty_range = sheet.getNonEmptyRange()
+         self.assertEqual(non_empty_range, ("D5", "X15"))
+ 
++    def testOpenEndedRangeStopsAtStyledEmptyCell(self):
++        for first, second, blank, last, direction in (
++            ("A1", "A2", "A3", "A4", "|"),
++            ("B1", "C1", "D1", "E1", "-"),
++        ):
++            with self.subTest(direction=direction):
++                sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
++                target = self.doc.addObject("App::FeaturePython", "ConfigTarget")
++                target.addProperty("App::PropertyEnumeration", "Conf")
++                open_range = f"{first}:{direction}"
++                target.setExpression("Conf.Enum", f"{sheet.Name}.cells[<<{open_range}>>]")
++
++                # A styled-empty starting cell should yield an empty open-ended range
++                sheet.setStyle(first, "bold")
++                sheet.set(second, "Tall")
++                self.doc.recompute()
++                self.assertEqual(sheet.cells[open_range], ())
++                self.assertEqual(target.getEnumerationsOfProperty("Conf"), [])
++
++                # A styled-empty cell mid-range should stop the open-ended range
++                # without affecting explicit closed ranges
++                sheet.set(first, "Default")
++                sheet.set(second, "=<<Tall>>")
++                sheet.setStyle(blank, "bold")
++                sheet.set(last, "Wide")
++                self.doc.recompute()
++
++                self.assertEqual(sheet.cells[open_range], ("Default", "Tall"))
++                self.assertEqual(sheet.cells[f"{first}:{last}"], ("Default", "Tall", None, "Wide"))
++                self.assertEqual(target.getEnumerationsOfProperty("Conf"), ["Default", "Tall"])
++
++                # Populating the styled cell bridges the range to the following cell
++                sheet.set(blank, "Medium")
++                self.doc.recompute()
++                self.assertEqual(sheet.cells[open_range], ("Default", "Tall", "Medium", "Wide"))
++                self.assertEqual(
++                    target.getEnumerationsOfProperty("Conf"),
++                    ["Default", "Tall", "Medium", "Wide"],
++                )
++
++                # Clearing content while keeping styling stops the open-ended range again
++                sheet.set(blank, "'")
++                self.doc.recompute()
++                self.assertEqual(sheet.getStyle(blank), {"bold"})
++                self.assertEqual(sheet.cells[open_range], ("Default", "Tall"))
++                self.assertEqual(target.getEnumerationsOfProperty("Conf"), ["Default", "Tall"])
++
++                self.doc.removeObject(target.Name)
++                self.doc.removeObject(sheet.Name)
++
+     def testAliasEmptyCell(self):
+         # https://github.com/FreeCAD/FreeCAD/issues/7841
+         sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
+-- 
+2.43.0
+

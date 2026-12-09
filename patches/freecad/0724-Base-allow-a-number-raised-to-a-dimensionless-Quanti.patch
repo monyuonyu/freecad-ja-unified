@@ -1,0 +1,83 @@
+From 9ef67d1241fcb0b31a7179812bfe81ca76a5958d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:25:34 +0900
+Subject: [PATCH 724/802] Base: allow a number raised to a dimensionless
+ Quantity (FreeCAD#11810)
+
+Expressions such as 1mm * e^(0.5*Box.Width/1mm) failed with "First arg
+must be Quantity": OperatorExpression's POW calls PyNumber_Power(number,
+Quantity), which reaches QuantityPy::number_power_handler with a plain
+number on the left, and that handler only accepted a Quantity there.
+A float or int base with a dimensionless Quantity exponent is now raised
+to the exponent's value as a float; exponents with a unit and three
+argument pow() are still rejected.
+
+Test: UnitTests.UnitBasicCases.testNumberPowerDimensionlessQuantity.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Base/QuantityPyImp.cpp | 14 +++++++++++++-
+ src/Mod/Test/UnitTests.py  | 20 ++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/src/Base/QuantityPyImp.cpp b/src/Base/QuantityPyImp.cpp
+index 950120129..8d37f34bc 100644
+--- a/src/Base/QuantityPyImp.cpp
++++ b/src/Base/QuantityPyImp.cpp
+@@ -523,9 +523,21 @@ PyObject* QuantityPy::number_divmod_handler(PyObject* /*self*/, PyObject* /*othe
+     return nullptr;
+ }
+ 
+-PyObject* QuantityPy::number_power_handler(PyObject* self, PyObject* other, PyObject* /*modulo*/)
++PyObject* QuantityPy::number_power_handler(PyObject* self, PyObject* other, PyObject* modulo)
+ {
+     if (!PyObject_TypeCheck(self, &(QuantityPy::Type))) {
++        // A plain number raised to a Quantity, e.g. e^(Box.Width / 1mm) in an expression:
++        // a dimensionless exponent is used as a float, like Quantity ** Quantity does.
++        if ((PyFloat_Check(self) || PyLong_Check(self))
++            && PyObject_TypeCheck(other, &(QuantityPy::Type)) && modulo == Py_None) {
++            const Quantity* exp = static_cast<QuantityPy*>(other)->getQuantityPtr();
++            if (!exp->isDimensionless()) {
++                PyErr_SetString(PyExc_TypeError, "Exponent must not have a unit");
++                return nullptr;
++            }
++            Py::Float value(exp->getValue());
++            return PyNumber_Power(self, value.ptr(), Py_None);
++        }
+         PyErr_SetString(PyExc_TypeError, "First arg must be Quantity");
+         return nullptr;
+     }
+diff --git a/src/Mod/Test/UnitTests.py b/src/Mod/Test/UnitTests.py
+index d04c21973..5e93add3c 100644
+--- a/src/Mod/Test/UnitTests.py
++++ b/src/Mod/Test/UnitTests.py
+@@ -255,6 +255,26 @@ class UnitBasicCases(unittest.TestCase):
+                 self.assertNotIn("in", text)
+                 self.assertAlmostEqual(q(text).Value, mm, msg=text)
+ 
++    def testNumberPowerDimensionlessQuantity(self):
++        # issue #11810: e^(x / 1mm) failed with "First arg must be Quantity"
++        q = FreeCAD.Units.Quantity
++        self.assertAlmostEqual(2 ** q(3), 8.0)
++        self.assertAlmostEqual(4.0 ** (q("2 mm") / q("1 mm")), 16.0)
++        with self.assertRaises(TypeError):
++            2.0 ** q("3 mm")
++        with self.assertRaises(TypeError):
++            pow(2, q(3), 5)
++        doc = FreeCAD.newDocument("QuantityPower")
++        try:
++            obj = doc.addObject("App::FeatureTest", "Test")
++            obj.Distance = 2.0
++            obj.setExpression("Float", "e^(0.5 * Distance / 1mm)")
++            doc.recompute()
++            self.assertAlmostEqual(obj.Float, math.e)
++            self.assertAlmostEqual(obj.evalExpression("1mm * 2^(Distance / 1mm)").Value, 4.0)
++        finally:
++            FreeCAD.closeDocument(doc.Name)
++
+     def testNegativeDegreesMinutesSeconds(self):
+         # The same rule for degrees, minutes and seconds: -10°30′ is -(10°30′). The Civil
+         # schema wrote -10.5° as -11°30′ (-11° + 30′), which now read back as -11.5°.
+-- 
+2.43.0
+

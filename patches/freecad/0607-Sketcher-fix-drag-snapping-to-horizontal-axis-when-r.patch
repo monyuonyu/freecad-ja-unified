@@ -1,0 +1,173 @@
+From 0f77e41b3a3d00dfe0d7bd2c3b1b2a10c2cb5438 Mon Sep 17 00:00:00 2001
+From: Dustin Hartlyn <dustin.hartlyn@gmail.com>
+Date: Fri, 17 Jul 2026 15:03:37 -0700
+Subject: [PATCH 607/802] Sketcher: fix drag snapping to horizontal axis when
+ released over a constraint icon
+
+The screen-space constraint-icon preselection introduced in a27c3f0ae9
+returned the icon position in sketch-plane (edit scenegraph local)
+coordinates through its pickedPoint out-parameter, but consumers -- in
+particular the mouse press/release handler, which substitutes the picked
+point for the cursor ray and projects it back onto the sketch plane --
+expect global coordinates.
+
+On a sketch attached to any plane other than the global XY plane the
+round trip collapses the position onto the sketch's horizontal axis
+(sketch v = icon z-offset ~ 0.004). Releasing a drag with the cursor
+inside a constraint icon's hit box -- easy to do when dragging an edge
+near its midpoint, where its Horizontal/Vertical icon is drawn -- then
+committed the drag to that corrupted position, teleporting the dragged
+geometry onto the horizontal axis.
+
+Transform the icon position by the editing placement before returning
+it, mirroring sketchPlanePointToWorld() used by the other preselection
+paths, and rename the misleading iconWorldPos variable to iconSketchPos
+(getScreenCoordinates() expects sketch coordinates and applies the
+placement itself, so the screen-space hit test was already correct).
+
+Adapted for freecad-plus: the Utils.cpp include hunk is re-anchored on our extra
+#include <App/SingleWorkbench.h>; code unchanged. EditModeCoinManager.cpp,
+EditModeConstraintCoinManager.cpp and Utils.h are CRLF here:
+apply with git am --keep-cr.
+
+Assisted-by: Claude Fable
+---
+ src/Mod/Sketcher/Gui/EditModeCoinManager.cpp  | 24 +++++++++----------
+ .../Gui/EditModeConstraintCoinManager.cpp     | 15 +++++++++---
+ src/Mod/Sketcher/Gui/Utils.cpp                | 12 ++++++++++
+ src/Mod/Sketcher/Gui/Utils.h                  |  8 +++++++
+ 4 files changed, 44 insertions(+), 15 deletions(-)
+
+diff --git a/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp b/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
+index 2577117c2..b12f1613b 100644
+--- a/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
++++ b/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
+@@ -338,10 +338,13 @@ struct GeometryScreenPreselector
+                     result.clear();
+                     result.Kind = SketcherGui::EditModeCoinManager::PreselectionResult::HitKind::Edge;
+                     result.GeoIndex = geoIndex;
+-                    result.setPickedPoint(sketchPlanePointToWorld(
+-                        startPoint[0] + (endPoint[0] - startPoint[0]) * interpolation,
+-                        startPoint[1] + (endPoint[1] - startPoint[1]) * interpolation
+-                    ));
++                    result.setPickedPoint(
++                        SketcherGui::sketchPlanePointToWorld(
++                            sketchPlacement,
++                            startPoint[0] + (endPoint[0] - startPoint[0]) * interpolation,
++                            startPoint[1] + (endPoint[1] - startPoint[1]) * interpolation
++                        )
++                    );
+                     bestDistanceSquared = bestCurveDistanceSquared;
+                     found = true;
+                 }
+@@ -390,18 +393,15 @@ private:
+         result.Kind = SketcherGui::EditModeCoinManager::PreselectionResult::HitKind::Point;
+         result.PointIndex = coinMapping.getPointVertexId(pointIndex, layerIndex);
+         result.setPickedPoint(
+-            sketchPlanePointToWorld(pointValues[pointIndex][0], pointValues[pointIndex][1])
++            SketcherGui::sketchPlanePointToWorld(
++                sketchPlacement,
++                pointValues[pointIndex][0],
++                pointValues[pointIndex][1]
++            )
+         );
+         return true;
+     }
+ 
+-    Base::Vector3d sketchPlanePointToWorld(double x, double y) const
+-    {
+-        Base::Vector3d point(x, y, 0.0);
+-        sketchPlacement.getRotation().multVec(point, point);
+-        return point + sketchPlacement.getPosition();
+-    }
+-
+     float getPointHitRadius(int pointIndex, int layerIndex, float extraRadiusPx) const
+     {
+         float markerExtent = static_cast<float>(drawingParameters.markerSize);
+diff --git a/src/Mod/Sketcher/Gui/EditModeConstraintCoinManager.cpp b/src/Mod/Sketcher/Gui/EditModeConstraintCoinManager.cpp
+index edc9f546c..71c02e966 100644
+--- a/src/Mod/Sketcher/Gui/EditModeConstraintCoinManager.cpp
++++ b/src/Mod/Sketcher/Gui/EditModeConstraintCoinManager.cpp
+@@ -2362,11 +2362,20 @@ bool EditModeConstraintCoinManager::resolveIconScreenGeometry(
+         }
+     }
+ 
+-    SbVec3f iconWorldPos = absPos + scaleFactor * trans;
+-    iconScreenCenter = ViewProviderSketchCoinAttorney::getScreenCoordinates(viewProvider, iconWorldPos);
++    // Icon positions are in sketch coordinates. Keep that frame for screen
++    // projection and convert pickedPoint to global coordinates below.
++    SbVec3f iconSketchPos = absPos + scaleFactor * trans;
++    iconScreenCenter
++        = ViewProviderSketchCoinAttorney::getScreenCoordinates(viewProvider, iconSketchPos);
+ 
+     if (pickedPoint) {
+-        *pickedPoint = Base::convertTo<Base::Vector3d>(iconWorldPos);
++        // The icon's z offset is only for rendering; return a point on the sketch
++        // plane in global coordinates.
++        *pickedPoint = sketchPlanePointToWorld(
++            ViewProviderSketchCoinAttorney::getEditingPlacement(viewProvider),
++            iconSketchPos[0],
++            iconSketchPos[1]
++        );
+     }
+ 
+     return true;
+diff --git a/src/Mod/Sketcher/Gui/Utils.cpp b/src/Mod/Sketcher/Gui/Utils.cpp
+index c3739f004..fe2856da4 100644
+--- a/src/Mod/Sketcher/Gui/Utils.cpp
++++ b/src/Mod/Sketcher/Gui/Utils.cpp
+@@ -32,6 +32,7 @@
+ #include <App/Application.h>
+ #include <App/Transactions.h>
+ #include <App/SingleWorkbench.h>
++#include <Base/Placement.h>
+ #include <Base/Quantity.h>
+ #include <Base/UnitsApi.h>
+ #include <Gui/CommandT.h>
+@@ -49,6 +50,17 @@ using namespace std;
+ using namespace SketcherGui;
+ using namespace Sketcher;
+ 
++Base::Vector3d SketcherGui::sketchPlanePointToWorld(
++    const Base::Placement& sketchPlacement,
++    double x,
++    double y
++)
++{
++    Base::Vector3d point(x, y, 0.0);
++    sketchPlacement.multVec(point, point);
++    return point;
++}
++
+ bool Sketcher::isCircle(const Part::Geometry& geom)
+ {
+     return geom.is<Part::GeomCircle>();
+diff --git a/src/Mod/Sketcher/Gui/Utils.h b/src/Mod/Sketcher/Gui/Utils.h
+index 2eeea6a60..2e43832a8 100644
+--- a/src/Mod/Sketcher/Gui/Utils.h
++++ b/src/Mod/Sketcher/Gui/Utils.h
+@@ -35,6 +35,11 @@
+ #include "AutoConstraint.h"
+ #include "ViewProviderSketchGeometryExtension.h"
+ 
++namespace Base
++{
++class Placement;
++}
++
+ namespace App
+ {
+ class DocumentObject;
+@@ -86,6 +91,9 @@ enum OffsetMode : bool
+ // to improve readability, expose the enum cases directly in the namespace
+ using enum OffsetMode;
+ 
++/// Convert a point from sketch-plane coordinates to global coordinates.
++Base::Vector3d sketchPlanePointToWorld(const Base::Placement& sketchPlacement, double x, double y);
++
+ /// This function tries to auto-recompute the active document if the option
+ /// is set in the user parameter. If the option is not set nothing will be done
+ /// @return true if a recompute was undertaken, false if not.
+-- 
+2.43.0
+

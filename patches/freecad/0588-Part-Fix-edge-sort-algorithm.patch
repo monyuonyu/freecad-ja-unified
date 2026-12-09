@@ -1,0 +1,494 @@
+From 94b1ec025eeb56df1564d4cf4374974cbf68f48c Mon Sep 17 00:00:00 2001
+From: wwmayer <wmayer@freecad.org>
+Date: Sun, 27 Sep 2026 22:06:11 +0200
+Subject: [PATCH 588/802] Part: Fix edge sort algorithm
+
+Squashed from upstream PR #33030:
+- Part: Refactor Part::sort_Edges
+- Part: Fix edge sort algorithm
+- Part: Add unit test for edge sort
+
+Upstream: https://github.com/FreeCAD/FreeCAD/pull/33030
+Adapted for freecad-plus: the three commits are squashed; AppPartPy.cpp is LF in our tree (CRLF upstream); EdgeSort.cpp includes the OCC headers directly instead of the PreCompiled.h block, like the other Part sources in our tree.
+---
+ src/Mod/Part/App/AppPartPy.cpp           | 105 +---------------
+ src/Mod/Part/App/CMakeLists.txt          |   2 +
+ src/Mod/Part/App/EdgeSort.cpp            | 146 +++++++++++++++++++++++
+ src/Mod/Part/App/EdgeSort.h              |  51 ++++++++
+ src/Mod/Part/CMakeLists.txt              |   1 +
+ src/Mod/Part/TestPartApp.py              |   1 +
+ src/Mod/Part/parttests/EdgeSort_tests.py |  89 ++++++++++++++
+ 7 files changed, 295 insertions(+), 100 deletions(-)
+ create mode 100644 src/Mod/Part/App/EdgeSort.cpp
+ create mode 100644 src/Mod/Part/App/EdgeSort.h
+ create mode 100644 src/Mod/Part/parttests/EdgeSort_tests.py
+
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index 3ef11627c..ab9ddb167 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -86,6 +86,7 @@
+ 
+ #include "BSplineSurfacePy.h"
+ #include "edgecluster.h"
++#include "EdgeSort.h"
+ #include "FaceMaker.h"
+ #include "GeometryCurvePy.h"
+ #include "GeometryPy.h"
+@@ -174,108 +175,12 @@ PartExport std::vector<TopoShape> getPyShapes(PyObject* obj)
+     return ret;
+ }
+ 
+-namespace
+-{
+-
+-struct EdgePoints
+-{
+-    gp_Pnt v1, v2;
+-    std::list<TopoDS_Edge>::iterator it;
+-    TopoDS_Edge edge;
+-};
+-
+-}  // namespace
+-
+ PartExport std::list<TopoDS_Edge> sort_Edges(double tol3d, std::list<TopoDS_Edge>& edges)
+ {
+-    tol3d = tol3d * tol3d;
+-    std::list<EdgePoints> edge_points;
+-    TopExp_Explorer xp;
+-    for (std::list<TopoDS_Edge>::iterator it = edges.begin(); it != edges.end(); ++it) {
+-        EdgePoints ep;
+-        xp.Init(*it, TopAbs_VERTEX);
+-        ep.v1 = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
+-        xp.Next();
+-        ep.v2 = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
+-        ep.it = it;
+-        ep.edge = *it;
+-        edge_points.push_back(ep);
+-    }
+-
+-    if (edge_points.empty()) {
+-        return {};
+-    }
+-
+-    std::list<TopoDS_Edge> sorted;
+-    gp_Pnt first, last;
+-    first = edge_points.front().v1;
+-    last = edge_points.front().v2;
+-
+-    sorted.push_back(edge_points.front().edge);
+-    edges.erase(edge_points.front().it);
+-    edge_points.erase(edge_points.begin());
+-
+-    while (!edge_points.empty()) {
+-        // search for adjacent edge
+-        std::list<EdgePoints>::iterator pEI;
+-        for (pEI = edge_points.begin(); pEI != edge_points.end(); ++pEI) {
+-            if (pEI->v1.SquareDistance(last) <= tol3d) {
+-                last = pEI->v2;
+-                sorted.push_back(pEI->edge);
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-            else if (pEI->v2.SquareDistance(first) <= tol3d) {
+-                first = pEI->v1;
+-                sorted.push_front(pEI->edge);
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-            else if (pEI->v2.SquareDistance(last) <= tol3d) {
+-                last = pEI->v1;
+-                Standard_Real first, last;
+-                BRepLib::BuildCurves3d(pEI->edge);
+-                const Handle(Geom_Curve) & curve = BRep_Tool::Curve(pEI->edge, first, last);
+-                if (!curve.IsNull()) {
+-                    first = curve->ReversedParameter(first);
+-                    last = curve->ReversedParameter(last);
+-                    TopoDS_Edge edgeReversed = BRepBuilderAPI_MakeEdge(curve->Reversed(), last, first);
+-                    sorted.push_back(edgeReversed);
+-                }
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-            else if (pEI->v1.SquareDistance(first) <= tol3d) {
+-                first = pEI->v2;
+-                Standard_Real first, last;
+-                BRepLib::BuildCurves3d(pEI->edge);
+-                const Handle(Geom_Curve) & curve = BRep_Tool::Curve(pEI->edge, first, last);
+-                if (!curve.IsNull()) {
+-                    first = curve->ReversedParameter(first);
+-                    last = curve->ReversedParameter(last);
+-                    TopoDS_Edge edgeReversed = BRepBuilderAPI_MakeEdge(curve->Reversed(), last, first);
+-                    sorted.push_front(edgeReversed);
+-                }
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-        }
+-
+-        if ((pEI == edge_points.end()) || (last.SquareDistance(first) <= tol3d)) {
+-            // no adjacent edge found or polyline is closed
+-            return sorted;
+-        }
+-    }
+-
+-    return sorted;
++    Part::EdgeSort sort(tol3d, edges);
++    std::list<TopoDS_Edge> wire = sort.performOne();
++    edges = sort.getRemainingEdges();
++    return wire;
+ }
+ }  // namespace Part
+ 
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 14c105a72..6701c8693 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -578,6 +578,8 @@ SET(Part_SRCS
+     BSplineCurveBiArcs.h
+     CrossSection.cpp
+     CrossSection.h
++    EdgeSort.cpp
++    EdgeSort.h
+     ExtrusionHelper.cpp
+     ExtrusionHelper.h
+     FuzzyHelper.cpp
+diff --git a/src/Mod/Part/App/EdgeSort.cpp b/src/Mod/Part/App/EdgeSort.cpp
+new file mode 100644
+index 000000000..f468609f8
+--- /dev/null
++++ b/src/Mod/Part/App/EdgeSort.cpp
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// SPDX-FileCopyrightText: 2026 Werner Mayer <wmayer[at]users.sourceforge.net>
++// SPDX-FileNotice: Part of the xwzCAD project.
++
++/***************************************************************************
++ *                                                                         *
++ *   xwzCAD is free software: you can redistribute it and/or modify        *
++ *   it under the terms of the GNU Lesser General Public License as        *
++ *   published by the Free Software Foundation, either version 2.1         *
++ *   of the License, or (at your option) any later version.                *
++ *                                                                         *
++ *   xwzCAD is distributed in the hope that it will be useful,             *
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty           *
++ *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.               *
++ *   See the GNU Lesser General Public License for more details.           *
++ *                                                                         *
++ *   You should have received a copy of the GNU Lesser General Public      *
++ *   License along with xwzCAD. If not, see https://www.gnu.org/licenses   *
++ *                                                                         *
++ ***************************************************************************/
++
++
++#include <BRep_Tool.hxx>
++#include <gp_Pnt.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Vertex.hxx>
++
++#include "EdgeSort.h"
++
++using namespace Part;
++
++EdgeSort::EdgeSort(double tol3d, const std::list<TopoDS_Edge>& edges)
++    : tolerance(tol3d)
++    , edges(edges)
++{}
++
++EdgeSort::Wire EdgeSort::performOne()
++{
++    return sortEdges(tolerance);
++}
++
++std::list<EdgeSort::Wire> EdgeSort::performAll()
++{
++    std::list<EdgeSort::Wire> wires;
++    while (!edges.empty()) {
++        Wire wire = sortEdges(tolerance);
++        wires.emplace_back(wire);
++    }
++
++    return wires;
++}
++
++std::list<TopoDS_Edge> EdgeSort::getRemainingEdges() const
++{
++    return edges;
++}
++
++namespace
++{
++
++struct EdgePoints
++{
++    gp_Pnt v1, v2;
++    std::list<TopoDS_Edge>::iterator it;
++    TopoDS_Edge edge;
++};
++
++}  // namespace
++
++EdgeSort::Wire EdgeSort::sortEdges(double tol3d)
++{
++    tol3d = tol3d * tol3d;
++    std::list<EdgePoints> edge_points;
++    TopExp_Explorer xp;
++    for (auto it = edges.begin(); it != edges.end(); ++it) {
++        EdgePoints ep;
++        xp.Init(*it, TopAbs_VERTEX);
++        ep.v1 = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
++        xp.Next();
++        ep.v2 = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
++        ep.it = it;
++        ep.edge = *it;
++        edge_points.push_back(ep);
++    }
++
++    if (edge_points.empty()) {
++        return {};
++    }
++
++    EdgeSort::Wire sorted;
++    gp_Pnt first;
++    gp_Pnt last;
++    first = edge_points.front().v1;
++    last = edge_points.front().v2;
++
++    sorted.push_back(edge_points.front().edge);
++    edges.erase(edge_points.front().it);
++    edge_points.erase(edge_points.begin());
++
++    while (!edge_points.empty()) {
++        // search for adjacent edge
++        std::list<EdgePoints>::iterator pEI;
++        for (pEI = edge_points.begin(); pEI != edge_points.end(); ++pEI) {
++            if (pEI->v1.SquareDistance(last) <= tol3d) {
++                last = pEI->v2;
++                sorted.push_back(pEI->edge);
++                edges.erase(pEI->it);
++                edge_points.erase(pEI);
++                pEI = edge_points.begin();
++                break;
++            }
++            if (pEI->v2.SquareDistance(first) <= tol3d) {
++                first = pEI->v1;
++                sorted.push_front(pEI->edge);
++                edges.erase(pEI->it);
++                edge_points.erase(pEI);
++                pEI = edge_points.begin();
++                break;
++            }
++            if (pEI->v2.SquareDistance(last) <= tol3d) {
++                last = pEI->v1;
++                sorted.push_back(TopoDS::Edge(pEI->edge.Reversed()));
++                edges.erase(pEI->it);
++                edge_points.erase(pEI);
++                pEI = edge_points.begin();
++                break;
++            }
++            if (pEI->v1.SquareDistance(first) <= tol3d) {
++                first = pEI->v2;
++                sorted.push_front(TopoDS::Edge(pEI->edge.Reversed()));
++                edges.erase(pEI->it);
++                edge_points.erase(pEI);
++                pEI = edge_points.begin();
++                break;
++            }
++        }
++
++        if ((pEI == edge_points.end()) || (last.SquareDistance(first) <= tol3d)) {
++            // no adjacent edge found or polyline is closed
++            return sorted;
++        }
++    }
++
++    return sorted;
++}
+diff --git a/src/Mod/Part/App/EdgeSort.h b/src/Mod/Part/App/EdgeSort.h
+new file mode 100644
+index 000000000..e358aea02
+--- /dev/null
++++ b/src/Mod/Part/App/EdgeSort.h
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// SPDX-FileCopyrightText: 2026 Werner Mayer <wmayer[at]users.sourceforge.net>
++// SPDX-FileNotice: Part of the xwzCAD project.
++
++/***************************************************************************
++ *                                                                         *
++ *   xwzCAD is free software: you can redistribute it and/or modify        *
++ *   it under the terms of the GNU Lesser General Public License as        *
++ *   published by the Free Software Foundation, either version 2.1         *
++ *   of the License, or (at your option) any later version.                *
++ *                                                                         *
++ *   xwzCAD is distributed in the hope that it will be useful,             *
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty           *
++ *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.               *
++ *   See the GNU Lesser General Public License for more details.           *
++ *                                                                         *
++ *   You should have received a copy of the GNU Lesser General Public      *
++ *   License along with xwzCAD. If not, see https://www.gnu.org/licenses   *
++ *                                                                         *
++ ***************************************************************************/
++
++#ifndef PART_EDGESORT_H
++#define PART_EDGESORT_H
++
++#include <list>
++#include <TopoDS_Edge.hxx>
++#include <Mod/Part/PartGlobal.h>
++
++namespace Part
++{
++
++class PartExport EdgeSort
++{
++public:
++    using Wire = std::list<TopoDS_Edge>;
++    EdgeSort(double tol3d, const std::list<TopoDS_Edge>& edges);
++    Wire performOne();
++    std::list<Wire> performAll();
++    std::list<TopoDS_Edge> getRemainingEdges() const;
++
++private:
++    Wire sortEdges(double tol3d);
++
++private:
++    double tolerance;
++    std::list<TopoDS_Edge> edges;
++};
++
++}  // namespace Part
++
++#endif  // PART_EDGESORT_H
+diff --git a/src/Mod/Part/CMakeLists.txt b/src/Mod/Part/CMakeLists.txt
+index 322e63307..416a839d1 100644
+--- a/src/Mod/Part/CMakeLists.txt
++++ b/src/Mod/Part/CMakeLists.txt
+@@ -79,6 +79,7 @@ set(CompoundTools_Scripts
+ set(Part_tests
+     parttests/__init__.py
+     parttests/BRep_tests.py
++    parttests/EdgeSort_tests.py
+     parttests/Geom2d_tests.py
+     parttests/part_test_objects.py
+     parttests/regression_tests.py
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index 389c7b4ec..7e3d87361 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -36,6 +36,7 @@ from parttests.Geom2d_tests import Geom2dTests
+ from parttests.regression_tests import RegressionTests
+ from parttests.TopoShapeListTest import TopoShapeListTest
+ from parttests.TopoShapeTest import TopoShapeTest
++from parttests.EdgeSort_tests import EdgeSortTests
+ from parttests.TestLinkArrayCircular import TestLinkArrayCircular
+ from parttests.TestLinkArrayLinear import TestLinkArrayLinear
+ from parttests.TestLinkArrayPath import TestLinkArrayPath
+diff --git a/src/Mod/Part/parttests/EdgeSort_tests.py b/src/Mod/Part/parttests/EdgeSort_tests.py
+new file mode 100644
+index 000000000..0f2e9edfc
+--- /dev/null
++++ b/src/Mod/Part/parttests/EdgeSort_tests.py
+@@ -0,0 +1,89 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# SPDX-FileCopyrightText: 2026 Werner Mayer <wmayer[at]users.sourceforge.net>
++# SPDX-FileNotice: Part of the xwzCAD project.
++
++import FreeCAD as App
++import Part
++import math
++
++import unittest
++
++
++class EdgeSortTests(unittest.TestCase):
++
++    def makeRoundedRectangle(self):
++        radius = 20
++        xmin = -130
++        xmax = 130
++        ymin = 100
++        ymax = 900
++        zmin = 1000
++
++        line1 = Part.makeLine(
++            App.Vector(xmin, ymin + radius, zmin), App.Vector(xmin, ymax - radius, zmin)
++        )
++        line2 = Part.makeLine(
++            App.Vector(xmin + radius, ymax, zmin), App.Vector(xmax - radius, ymax, zmin)
++        )
++        line3 = Part.makeLine(
++            App.Vector(xmax, ymax - radius, zmin), App.Vector(xmax, ymin + radius, zmin)
++        )
++        line4 = Part.makeLine(
++            App.Vector(xmax - radius, ymin, zmin), App.Vector(xmin + radius, ymin, zmin)
++        )
++
++        circle1 = Part.Circle()
++        circle1.Radius = radius
++        circle1.Location = App.Vector(xmin + radius, ymax - radius, zmin)
++        arc1 = circle1.toShape(math.pi / 2, math.pi)
++
++        circle3 = Part.Circle()
++        circle3.Radius = radius
++        circle3.Location = App.Vector(xmax - radius, ymin + radius, zmin)
++        arc3 = circle3.toShape(1.5 * math.pi, 2 * math.pi)
++
++        circle2 = Part.Circle()
++        circle2.Radius = radius
++        circle2.Location = App.Vector(xmax - radius, ymax - radius, zmin)
++        arc2 = circle2.toShape(0, math.pi / 2)
++
++        circle4 = Part.Circle()
++        circle4.Radius = radius
++        circle4.Location = App.Vector(xmin + radius, ymin + radius, zmin)
++        arc4 = circle4.toShape(math.pi, 1.5 * math.pi)
++
++        poly = Part.Wire([line1, arc1, line2, arc2, line3, arc3, line4, arc4])
++
++        cyl = Part.Cylinder()
++        cyl.Radius = radius
++        shape = cyl.toShape(0, math.pi, 0, 1200)
++
++        plm = shape.Placement
++        plm.Rotation.Axis = App.Vector(1, 0, 0)
++        plm.Rotation.Angle = math.pi / 2
++        plm.Base = App.Vector(0, 1080, -164)
++        shape.Placement = plm
++
++        proj = shape.project([poly])
++        wire = Part.Wire(proj.Edges)
++        return wire
++
++    def isVertical(self, edge):
++        vec = edge.Vertex1.Point - edge.Vertex2.Point
++        return abs(vec.dot(App.Vector(0, 0, 1))) > 0.95
++
++    def testEdgeSort(self):
++        wire = self.makeRoundedRectangle()
++        ps = wire.discretize(Deflection=0.01)
++        line_edges = [Part.makeLine(ps[i], ps[i + 1]) for i in range(len(ps) - 1)]
++        wire_discritized = Part.Wire(line_edges)
++        wall = wire_discritized.extrude(App.Vector(0, 0, 10))
++        wall_offset = wall.makeOffsetShape(2.5, tolerance=0.01, join=2)
++        edges_offset = [e for e in wall_offset.Edges if not self.isVertical(e)]
++        edges_sorted = Part.sortEdges(edges_offset)
++        wire_offset_1 = Part.Wire(edges_sorted[0])
++        wire_offset_2 = Part.Wire(edges_sorted[1])
++
++        self.assertEqual(len(edges_offset), len(edges_sorted[0]) + len(edges_sorted[1]))
++        self.assertEqual(len(wire_offset_1.Edges), len(edges_sorted[0]))
++        self.assertEqual(len(wire_offset_2.Edges), len(edges_sorted[1]))
+-- 
+2.43.0
+

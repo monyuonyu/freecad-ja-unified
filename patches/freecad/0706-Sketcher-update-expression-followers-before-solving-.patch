@@ -1,0 +1,156 @@
+From de9346fde321f81a44cecb231bc25a418493ed4d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:26:49 +0900
+Subject: [PATCH 706/802] Sketcher: update expression followers before solving
+ in setDatum (FreeCAD#16012)
+
+setDatum set the new value and solved at once, while constraints that
+follow it through expressions (Constraints[8] = Constraints[6] * 2) still
+had their old values, so the solve could fail. The Python binding then
+reported every SolverError as "Invalid constraint index".
+
+Evaluate the sketch's expressions after setting the value (unless the
+constraint itself is bound to one) and again after restoring the old
+value on failure. In the binding, check the index separately and report
+a failed solve as such.
+
+Test: TestSketchExpression.testSetDatumOfConstraintFollowedByExpression.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sketcher/App/SketchObjectConstraints.cpp  | 27 ++++++++++++++++++-
+ src/Mod/Sketcher/App/SketchObjectPyImp.cpp    | 22 ++++++++++++---
+ .../SketcherTests/TestSketchExpression.py     | 24 +++++++++++++++++
+ 3 files changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Sketcher/App/SketchObjectConstraints.cpp b/src/Mod/Sketcher/App/SketchObjectConstraints.cpp
+index 6370affdf..3179e0324 100644
+--- a/src/Mod/Sketcher/App/SketchObjectConstraints.cpp
++++ b/src/Mod/Sketcher/App/SketchObjectConstraints.cpp
+@@ -219,10 +219,35 @@ SketchSolveStatus SketchObject::setDatum(int ConstrId, double Datum)
+ 
+     this->Constraints.setValues(std::move(newVals));
+ 
++    // Constraints that follow this one through expressions (Constraints[8] = Constraints[6] * 2)
++    // must take the new value before solving, or the solve sees the new datum with their old
++    // values and fails. Not when this constraint is itself bound: its expression would take back
++    // the value just set.
++    auto updateFollowers = [this, ConstrId]() {
++        if (ExpressionEngine.numExpressions() == 0
++            || getExpression(Constraints.createPath(ConstrId)).expression) {
++            return;
++        }
++        try {
++            auto res = ExpressionEngine.execute();
++            if (res) {
++                FC_ERR("Failed to recompute " << ExpressionEngine.getFullName() << ": "
++                                              << res->Why);  // NOLINT
++                delete res;
++            }
++        }
++        catch (Base::Exception& e) {
++            e.reportException();
++        }
++    };
++    updateFollowers();
++
+     const auto status = solve();
+ 
+-    if (status != SketchSolveStatus::Success)
++    if (status != SketchSolveStatus::Success) {
+         this->Constraints.getValues()[ConstrId]->setValue(oldDatum);// newVals is a shell now
++        updateFollowers();
++    }
+ 
+     return status;
+ }
+diff --git a/src/Mod/Sketcher/App/SketchObjectPyImp.cpp b/src/Mod/Sketcher/App/SketchObjectPyImp.cpp
+index 742c41f26..4e3fce846 100644
+--- a/src/Mod/Sketcher/App/SketchObjectPyImp.cpp
++++ b/src/Mod/Sketcher/App/SketchObjectPyImp.cpp
+@@ -522,7 +522,7 @@ PyObject* SketchObjectPy::renameConstraint(PyObject* args)
+     if (this->getSketchObjectPtr()->Constraints.getSize() <= Index) {
+         std::stringstream str;
+         str << "Not able to rename a constraint with the given index: " << Index;
+-        PyErr_SetString(PyExc_IndexError, str.str().c_str());
++        PyErr_SetString(PyExc_ValueError, str.str().c_str());
+         return nullptr;
+     }
+ 
+@@ -531,7 +531,7 @@ PyObject* SketchObjectPy::renameConstraint(PyObject* args)
+         if (!Sketcher::PropertyConstraintList::validConstraintName(Name)) {
+             std::stringstream str;
+             str << "Invalid constraint name with the given index: " << Index;
+-            PyErr_SetString(PyExc_IndexError, str.str().c_str());
++            PyErr_SetString(PyExc_ValueError, str.str().c_str());
+             return nullptr;
+         }
+ 
+@@ -913,12 +913,28 @@ PyObject* SketchObjectPy::setDatum(PyObject* args)
+         return nullptr;
+     } while (false);
+ 
++    const auto& constraints = this->getSketchObjectPtr()->Constraints.getValues();
++    if (Index < 0 || Index >= static_cast<int>(constraints.size())) {
++        std::stringstream str;
++        str << "Invalid constraint index: " << Index;
++        PyErr_SetString(PyExc_ValueError, str.str().c_str());
++        return nullptr;
++    }
++    const bool hasDatum = constraints[Index]->isDimensional()
++        || constraints[Index]->Type == Tangent || constraints[Index]->Type == Perpendicular;
++
+     const auto status = this->getSketchObjectPtr()->setDatum(Index, Datum);
+     if (status != SketchSolveStatus::Success) {
+         std::stringstream str;
+         switch (status) {
+             case SketchSolveStatus::SolverError:
+-                str << "Invalid constraint index: " << Index;
++                if (!hasDatum) {
++                    str << "The constraint with index " << Index << " has no datum";
++                }
++                else {
++                    str << "Cannot set the datum of the constraint with index " << Index
++                        << ": the sketch cannot be solved with it";
++                }
+                 break;
+             case SketchSolveStatus::ConflictingConstraints:
+                 str << "Cannot set the datum because the sketch contains conflicting constraints";
+diff --git a/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py b/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py
+index c3412b7e8..6b606aec6 100644
+--- a/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py
++++ b/src/Mod/Sketcher/SketcherTests/TestSketchExpression.py
+@@ -107,6 +107,30 @@ class TestSketchExpression(unittest.TestCase):
+         self.Doc.recompute()
+         self.assertAlmostEqual(sketch.getDatum("mm").Value, 10.0)
+ 
++    def testSetDatumOfConstraintFollowedByExpression(self):
++        # Setting the datum of a constraint that another constraint follows through an
++        # expression must solve with the follower's new value, not fail with its old one
++        # ("Invalid constraint index", FreeCAD#16012)
++        sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch")
++        sketch.addGeometry(
++            Part.LineSegment(App.Vector(0, 0, 0), App.Vector(3, math.sqrt(7), 0)), False
++        )
++        sketch.addConstraint(Sketcher.Constraint("Coincident", 0, 1, -1, 1))
++        dx = sketch.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, 3.0))
++        length = sketch.addConstraint(Sketcher.Constraint("Distance", 0, 4.0))
++        sketch.setExpression("Constraints[{}]".format(length), ".Constraints[{}] + 1".format(dx))
++        self.Doc.recompute()
++
++        # with the old length (4) a DistanceX of 5 cannot be solved; with the new one (6) it can
++        sketch.setDatum(dx, App.Units.Quantity("5 mm"))
++        self.Doc.recompute()
++        self.assertAlmostEqual(sketch.Constraints[length].Value, 6.0)
++        self.assertAlmostEqual(sketch.Geometry[0].length(), 6.0)
++
++        with self.assertRaises(ValueError) as context:
++            sketch.setDatum(len(sketch.Constraints), App.Units.Quantity("5 mm"))
++        self.assertIn("Invalid constraint index", str(context.exception))
++
+     def tearDown(self):
+         # comment out to omit closing document for debugging
+         FreeCAD.closeDocument(self.Doc.Name)
+-- 
+2.43.0
+

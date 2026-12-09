@@ -1,0 +1,133 @@
+From 782333382e83489f2cd7d07b90c5d52b4c5d19a2 Mon Sep 17 00:00:00 2001
+From: paddle <pierrelouis.boyer@gmail.com>
+Date: Fri, 30 Oct 2026 11:17:27 +0100
+Subject: [PATCH 667/802] Sketcher: redraw the sketch in edit mode after
+ moveGeometry
+
+In edit mode the view provider redraws when the sketch emits
+signalSolverUpdate, which solve() does. SketchObject::moveGeometries()
+(used by moveGeometry/moveGeometries/movePoint from Python, and to commit
+a drag) solves and updates the Geometry property but never emitted the
+signal, so a move made from the Python console was not shown until the
+next recompute.
+
+Emit signalSolverUpdate() after a successful move, as solve() does.
+
+Fixes https://github.com/FreeCAD/FreeCAD/issues/18703
+
+Adapted for freecad-plus: the test registration hunks (Sketcher CMakeLists.txt, TestSketcherGui.py) are re-anchored after TestEditDatumConflictGui, the last GUI test in our tree. Taken from the AstoCAD fork (commit 26fc278d), not an upstream FreeCAD PR.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sketcher/App/SketchObjectOperations.cpp   |  6 +++
+ src/Mod/Sketcher/CMakeLists.txt               |  1 +
+ .../TestMoveGeometryRedrawGui.py              | 48 +++++++++++++++++++
+ src/Mod/Sketcher/TestSketcherGui.py           |  2 +
+ 4 files changed, 57 insertions(+)
+ create mode 100644 src/Mod/Sketcher/SketcherTests/TestMoveGeometryRedrawGui.py
+
+diff --git a/src/Mod/Sketcher/App/SketchObjectOperations.cpp b/src/Mod/Sketcher/App/SketchObjectOperations.cpp
+index 88fb9add3..ae5c5b65f 100644
+--- a/src/Mod/Sketcher/App/SketchObjectOperations.cpp
++++ b/src/Mod/Sketcher/App/SketchObjectOperations.cpp
+@@ -95,6 +95,12 @@ SketchSolveStatus SketchObject::moveGeometries(
+ 
+     solvedSketch.resetInitMove();  // reset solver point moving mechanism
+ 
++    if (lastSolverStatus == GCS::SolveStatus::Success) {
++        // like solve(), notify that the solver geometry changed, so that a sketch in edit mode
++        // is redrawn (e.g. when the move is done from Python)
++        signalSolverUpdate();
++    }
++
+     return lastSolverStatus == GCS::SolveStatus::Success ? SketchSolveStatus::Success
+                                                          : SketchSolveStatus::SolverError;
+ }
+diff --git a/src/Mod/Sketcher/CMakeLists.txt b/src/Mod/Sketcher/CMakeLists.txt
+index 75a1ecbb7..326b407dd 100644
+--- a/src/Mod/Sketcher/CMakeLists.txt
++++ b/src/Mod/Sketcher/CMakeLists.txt
+@@ -46,6 +46,7 @@ if(BUILD_GUI)
+           SketcherTests/TestExternalFacePreselection.py
+           SketcherTests/TestEditDatumConflictGui.py
+           SketcherTests/TestPasteSelectionGui.py
++          SketcherTests/TestMoveGeometryRedrawGui.py
+     )
+ endif(BUILD_GUI)
+ 
+diff --git a/src/Mod/Sketcher/SketcherTests/TestMoveGeometryRedrawGui.py b/src/Mod/Sketcher/SketcherTests/TestMoveGeometryRedrawGui.py
+new file mode 100644
+index 000000000..e3735944f
+--- /dev/null
++++ b/src/Mod/Sketcher/SketcherTests/TestMoveGeometryRedrawGui.py
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Moving geometry from Python in edit mode must update the view (#18703)."""
++
++import FreeCAD as App
++import Part
++
++from SketcherTests.GuiTestCase import FreeCADGui as Gui, SketcherGuiTestCase
++
++
++class TestMoveGeometryRedrawGui(SketcherGuiTestCase):
++    def setUp(self):
++        super().setUp()
++        Gui.activateWorkbench("SketcherWorkbench")
++        self.doc = App.newDocument("MoveGeometryRedrawTest")
++        self.sketch = self.doc.addObject("Sketcher::SketchObject", "Sketch")
++        self.sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)))
++        self.doc.recompute()
++        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(self.sketch.Name))
++        self.flush_gui(200)
++
++    def drawnPoints(self):
++        from pivy import coin
++
++        search = coin.SoSearchAction()
++        search.setName("PointsCoordinate0")
++        search.setSearchingAll(True)
++        search.apply(Gui.activeDocument().activeView().getSceneGraph())
++        path = search.getPath()
++        self.assertIsNotNone(path)
++        coords = path.getTail()
++        return [(p[0], p[1]) for p in coords.point.getValues()]
++
++    def isDrawn(self, x, y):
++        return any(abs(px - x) < 1e-4 and abs(py - y) < 1e-4 for px, py in self.drawnPoints())
++
++    def testMoveGeometryRedrawsInEditMode(self):
++        self.assertTrue(self.isDrawn(10.0, 0.0))
++
++        self.sketch.moveGeometry(0, 2, App.Vector(20, 5, 0))
++        self.flush_gui(100)
++        self.assertTrue(self.isDrawn(20.0, 5.0), "moved end point is not drawn")
++
++        self.sketch.moveGeometries([(0, 1)], App.Vector(-3, 4, 0))
++        self.flush_gui(100)
++        self.assertTrue(self.isDrawn(-3.0, 4.0), "moved start point is not drawn")
++
++        Gui.ActiveDocument.resetEdit()
++        self.flush_gui(100)
+diff --git a/src/Mod/Sketcher/TestSketcherGui.py b/src/Mod/Sketcher/TestSketcherGui.py
+index f46c1ace1..13e30d075 100644
+--- a/src/Mod/Sketcher/TestSketcherGui.py
++++ b/src/Mod/Sketcher/TestSketcherGui.py
+@@ -8,6 +8,7 @@ from SketcherTests.TestPlacementUpdate import TestSketchPlacementUpdate
+ from SketcherTests.TestExternalFacePreselection import TestExternalFacePreselection
+ from SketcherTests.TestEditDatumConflictGui import TestEditDatumConflictGui
+ from SketcherTests.TestPasteSelectionGui import TestPasteSelectionGui
++from SketcherTests.TestMoveGeometryRedrawGui import TestMoveGeometryRedrawGui
+ 
+ # Use the module so that code checkers don't complain (flake8)
+ (
+@@ -21,5 +22,6 @@ from SketcherTests.TestPasteSelectionGui import TestPasteSelectionGui
+     and TestExternalFacePreselection
+     and TestEditDatumConflictGui
+     and TestPasteSelectionGui
++    and TestMoveGeometryRedrawGui
+     else False
+ )
+-- 
+2.43.0
+

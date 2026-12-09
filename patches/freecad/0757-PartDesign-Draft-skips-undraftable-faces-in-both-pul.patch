@@ -1,0 +1,97 @@
+From d09c689d007c1fe44c888546a3e02d8d8b6f961e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:26:21 +0900
+Subject: [PATCH 757/802] PartDesign: Draft skips undraftable faces in both
+ pull directions (FreeCAD#23236)
+
+Draft::execute() passed Reversed as the retry flag of makeElementDraft(), so
+with Reversed=False a face that cannot be drafted made the whole Draft fail,
+while with Reversed=True it was skipped. Always retry without such faces, and
+report the skipped face by name as a warning instead of an unnamed error.
+
+Test: TestDraft.testDraftSkipsUndraftableFace
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapeExpansion.cpp       |  5 ++-
+ src/Mod/PartDesign/App/FeatureDraft.cpp       |  3 +-
+ .../PartDesign/PartDesignTests/TestDraft.py   | 33 +++++++++++++++++++
+ 3 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShapeExpansion.cpp b/src/Mod/Part/App/TopoShapeExpansion.cpp
+index 04c0e94b1..511ed0bd9 100644
+--- a/src/Mod/Part/App/TopoShapeExpansion.cpp
++++ b/src/Mod/Part/App/TopoShapeExpansion.cpp
+@@ -5145,7 +5145,10 @@ TopoShape& TopoShape::makeElementDraft(
+                 //       http://forum.freecad.org/viewtopic.php?f=10&t=3209&start=10#p25341 The
+                 //       only solution is to discard mkDraft and start over without the current face
+                 // mkDraft.Remove(face);
+-                FC_ERR("Failed to add some face for drafting, skip");
++                FC_WARN(
++                    "Cannot draft Face" << shape.findShape(it->getShape())
++                                        << ", the face is skipped"
++                );
+                 done = false;
+                 faces.erase(it);
+                 break;
+diff --git a/src/Mod/PartDesign/App/FeatureDraft.cpp b/src/Mod/PartDesign/App/FeatureDraft.cpp
+index 32b0c9934..e6e955279 100644
+--- a/src/Mod/PartDesign/App/FeatureDraft.cpp
++++ b/src/Mod/PartDesign/App/FeatureDraft.cpp
+@@ -323,7 +323,8 @@ App::DocumentObjectExecReturn* Draft::execute()
+         std::vector<TopoShape> faces = getFaces(baseShape);
+ 
+         TopoShape shape({}, getDocument()->getStringHasher());
+-        shape.makeElementDraft(baseShape, faces, pullDirection, angle, neutralPlane, reversed);
++        // skip the faces that cannot be drafted (retry), independent of the pull direction
++        shape.makeElementDraft(baseShape, faces, pullDirection, angle, neutralPlane, true);
+ 
+         if (shape.isNull()) {
+             return new App::DocumentObjectExecReturn(
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestDraft.py b/src/Mod/PartDesign/PartDesignTests/TestDraft.py
+index c0748d002..b9abeebd2 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestDraft.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestDraft.py
+@@ -137,6 +137,39 @@ class TestDraft(unittest.TestCase):
+         if "Invalid" not in draft.State:
+             self.assertTrue(draft.Shape.isValid())
+ 
++    def testDraftSkipsUndraftableFace(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/23236
++        # A face that cannot be drafted (here the top face, parallel to the neutral plane)
++        # is skipped whatever the pull direction, instead of failing the whole draft.
++        body = self.Doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        box.Length = 20
++        box.Width = 20
++        box.Height = 10
++        self.Doc.recompute()
++        xy = [f for f in body.Origin.OriginFeatures if f.Role == "XY_Plane"][0]
++        top = [
++            "Face%d" % (i + 1)
++            for i, f in enumerate(box.Shape.Faces)
++            if abs(f.normalAt(0, 0).z) > 0.99 and f.CenterOfMass.z > 5
++        ][0]
++        volumes = {}
++        for reversed in (False, True):
++            for faces in (["Face1", "Face2"], ["Face1", "Face2", top]):
++                draft = body.newObject("PartDesign::Draft", "Draft")
++                draft.Base = (box, faces)
++                draft.NeutralPlane = (xy, [""])
++                draft.Angle = 5.0
++                draft.Reversed = reversed
++                self.Doc.recompute()
++                self.assertTrue(draft.isValid(), draft.getStatusString())
++                volumes[(reversed, len(faces))] = draft.Shape.Volume
++                body.removeObject(draft)
++                self.Doc.removeObject(draft.Name)
++                self.Doc.recompute()
++        for reversed in (False, True):
++            self.assertAlmostEqual(volumes[(reversed, 2)], volumes[(reversed, 3)], places=6)
++
+     def tearDown(self):
+         # closing doc
+         FreeCAD.closeDocument("PartDesignTestDraft")
+-- 
+2.43.0
+

@@ -1,0 +1,880 @@
+From 31f6e67c1241f51abec647c9e6270ab42822b736 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 08:48:50 +0900
+Subject: [PATCH 571/802] Gui: SoNaviCube can draw a compass ring around the
+ base of the cube
+
+showCompass (off by default) draws a flat band in the world XY plane around
+the lower part of the cube, turned with the view like the cube, with rims,
+ticks every 15 degrees and four round labels for north (+Y), east (+X),
+south and west. The labels face the viewer upright; the ones behind the
+ring's centre are faint and hidden by the cube. With the ring, the cube
+and the ring are drawn at 0.75 of the square so the ring stays clear of
+the arrow buttons.
+
+Picking: the buttons first, then the labels in front, the cube, the labels
+behind it and the band; where the ring is seen edge-on, a few pixels
+around its middle line count as the ring. New pick ids CompassRing and
+CompassNorth/East/South/West.
+
+compassAngleDelta() tells how far the ring turns for a drag of the mouse:
+by the angle around the ring's centre where the line of sight meets the
+plane of the ring, or along its near side where it is seen edge-on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Inventor/SoNaviCube.cpp | 581 +++++++++++++++++++++++++++++++-
+ src/Gui/Inventor/SoNaviCube.h   |  71 +++-
+ 2 files changed, 633 insertions(+), 19 deletions(-)
+
+diff --git a/src/Gui/Inventor/SoNaviCube.cpp b/src/Gui/Inventor/SoNaviCube.cpp
+index 93bbac1b4..527a092fd 100644
+--- a/src/Gui/Inventor/SoNaviCube.cpp
++++ b/src/Gui/Inventor/SoNaviCube.cpp
+@@ -54,6 +54,8 @@
+ #include <Inventor/nodes/SoFaceSet.h>
+ #include <Inventor/nodes/SoIndexedFaceSet.h>
+ #include <Inventor/nodes/SoIndexedLineSet.h>
++#include <Inventor/nodes/SoLineSet.h>
++#include <Inventor/nodes/SoPickStyle.h>
+ #include <Inventor/nodes/SoDrawStyle.h>
+ #include <Inventor/nodes/SoMaterial.h>
+ #include <Inventor/nodes/SoMaterialBinding.h>
+@@ -69,6 +71,7 @@
+ #include <Inventor/nodes/SoVertexProperty.h>
+ #include <Inventor/SbVec2f.h>
+ #include <Inventor/SbVec4f.h>
++#include <Inventor/SbLine.h>
+ #include <Inventor/SbViewVolume.h>
+ #include <Inventor/system/gl.h>
+ 
+@@ -377,6 +380,64 @@ constexpr float OVERLAY_CUBE_Z = -5.1F;
+ constexpr float OVERLAY_BUTTON_Z = -4.0F;  // in front of the cube (cube is centered at z≈-5.1)
+ constexpr float BUTTON_HIT_SLOP = 0.015F;
+ 
++// The compass ring: a flat band in the world XY plane around the lower part of the cube (the
++// cube spans -1..1), clear of its edges and corners, and wide enough to be seen around the cube
++// from above also in the perspective view
++constexpr float COMPASS_Z = -0.85F;
++constexpr float COMPASS_INNER = 1.45F;
++constexpr float COMPASS_OUTER = 1.78F;
++constexpr float COMPASS_LABEL_RADIUS = 0.5F * (COMPASS_INNER + COMPASS_OUTER);
++constexpr float COMPASS_CHIP_RADIUS = 0.36F;  // the round badge a label is written on
++constexpr float COMPASS_TEXT_HALF = 0.3F;     // half the size of the square the text is drawn in
++constexpr int COMPASS_SEGMENTS = 96;
++// With the ring the cube and the ring are drawn smaller, to keep the ring clear of the buttons
++constexpr float COMPASS_CUBE_SCALE = 0.75F;
++constexpr int COMPASS_CHIP_SEGMENTS = 28;
++// Where the labels are, counterclockwise from north (+Y): north, east, south, west
++constexpr std::array<SoNaviCube::PickId, 4> kCompassLabelPickIds = {
++    SoNaviCube::PickId::CompassNorth,
++    SoNaviCube::PickId::CompassEast,
++    SoNaviCube::PickId::CompassSouth,
++    SoNaviCube::PickId::CompassWest
++};
++constexpr std::array<std::array<float, 2>, 4> kCompassLabelDirections = {{
++    {0.0F, 1.0F},
++    {1.0F, 0.0F},
++    {0.0F, -1.0F},
++    {-1.0F, 0.0F},
++}};
++
++/** The projection of the overlay camera (see buildCamerasAndStyle) */
++SbViewVolume overlayViewVolume(bool ortho)
++{
++    SbViewVolume volume;
++    if (ortho) {
++        volume.ortho(
++            -OVERLAY_ORTHO_EXTENT,
++            OVERLAY_ORTHO_EXTENT,
++            -OVERLAY_ORTHO_EXTENT,
++            OVERLAY_ORTHO_EXTENT,
++            OVERLAY_NEAR,
++            OVERLAY_FAR
++        );
++    }
++    else {
++        const float dim = OVERLAY_NEAR * static_cast<float>(std::tan(std::numbers::pi / 8.0F))
++            * OVERLAY_FOV_SCALE;
++        volume.frustum(-dim, dim, -dim, dim, OVERLAY_NEAR, OVERLAY_FAR);
++    }
++    return volume;
++}
++
++float distanceToSegment(const SbVec2f& p, const SbVec2f& a, const SbVec2f& b)
++{
++    const SbVec2f ab = b - a;
++    const float len2 = ab.dot(ab);
++    float t = len2 > 0.0F ? (p - a).dot(ab) / len2 : 0.0F;
++    t = std::clamp(t, 0.0F, 1.0F);
++    return (p - (a + ab * t)).length();
++}
++
+ }  // namespace
+ 
+ void SoNaviCube::initClass()
+@@ -407,6 +468,7 @@ SoNaviCube::SoNaviCube()
+     SO_NODE_ADD_FIELD(showButtons, (TRUE));
+     SO_NODE_ADD_FIELD(faceShading, (FALSE));
+     SO_NODE_ADD_FIELD(pickZones, (FALSE));
++    SO_NODE_ADD_FIELD(showCompass, (FALSE));
+ }
+ 
+ SoNaviCube::~SoNaviCube()
+@@ -416,6 +478,12 @@ SoNaviCube::~SoNaviCube()
+         sceneRoot = nullptr;
+     }
+     clearLabelTextures();
++    for (auto*& texture : compassTextures) {
++        if (texture) {
++            texture->unref();
++            texture = nullptr;
++        }
++    }
+ }
+ 
+ void SoNaviCube::setChamfer(float chamfer)
+@@ -478,6 +546,38 @@ void SoNaviCube::clearLabelTextures()
+     sceneDirty = true;
+ }
+ 
++void SoNaviCube::setCompassLabelImage(
++    int index,
++    const SbVec2s& size,
++    int numComponents,
++    const unsigned char* pixels
++)
++{
++    if (index < 0 || index >= kCompassLabelCount) {
++        return;
++    }
++    auto*& texture = compassTextures[static_cast<size_t>(index)];
++    if (!pixels || size[0] <= 0 || size[1] <= 0 || numComponents <= 0) {
++        if (texture) {
++            texture->unref();
++            texture = nullptr;
++            sceneDirty = true;
++        }
++        return;
++    }
++    if (!texture) {
++        texture = new SoTexture2();
++        texture->ref();
++        texture->wrapS = SoTexture2::CLAMP;
++        texture->wrapT = SoTexture2::CLAMP;
++        texture->model = SoTexture2::MODULATE;  // white text tinted by the material
++        texture->enableCompressedTexture = FALSE;
++        sceneDirty = true;
++    }
++    texture->image.setValue(size, numComponents, pixels, SoSFImage::COPY);
++    touch();
++}
++
+ void SoNaviCube::ensureSceneGraph() const
+ {
+     if (!sceneRoot) {
+@@ -504,6 +604,16 @@ void SoNaviCube::resetSceneGraph() const
+     for (auto& nodes : buttonNodes) {
+         nodes = {};
+     }
++    for (auto& nodes : compassLabelNodes) {
++        nodes = {};
++    }
++    compassRingSwitch = nullptr;
++    compassRingMaterial = nullptr;
++    compassLineMaterial = nullptr;
++    compassLineDrawStyle = nullptr;
++    compassRingFaces = nullptr;
++    compassLabelsSwitch = nullptr;
++    style.compassValid = false;
+     style.lastHiliteFaceIndex = -1;
+     style.lastHilitePick = PickId::None;
+     style.buttonDirty = true;
+@@ -765,6 +875,130 @@ void SoNaviCube::buildCubeSection() const
+         labelsGroup->addChild(nodes.sep);
+         labelNodes[pickIndex(pickId)] = nodes;
+     }
++
++    // After the cube, so that the cube hides the part of the ring behind it
++    buildCompassRing(cubeGroup);
++}
++
++void SoNaviCube::buildCompassRing(SoSeparator* cubeGroup) const
++{
++    compassRingSwitch = new SoSwitch;
++    compassRingSwitch->whichChild = showCompass.getValue() ? SO_SWITCH_ALL : SO_SWITCH_NONE;
++    cubeGroup->addChild(compassRingSwitch);
++
++    auto* ring = new SoSeparator;
++    compassRingSwitch->addChild(ring);
++
++    // Tested against the cube, but not written: the labels on the ring are drawn after it
++    auto* depth = new SoDepthBuffer;
++    depth->test = TRUE;
++    depth->write = FALSE;
++    depth->function = SoDepthBuffer::LEQUAL;
++    ring->addChild(depth);
++
++    auto* hints = new SoShapeHints;  // a flat band seen from both sides
++    hints->vertexOrdering = SoShapeHints::UNKNOWN_ORDERING;
++    hints->shapeType = SoShapeHints::UNKNOWN_SHAPE_TYPE;
++    hints->faceType = SoShapeHints::CONVEX;
++    ring->addChild(hints);
++
++    compassRingMaterial = new SoMaterial;
++    ring->addChild(compassRingMaterial);
++    compassRingFaces = new SoIndexedFaceSet;
++    auto* ringVertices = new SoVertexProperty;
++    ringVertices->vertex
++        .setValues(0, static_cast<int>(compassRingCoords.size()), compassRingCoords.data());
++    compassRingFaces->vertexProperty = ringVertices;
++    compassRingFaces->coordIndex
++        .setValues(0, static_cast<int>(compassRingIndex.size()), compassRingIndex.data());
++    ring->addChild(compassRingFaces);
++
++    // The rims and the ticks are not picked: a pick on the band is a pick on the ring
++    auto* unpickable = new SoPickStyle;
++    unpickable->style = SoPickStyle::UNPICKABLE;
++    ring->addChild(unpickable);
++    compassLineMaterial = new SoMaterial;
++    ring->addChild(compassLineMaterial);
++    compassLineDrawStyle = new SoDrawStyle;
++    ring->addChild(compassLineDrawStyle);
++    auto* lines = new SoIndexedLineSet;
++    auto* lineVertices = new SoVertexProperty;
++    lineVertices->vertex
++        .setValues(0, static_cast<int>(compassLineCoords.size()), compassLineCoords.data());
++    lines->vertexProperty = lineVertices;
++    lines->coordIndex
++        .setValues(0, static_cast<int>(compassLineIndex.size()), compassLineIndex.data());
++    ring->addChild(lines);
++}
++
++void SoNaviCube::buildCompassLabels() const
++{
++    compassLabelsSwitch = new SoSwitch;
++    compassLabelsSwitch->whichChild = showCompass.getValue() ? SO_SWITCH_ALL : SO_SWITCH_NONE;
++    sceneRoot->addChild(compassLabelsSwitch);
++
++    auto* group = new SoSeparator;
++    compassLabelsSwitch->addChild(group);
++
++    // Picked by their circles in pickAt, which knows which of them are in front
++    auto* unpickable = new SoPickStyle;
++    unpickable->style = SoPickStyle::UNPICKABLE;
++    group->addChild(unpickable);
++    auto* hints = new SoShapeHints;
++    hints->vertexOrdering = SoShapeHints::UNKNOWN_ORDERING;
++    hints->shapeType = SoShapeHints::UNKNOWN_SHAPE_TYPE;
++    hints->faceType = SoShapeHints::CONVEX;
++    group->addChild(hints);
++
++    for (int i = 0; i < kCompassLabelCount; ++i) {
++        CompassLabelNodes nodes;
++        nodes.sep = new SoSeparator;
++        group->addChild(nodes.sep);
++
++        // Labels in front of the ring's center are drawn over everything; the ones behind it
++        // are faint and hidden by the cube (see updateCompass)
++        nodes.depth = new SoDepthBuffer;
++        nodes.depth->write = FALSE;
++        nodes.depth->function = SoDepthBuffer::LEQUAL;
++        nodes.sep->addChild(nodes.depth);
++
++        nodes.chipMaterial = new SoMaterial;
++        nodes.sep->addChild(nodes.chipMaterial);
++        auto* chip = new SoFaceSet;
++        nodes.chipVertices = new SoVertexProperty;
++        nodes.chipVertices->vertex.setNum(COMPASS_CHIP_SEGMENTS);
++        chip->vertexProperty = nodes.chipVertices;
++        chip->numVertices.set1Value(0, COMPASS_CHIP_SEGMENTS);
++        nodes.sep->addChild(chip);
++
++        nodes.outlineMaterial = new SoMaterial;
++        nodes.sep->addChild(nodes.outlineMaterial);
++        nodes.outlineDrawStyle = new SoDrawStyle;
++        nodes.sep->addChild(nodes.outlineDrawStyle);
++        auto* outline = new SoLineSet;
++        nodes.outlineVertices = new SoVertexProperty;
++        nodes.outlineVertices->vertex.setNum(COMPASS_CHIP_SEGMENTS + 1);
++        outline->vertexProperty = nodes.outlineVertices;
++        outline->numVertices.set1Value(0, COMPASS_CHIP_SEGMENTS + 1);
++        nodes.sep->addChild(outline);
++
++        if (auto* texture = compassTextures[static_cast<size_t>(i)]) {
++            nodes.textMaterial = new SoMaterial;
++            nodes.sep->addChild(nodes.textMaterial);
++            nodes.sep->addChild(texture);
++            auto* text = new SoFaceSet;
++            nodes.textVertices = new SoVertexProperty;
++            nodes.textVertices->vertex.setNum(4);
++            nodes.textVertices->texCoord.set1Value(0, SbVec2f(0.0F, 0.0F));
++            nodes.textVertices->texCoord.set1Value(1, SbVec2f(1.0F, 0.0F));
++            nodes.textVertices->texCoord.set1Value(2, SbVec2f(1.0F, 1.0F));
++            nodes.textVertices->texCoord.set1Value(3, SbVec2f(0.0F, 1.0F));
++            text->vertexProperty = nodes.textVertices;
++            text->numVertices.set1Value(0, 4);
++            nodes.sep->addChild(text);
++        }
++        compassLabelNodes[static_cast<size_t>(i)] = nodes;
++    }
+ }
+ 
+ void SoNaviCube::buildAxisSection(SoSeparator* cubeGroup) const
+@@ -967,6 +1201,7 @@ void SoNaviCube::rebuildSceneGraph() const
+     resetSceneGraph();
+     buildCamerasAndStyle();
+     buildCubeSection();
++    buildCompassLabels();
+     buildButtonsSection();
+ 
+     sceneDirty = false;
+@@ -1019,7 +1254,8 @@ SoNaviCube::RenderParams SoNaviCube::makeRenderParams() const
+     params.coordChild = params.ortho ? 0 : 1;
+ 
+     params.transparentMaterial = (opacity.getValue() < 0.999F) || (baseAlpha.getValue() < 0.999F)
+-        || (emphaseAlpha.getValue() < 0.999F) || (hiliteAlpha.getValue() < 0.999F);
++        || (emphaseAlpha.getValue() < 0.999F) || (hiliteAlpha.getValue() < 0.999F)
++        || showCompass.getValue();  // its labels behind the cube are faint
+     params.transparentTexture = (labelTextureCount > 0);
+ 
+     return params;
+@@ -1033,6 +1269,7 @@ void SoNaviCube::updateSceneGraph(const RenderParams& params) const
+     updateAxes(params);
+     updateButtons(params);
+     updateLabels(params);
++    updateCompass(params);
+ }
+ 
+ void SoNaviCube::updateCameraAndTransform(const RenderParams& params) const
+@@ -1045,6 +1282,10 @@ void SoNaviCube::updateCameraAndTransform(const RenderParams& params) const
+         const SbRotation cam = cameraOrientation.getValue();
+         rootTransform->rotation = cam.inverse();
+         rootTransform->translation = SbVec3f(0.0F, 0.0F, OVERLAY_CUBE_Z);
++        const float scale = showCompass.getValue() ? COMPASS_CUBE_SCALE : 1.0F;
++        if (rootTransform->scaleFactor.getValue()[0] != scale) {
++            rootTransform->scaleFactor = SbVec3f(scale, scale, scale);
++        }
+     }
+ }
+ 
+@@ -1294,6 +1535,230 @@ void SoNaviCube::updateLabels(const RenderParams& params) const
+     style.labelDirty = false;
+ }
+ 
++SbVec3f SoNaviCube::toOverlayCamera(const SbVec3f& point) const
++{
++    // As rootTransform: the cube is turned into the view and moved away from the camera
++    SbVec3f turned;
++    cameraOrientation.getValue().inverse().multVec(point * COMPASS_CUBE_SCALE, turned);
++    return turned + SbVec3f(0.0F, 0.0F, OVERLAY_CUBE_Z);
++}
++
++SbVec2f SoNaviCube::projectOverlay(const SbVec3f& cameraPoint) const
++{
++    SbVec3f screen;
++    overlayViewVolume(cameraIsOrthographic.getValue()).projectToScreen(cameraPoint, screen);
++    return {screen[0], screen[1]};
++}
++
++void SoNaviCube::updateCompass(const RenderParams& params) const
++{
++    const bool show = showCompass.getValue();
++    const int which = show ? SO_SWITCH_ALL : SO_SWITCH_NONE;
++    for (SoSwitch* sw : {compassRingSwitch, compassLabelsSwitch}) {
++        if (sw && sw->whichChild.getValue() != which) {
++            sw->whichChild = which;
++        }
++    }
++    if (!show || !compassRingMaterial) {
++        return;
++    }
++
++    const SbRotation rotation = cameraOrientation.getValue();
++    const bool changed = !style.compassValid || !rotation.equals(style.compassRotation, 1e-7F)
++        || style.compassOrtho != params.ortho || style.compassHilitePick != params.hilitePick
++        || !nearlyEqual(style.compassBaseRgb, params.baseRgb)
++        || !nearlyEqual(style.compassHiliteRgb, params.hiliteRgb)
++        || !nearlyEqual(style.compassEmphRgb, params.emphRgb)
++        || !nearlyEqual(style.compassBaseTr, params.baseTr)
++        || !nearlyEqual(style.compassHiliteTr, params.hiliteTr)
++        || !nearlyEqual(style.compassEmphTr, params.emphTr)
++        || !nearlyEqual(style.compassBw, params.bw);
++    if (!changed) {
++        return;
++    }
++
++    // The band a shade darker than the cube, so that the two read apart
++    const bool ringHilite = params.hilitePick == PickId::CompassRing;
++    compassRingMaterial->diffuseColor.setValue(
++        ringHilite ? params.hiliteRgb : SbColor(params.baseRgb * 0.93F)
++    );
++    compassRingMaterial->transparency = ringHilite ? params.hiliteTr : params.baseTr;
++    compassLineMaterial->diffuseColor.setValue(params.emphRgb);
++    compassLineMaterial->transparency = params.emphTr;
++    compassLineDrawStyle->lineWidth = params.bw;
++
++    const auto faded = [](float transparency, float fade) {
++        return 1.0F - (1.0F - transparency) * fade;
++    };
++    const SbVec3f center = toOverlayCamera(SbVec3f(0.0F, 0.0F, COMPASS_Z));
++    for (int i = 0; i < kCompassLabelCount; ++i) {
++        CompassLabelNodes& nodes = compassLabelNodes[static_cast<size_t>(i)];
++        if (!nodes.sep) {
++            continue;
++        }
++        const auto& dir = kCompassLabelDirections[static_cast<size_t>(i)];
++        const SbVec3f p = toOverlayCamera(
++            SbVec3f(dir[0] * COMPASS_LABEL_RADIUS, dir[1] * COMPASS_LABEL_RADIUS, COMPASS_Z)
++        );
++        // 0 at the sides of the ring, 1 at its far side: faint there, and hidden by the cube
++        const float behind = std::clamp(
++            (center[2] - p[2]) / (COMPASS_LABEL_RADIUS * COMPASS_CUBE_SCALE),
++            0.0F,
++            1.0F
++        );
++        const float fade = 1.0F - 0.6F * behind;
++        const bool far = behind > 0.05F;
++        if ((nodes.depth->test.getValue() != FALSE) != far) {
++            nodes.depth->test = far;
++        }
++
++        // Upright, facing the viewer
++        for (int k = 0; k <= COMPASS_CHIP_SEGMENTS; ++k) {
++            const float a = 2.0F * std::numbers::pi_v<float> * static_cast<float>(k)
++                / static_cast<float>(COMPASS_CHIP_SEGMENTS);
++            constexpr float r = COMPASS_CHIP_RADIUS * COMPASS_CUBE_SCALE;
++            const SbVec3f v = p + SbVec3f(std::cos(a) * r, std::sin(a) * r, 0.0F);
++            if (k < COMPASS_CHIP_SEGMENTS) {
++                nodes.chipVertices->vertex.set1Value(k, v);
++            }
++            nodes.outlineVertices->vertex.set1Value(k, v);
++        }
++        const PickId id = kCompassLabelPickIds[static_cast<size_t>(i)];
++        const bool hilite = params.hilitePick == id;
++        nodes.chipMaterial->diffuseColor.setValue(hilite ? params.hiliteRgb : params.baseRgb);
++        nodes.chipMaterial->transparency = faded(hilite ? params.hiliteTr : params.baseTr, fade);
++        nodes.outlineMaterial->diffuseColor.setValue(params.emphRgb);
++        nodes.outlineMaterial->transparency = faded(params.emphTr, fade);
++        nodes.outlineDrawStyle->lineWidth = params.bw;
++        if (nodes.textVertices) {
++            constexpr float h = COMPASS_TEXT_HALF * COMPASS_CUBE_SCALE;
++            nodes.textVertices->vertex.set1Value(0, p + SbVec3f(-h, -h, 0.0F));
++            nodes.textVertices->vertex.set1Value(1, p + SbVec3f(h, -h, 0.0F));
++            nodes.textVertices->vertex.set1Value(2, p + SbVec3f(h, h, 0.0F));
++            nodes.textVertices->vertex.set1Value(3, p + SbVec3f(-h, h, 0.0F));
++            nodes.textMaterial->diffuseColor.setValue(params.emphRgb);
++            nodes.textMaterial->transparency = faded(params.emphTr, fade);
++        }
++    }
++
++    style.compassValid = true;
++    style.compassRotation = rotation;
++    style.compassOrtho = params.ortho;
++    style.compassHilitePick = params.hilitePick;
++    style.compassBaseRgb = params.baseRgb;
++    style.compassHiliteRgb = params.hiliteRgb;
++    style.compassEmphRgb = params.emphRgb;
++    style.compassBaseTr = params.baseTr;
++    style.compassHiliteTr = params.hiliteTr;
++    style.compassEmphTr = params.emphTr;
++    style.compassBw = params.bw;
++}
++
++SoNaviCube::PickId SoNaviCube::pickCompassLabel(const SbVec2f& overlayPoint, bool far) const
++{
++    const SbVec2f point(overlayPoint[0], 1.0F - overlayPoint[1]);  // y up, as projected
++    const SbVec3f center = toOverlayCamera(SbVec3f(0.0F, 0.0F, COMPASS_Z));
++    PickId best = PickId::None;
++    float bestDistance = std::numeric_limits<float>::max();
++    for (int i = 0; i < kCompassLabelCount; ++i) {
++        const auto& dir = kCompassLabelDirections[static_cast<size_t>(i)];
++        const SbVec3f p = toOverlayCamera(
++            SbVec3f(dir[0] * COMPASS_LABEL_RADIUS, dir[1] * COMPASS_LABEL_RADIUS, COMPASS_Z)
++        );
++        const float behind = std::clamp(
++            (center[2] - p[2]) / (COMPASS_LABEL_RADIUS * COMPASS_CUBE_SCALE),
++            0.0F,
++            1.0F
++        );
++        if ((behind > 0.05F) != far) {
++            continue;
++        }
++        const SbVec2f c = projectOverlay(p);
++        constexpr float r = COMPASS_CHIP_RADIUS * COMPASS_CUBE_SCALE;
++        const float radius = (projectOverlay(p + SbVec3f(r, 0.0F, 0.0F)) - c).length();
++        const float distance = (point - c).length();
++        if (distance <= radius * 1.1F && distance < bestDistance) {
++            best = kCompassLabelPickIds[static_cast<size_t>(i)];
++            bestDistance = distance;
++        }
++    }
++    return best;
++}
++
++bool SoNaviCube::nearCompassRing(const SbVec2f& overlayPoint) const
++{
++    // Where the ring is seen (nearly) edge-on its band is too thin to hit: a few pixels around
++    // its middle line count
++    const SbVec2f point(overlayPoint[0], 1.0F - overlayPoint[1]);
++    constexpr float tolerance = 0.035F;
++    constexpr int samples = 72;
++    SbVec2f previous;
++    for (int k = 0; k <= samples; ++k) {
++        const float a = 2.0F * std::numbers::pi_v<float> * static_cast<float>(k)
++            / static_cast<float>(samples);
++        constexpr float r = COMPASS_LABEL_RADIUS;
++        const SbVec2f q
++            = projectOverlay(toOverlayCamera(SbVec3f(std::cos(a) * r, std::sin(a) * r, COMPASS_Z)));
++        if (k > 0 && distanceToSegment(point, previous, q) <= tolerance) {
++            return true;
++        }
++        previous = q;
++    }
++    return false;
++}
++
++float SoNaviCube::compassAngleDelta(const SbVec2f& from, const SbVec2f& to) const
++{
++    constexpr float pi = std::numbers::pi_v<float>;
++    const SbVec2f c = projectOverlay(toOverlayCamera(SbVec3f(0.0F, 0.0F, COMPASS_Z)));
++    // Where the world X and Y directions of the ring are seen from its center
++    constexpr float r = COMPASS_LABEL_RADIUS;
++    const SbVec2f ax = projectOverlay(toOverlayCamera(SbVec3f(r, 0.0F, COMPASS_Z))) - c;
++    const SbVec2f ay = projectOverlay(toOverlayCamera(SbVec3f(0.0F, r, COMPASS_Z))) - c;
++    const float det = ax[0] * ay[1] - ax[1] * ay[0];
++    if (std::abs(det) > 0.3F * ax.length() * ay.length()) {
++        // The angle around the center of the ring, measured on the ring: where the line of
++        // sight through the point meets the plane of the ring
++        const SbViewVolume volume = overlayViewVolume(cameraIsOrthographic.getValue());
++        const SbRotation rotation = cameraOrientation.getValue();
++        const auto toCube = [&](const SbVec3f& cameraPoint) {
++            SbVec3f q;
++            rotation.multVec(cameraPoint - SbVec3f(0.0F, 0.0F, OVERLAY_CUBE_Z), q);
++            return q / COMPASS_CUBE_SCALE;
++        };
++        const auto angleOf = [&](const SbVec2f& point) {
++            SbLine line;
++            volume.projectPointToLine(point, line);
++            const SbVec3f a = toCube(line.getPosition());
++            const SbVec3f b = toCube(line.getPosition() + line.getDirection());
++            const float dz = b[2] - a[2];
++            if (std::abs(dz) < 1e-6F) {
++                return 0.0F;
++            }
++            const SbVec3f q = a + (b - a) * ((COMPASS_Z - a[2]) / dz);
++            return std::atan2(q[1], q[0]);
++        };
++        float delta = angleOf(to) - angleOf(from);
++        if (delta > pi) {
++            delta -= 2.0F * pi;
++        }
++        else if (delta <= -pi) {
++            delta += 2.0F * pi;
++        }
++        return delta;
++    }
++    // Seen edge-on: the side of the ring nearest to the viewer follows the mouse
++    SbVec3f toViewer;
++    cameraOrientation.getValue().multVec(SbVec3f(0.0F, 0.0F, 1.0F), toViewer);
++    const float phi = std::atan2(toViewer[1], toViewer[0]);
++    const SbVec2f tangent = ax * -std::sin(phi) + ay * std::cos(phi);
++    const float length2 = tangent.dot(tangent);
++    if (length2 < 1e-10F) {
++        return 0.0F;
++    }
++    return (to - from).dot(tangent) / length2;
++}
++
+ void SoNaviCube::updateSceneGraph() const
+ {
+     if (!sceneRoot) {
+@@ -1498,9 +1963,6 @@ SoNaviCube::PickId SoNaviCube::pickAt(const SbVec2s& point) const
+     pick.apply(sceneRoot);
+ 
+     const SoPickedPointList& hits = pick.getPickedPointList();
+-    if (hits.getLength() == 0) {
+-        return PickId::None;
+-    }
+ 
+     const auto resolveHit = [&](const SoPickedPoint* hit) -> PickId {
+         if (!hit) {
+@@ -1527,6 +1989,10 @@ SoNaviCube::PickId SoNaviCube::pickAt(const SbVec2s& point) const
+             }
+         }
+ 
++        if (tail == compassRingFaces) {
++            return PickId::CompassRing;
++        }
++
+         if (tail == cubeFaces) {
+             const SoDetail* detail = hit->getDetail();
+             if (detail && detail->isOfType(SoFaceDetail::getClassTypeId())) {
+@@ -1541,25 +2007,50 @@ SoNaviCube::PickId SoNaviCube::pickAt(const SbVec2s& point) const
+         return PickId::None;
+     };
+ 
+-    // Prefer hits with face details (filled geometry) to avoid selecting edges/lines.
+-    for (int i = 0; i < hits.getLength(); ++i) {
+-        const SoPickedPoint* hit = hits[i];
+-        const SoDetail* detail = hit ? hit->getDetail() : nullptr;
+-        if (detail && detail->isOfType(SoFaceDetail::getClassTypeId())) {
+-            const PickId id = resolveHit(hit);
+-            if (id != PickId::None) {
+-                return refineByZone(id, hit->getPoint());
++    const auto rayPick = [&]() {
++        // Prefer hits with face details (filled geometry) to avoid selecting edges/lines.
++        for (int i = 0; i < hits.getLength(); ++i) {
++            const SoPickedPoint* hit = hits[i];
++            const SoDetail* detail = hit ? hit->getDetail() : nullptr;
++            if (detail && detail->isOfType(SoFaceDetail::getClassTypeId())) {
++                const PickId id = resolveHit(hit);
++                if (id != PickId::None) {
++                    return refineByZone(id, hit->getPoint());
++                }
+             }
+         }
+-    }
+ 
+-    for (int i = 0; i < hits.getLength(); ++i) {
+-        const PickId id = resolveHit(hits[i]);
+-        if (id != PickId::None) {
+-            return id;
++        for (int i = 0; i < hits.getLength(); ++i) {
++            const PickId id = resolveHit(hits[i]);
++            if (id != PickId::None) {
++                return id;
++            }
+         }
++        return PickId::None;
++    };
++    const PickId picked = rayPick();
++    const bool button = std::find(kButtonPickIds.begin(), kButtonPickIds.end(), picked)
++        != kButtonPickIds.end();
++    if (!showCompass.getValue() || button) {
++        return picked;
+     }
+ 
++    // The compass ring, in the order it is drawn: the labels in front of it over everything (but
++    // the buttons), the cube over the ring and the labels behind it
++    const PickId nearLabel = pickCompassLabel(overlayPoint, false);
++    if (nearLabel != PickId::None) {
++        return nearLabel;
++    }
++    if (picked != PickId::None && picked != PickId::CompassRing) {
++        return picked;
++    }
++    const PickId farLabel = pickCompassLabel(overlayPoint, true);
++    if (farLabel != PickId::None) {
++        return farLabel;
++    }
++    if (picked == PickId::CompassRing || nearCompassRing(overlayPoint)) {
++        return PickId::CompassRing;
++    }
+     return PickId::None;
+ }
+ 
+@@ -1576,6 +2067,9 @@ SoNaviCube::PickId SoNaviCube::refineByZone(PickId face, const SbVec3f& point) c
+     // inverse of the camera orientation and moved away from the camera
+     SbVec3f p;
+     cameraOrientation.getValue().multVec(point - SbVec3f(0.0F, 0.0F, OVERLAY_CUBE_Z), p);
++    if (showCompass.getValue()) {
++        p /= COMPASS_CUBE_SCALE;
++    }
+ 
+     const auto centroid = [this](PickId id) {
+         SbVec3f c(0.0F, 0.0F, 0.0F);
+@@ -1781,6 +2275,7 @@ void SoNaviCube::rebuildGeometry() const
+     setLabelQuad(PickId::Bottom, x, -z);
+ 
+     rebuildButtonFaces();
++    rebuildCompassGeometry();
+ 
+     for (auto& slot : oldLabelSlots) {
+         if (slot.texture) {
+@@ -1793,6 +2288,58 @@ void SoNaviCube::rebuildGeometry() const
+     sceneDirty = true;
+ }
+ 
++void SoNaviCube::rebuildCompassGeometry() const
++{
++    constexpr float pi = std::numbers::pi_v<float>;
++    const auto at = [](float radius, float angle) {
++        return SbVec3f(radius * std::cos(angle), radius * std::sin(angle), COMPASS_Z);
++    };
++    compassRingCoords.clear();
++    compassRingIndex.clear();
++    compassLineCoords.clear();
++    compassLineIndex.clear();
++
++    // The band: inner and outer points by turns
++    for (int k = 0; k < COMPASS_SEGMENTS; ++k) {
++        const float a = 2.0F * pi * static_cast<float>(k) / static_cast<float>(COMPASS_SEGMENTS);
++        compassRingCoords.push_back(at(COMPASS_INNER, a));
++        compassRingCoords.push_back(at(COMPASS_OUTER, a));
++    }
++    for (int k = 0; k < COMPASS_SEGMENTS; ++k) {
++        const int next = (k + 1) % COMPASS_SEGMENTS;
++        compassRingIndex.insert(
++            compassRingIndex.end(),
++            {2 * k, 2 * k + 1, 2 * next + 1, 2 * next, -1}
++        );
++    }
++
++    // Its two rims
++    for (const float radius : {COMPASS_INNER, COMPASS_OUTER}) {
++        const auto base = static_cast<std::int32_t>(compassLineCoords.size());
++        for (int k = 0; k < COMPASS_SEGMENTS; ++k) {
++            const float a = 2.0F * pi * static_cast<float>(k)
++                / static_cast<float>(COMPASS_SEGMENTS);
++            compassLineCoords.push_back(at(radius, a));
++            compassLineIndex.push_back(base + k);
++        }
++        compassLineIndex.push_back(base);
++        compassLineIndex.push_back(-1);
++    }
++
++    // Ticks in from the outer rim every 15 degrees, longer every 45, none where the labels are
++    for (int k = 0; k < 24; ++k) {
++        if (k % 6 == 0) {
++            continue;
++        }
++        const float a = 2.0F * pi * static_cast<float>(k) / 24.0F;
++        const float length = (k % 3 == 0) ? 0.15F : 0.08F;
++        const auto base = static_cast<std::int32_t>(compassLineCoords.size());
++        compassLineCoords.push_back(at(COMPASS_OUTER - length, a));
++        compassLineCoords.push_back(at(COMPASS_OUTER, a));
++        compassLineIndex.insert(compassLineIndex.end(), {base, base + 1, -1});
++    }
++}
++
+ void SoNaviCube::addCubeFace(const SbVec3f& x, const SbVec3f& z, CubeFaceKind kind, PickId pickId) const
+ {
+     auto& verts = faces[pickIndex(pickId)];
+diff --git a/src/Gui/Inventor/SoNaviCube.h b/src/Gui/Inventor/SoNaviCube.h
+index 85b3a0a61..17b08640a 100644
+--- a/src/Gui/Inventor/SoNaviCube.h
++++ b/src/Gui/Inventor/SoNaviCube.h
+@@ -117,7 +117,13 @@ public:
+         ArrowLeft,
+         Backside,
+         Home,
+-        ViewMenu
++        ViewMenu,
++        // The compass ring around the base of the cube and its direction labels
++        CompassRing,
++        CompassNorth,
++        CompassEast,
++        CompassSouth,
++        CompassWest
+     };
+ 
+     void setChamfer(float chamfer);
+@@ -126,6 +132,18 @@ public:
+     [[nodiscard]] PickId pickAt(const SbVec2s& point) const;
+     /// With pickZones: the edge or corner next to a point near the border of a face
+     [[nodiscard]] PickId refineByZone(PickId face, const SbVec3f& point) const;
++    /// The image of a direction label of the compass ring (0 north, 1 east, 2 south, 3 west):
++    /// white text on a clear background, tinted with the emphasis color
++    void setCompassLabelImage(
++        int index,
++        const SbVec2s& size,
++        int numComponents,
++        const unsigned char* pixels
++    );
++    /// How far the compass ring turns (radians, counterclockwise seen from above) for a drag of
++    /// the mouse from one point of the overlay viewport to another (0..1, y up): by the angle
++    /// around the center of the ring, or along the ring where it is seen edge-on
++    [[nodiscard]] float compassAngleDelta(const SbVec2f& from, const SbVec2f& to) const;
+ 
+ protected:
+     ~SoNaviCube() override;
+@@ -175,6 +193,14 @@ private:
+     void updateAxes(const RenderParams& params) const;
+     void updateButtons(const RenderParams& params) const;
+     void updateLabels(const RenderParams& params) const;
++    void updateCompass(const RenderParams& params) const;
++    void buildCompassRing(SoSeparator* cubeGroup) const;
++    void buildCompassLabels() const;
++    void rebuildCompassGeometry() const;
++    [[nodiscard]] SbVec3f toOverlayCamera(const SbVec3f& point) const;
++    [[nodiscard]] SbVec2f projectOverlay(const SbVec3f& cameraPoint) const;
++    [[nodiscard]] PickId pickCompassLabel(const SbVec2f& overlayPoint, bool far) const;
++    [[nodiscard]] bool nearCompassRing(const SbVec2f& overlayPoint) const;
+     void updateSceneGraph() const;
+     void beginOverlayPass(
+         SoGLRenderAction* action,
+@@ -192,7 +218,8 @@ private:
+     void addButtonFace(PickId pickId) const;
+ 
+ private:
+-    static constexpr size_t kPickIdCount = static_cast<size_t>(PickId::ViewMenu) + 1;
++    static constexpr size_t kPickIdCount = static_cast<size_t>(PickId::CompassWest) + 1;
++    static constexpr int kCompassLabelCount = 4;
+ 
+     static constexpr size_t pickIndex(PickId id)
+     {
+@@ -253,6 +280,31 @@ private:
+     mutable std::array<LabelNodes, kPickIdCount> labelNodes;
+     mutable std::array<ButtonNodes, kPickIdCount> buttonNodes;
+ 
++    struct CompassLabelNodes
++    {
++        SoSeparator* sep {nullptr};
++        SoDepthBuffer* depth {nullptr};
++        SoMaterial* chipMaterial {nullptr};
++        SoVertexProperty* chipVertices {nullptr};
++        SoMaterial* outlineMaterial {nullptr};
++        SoDrawStyle* outlineDrawStyle {nullptr};
++        SoVertexProperty* outlineVertices {nullptr};
++        SoMaterial* textMaterial {nullptr};
++        SoVertexProperty* textVertices {nullptr};
++    };
++    mutable SoSwitch* compassRingSwitch {nullptr};
++    mutable SoMaterial* compassRingMaterial {nullptr};
++    mutable SoMaterial* compassLineMaterial {nullptr};
++    mutable SoDrawStyle* compassLineDrawStyle {nullptr};
++    mutable SoIndexedFaceSet* compassRingFaces {nullptr};
++    mutable SoSwitch* compassLabelsSwitch {nullptr};
++    mutable std::array<CompassLabelNodes, kCompassLabelCount> compassLabelNodes;
++    std::array<::SoTexture2*, kCompassLabelCount> compassTextures {};
++    mutable std::vector<SbVec3f> compassRingCoords;
++    mutable std::vector<std::int32_t> compassRingIndex;
++    mutable std::vector<SbVec3f> compassLineCoords;
++    mutable std::vector<std::int32_t> compassLineIndex;
++
+     struct StyleState
+     {
+         int lastHiliteFaceIndex {-1};
+@@ -286,6 +338,18 @@ private:
+         float shadeBaseTr {-1.0F};
+         float shadeHiliteTr {-1.0F};
+         PickId shadeHilitePick {PickId::None};
++        // compass ring: updated again when one of these changes
++        bool compassValid {false};
++        SbRotation compassRotation;
++        bool compassOrtho {true};
++        PickId compassHilitePick {PickId::None};
++        SbColor compassBaseRgb {0.0F, 0.0F, 0.0F};
++        SbColor compassHiliteRgb {0.0F, 0.0F, 0.0F};
++        SbColor compassEmphRgb {0.0F, 0.0F, 0.0F};
++        float compassBaseTr {-1.0F};
++        float compassHiliteTr {-1.0F};
++        float compassEmphTr {-1.0F};
++        float compassBw {-1.0F};
+     };
+ 
+     mutable StyleState style;
+@@ -328,6 +392,9 @@ public:
+     /// Pick the edges and corners also in the border zones of the faces next to them, so
+     /// that they are easy to hit however small their chamfer is drawn
+     SoSFBool pickZones;
++    /// Show the compass ring around the base of the cube, with the directions north (+Y),
++    /// east (+X), south and west on it
++    SoSFBool showCompass;
+ };
+ 
+ }  // namespace Gui
+-- 
+2.43.0
+

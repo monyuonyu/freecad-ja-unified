@@ -1,0 +1,147 @@
+From c7813a5548a2b9f6ead3d5db9723452b055c659b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:35:46 +0900
+Subject: [PATCH 697/802] PartDesign: keep the holes of nested wires in
+ SubShapeBinder faces (FreeCAD#34522)
+
+Since binders of _Version 3 MakeFace uses FaceMakerBuildFace, which makes a
+face of every enclosed region, so a sketch with an outline and a hole gave
+a ring face plus a face filling the hole, and a Pad/Pocket of the binder
+ignored the hole. New binders (_Version 5) use FaceMakerBullseye, as for a
+Pad of the sketch, when all wires are closed and apart from each other, and
+keep FaceMakerBuildFace for open or touching wires. Binders of existing
+documents keep their faces. Adds a test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/ShapeBinder.cpp        | 59 ++++++++++++++++++-
+ .../PartDesignTests/TestShapeBinder.py        | 17 ++++++
+ 2 files changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/PartDesign/App/ShapeBinder.cpp b/src/Mod/PartDesign/App/ShapeBinder.cpp
+index e05778d19..d9bc41286 100644
+--- a/src/Mod/PartDesign/App/ShapeBinder.cpp
++++ b/src/Mod/PartDesign/App/ShapeBinder.cpp
+@@ -30,6 +30,9 @@
+ #include <BRepBuilderAPI_MakeEdge.hxx>
+ #include <BRepBuilderAPI_MakeFace.hxx>
+ #include <BRepBuilderAPI_MakeVertex.hxx>
++#include <BRepBndLib.hxx>
++#include <BRepExtrema_DistShapeShape.hxx>
++#include <Bnd_Box.hxx>
+ 
+ 
+ #include <memory>
+@@ -60,6 +63,37 @@ namespace PartDesign
+ extern bool getPDRefineModelParameter();
+ }
+ 
++namespace
++{
++// Whether the wires of a shape are open or touch each other, i.e. need FaceMakerBuildFace.
++// Closed wires apart from each other (e.g. an outline with holes) are nested by
++// FaceMakerBullseye, which keeps the holes open.
++bool wiresNeedBuildFace(const Part::TopoShape& shape)
++{
++    const auto wires = shape.getSubTopoShapes(TopAbs_WIRE);
++    std::vector<Bnd_Box> boxes(wires.size());
++    for (size_t i = 0; i < wires.size(); ++i) {
++        if (!wires[i].isClosed()) {
++            return true;
++        }
++        BRepBndLib::Add(wires[i].getShape(), boxes[i]);
++        boxes[i].SetGap(Precision::Confusion());
++    }
++    for (size_t i = 0; i < wires.size(); ++i) {
++        for (size_t j = i + 1; j < wires.size(); ++j) {
++            if (boxes[i].IsOut(boxes[j])) {
++                continue;
++            }
++            BRepExtrema_DistShapeShape dist(wires[i].getShape(), wires[j].getShape());
++            if (!dist.IsDone() || dist.Value() <= Precision::Confusion()) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++}  // namespace
++
+ // ============================================================================
+ 
+ PROPERTY_SOURCE(PartDesign::ShapeBinder, Part::Feature)
+@@ -481,7 +515,9 @@ void SubShapeBinder::setupObject()
+     // bound wires into faces. Older binders keep the previous face maker.
+     // Version 4 marks binders that make the face of a bound sketch on the
+     // sketch's plane, facing its normal (FreeCAD#19012).
+-    _Version.setValue(4);
++    // Version 5 marks binders that keep FaceMakerBullseye for closed wires that
++    // do not touch, so that the holes of nested wires stay open (FreeCAD#34522).
++    _Version.setValue(5);
+     checkPropertyStatus();
+ }
+ 
+@@ -976,12 +1012,31 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+                     // silently changing their generated topology on reopen.
+                     const char* faceMaker = _Version.getValue() >= 3 ? "Part::FaceMakerBuildFace"
+                                                                      : nullptr;
++                    // FaceMakerBuildFace makes a face of every enclosed region, so it also
++                    // fills the holes of nested wires. Binders created with _Version >= 5 use
++                    // it only for wires that are open or touch each other.
++                    bool bullseye = false;
++                    if (_Version.getValue() >= 5 && !wiresNeedBuildFace(result)) {
++                        try {
++                            result = result.makeElementFace(
++                                nullptr,
++                                "Part::FaceMakerBullseye",
++                                sketchPlane.get()
++                            );
++                            bullseye = true;
++                        }
++                        catch (...) {
++                            // e.g. wires not on one plane: as before
++                        }
++                    }
+                     // On the plane of a bound sketch, the face faces the sketch's normal, as
+                     // the sketch does (e.g. for Part Extrude along the normal). Without it the
+                     // face maker chose the side, which flipped once the sketch was tilted by
+                     // more than 45 degrees (FreeCAD#19012). Binders from older documents keep
+                     // their faces.
+-                    result = result.makeElementFace(nullptr, faceMaker, sketchPlane.get());
++                    if (!bullseye) {
++                        result = result.makeElementFace(nullptr, faceMaker, sketchPlane.get());
++                    }
+                 }
+                 catch (...) {
+                 }
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+index 6d785ab50..96072b9bc 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+@@ -139,6 +139,23 @@ class TestSubShapeBinder(unittest.TestCase):
+                 self.assertAlmostEqual(extrude.Dir.dot(expected), 1, 6, msg)
+                 self.assertAlmostEqual(extrude.Shape.Volume, 1000, 6, msg)
+ 
++    def testBinderFaceKeepsHoleOfNestedWires(self):
++        # https://github.com/FreeCAD/FreeCAD/issues/34522
++        # An outline with a hole: the binder's face has the hole, it did not get a
++        # second face filling it
++        sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch")
++        for w in (20, 10):
++            pts = [Base.Vector(-w, -w, 0), Base.Vector(w, -w, 0), Base.Vector(w, w, 0), Base.Vector(-w, w, 0)]
++            for i in range(4):
++                sketch.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]))
++        binder = self.Doc.addObject("PartDesign::SubShapeBinder", "Binder")
++        binder.Support = [(sketch, ("",))]
++        binder.MakeFace = True
++        self.Doc.recompute()
++        self.assertEqual(len(binder.Shape.Faces), 1)
++        self.assertAlmostEqual(binder.Shape.Area, 1200, 6)
++        self.assertAlmostEqual(abs(binder.Shape.Faces[0].normalAt(0, 0).z), 1, 6)
++
+     def testBinderKeepsPointsOfSketch(self):
+         # https://github.com/FreeCAD/FreeCAD/issues/15671
+         # A sketch of one line and points: the binder dropped the points (the
+-- 
+2.43.0
+

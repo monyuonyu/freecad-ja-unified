@@ -1,0 +1,124 @@
+From 5ff7a16482d57a826acd21fa96a00d5755a9d908 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:41:30 +0900
+Subject: [PATCH 745/802] Gui: turn away camera settings that are not one
+ camera (FreeCAD#34079)
+
+View3DInventorViewer::setCamera() gave the string from GuiDocument.xml
+to SoDB::read() as it was. Coin reads nested nodes recursively, so a
+file with deeply nested groups in its camera settings ran out of stack
+and FreeCAD crashed when the file was opened.
+
+A camera is one node with fields and no children: refuse settings that
+nest braces or brackets more than one level deep, or are longer than
+64 KiB, before Coin reads them. Also release the node read when it is
+not a camera (it leaked), and do not let unreadable settings stop the
+creation of a view. Test: GuiDocument.testNestedCameraSettingsAreRefused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Document.cpp             |  8 +++++++-
+ src/Gui/View3DInventorViewer.cpp | 32 +++++++++++++++++++++++++++-----
+ src/Mod/Test/GuiDocument.py      | 17 +++++++++++++++++
+ 3 files changed, 51 insertions(+), 6 deletions(-)
+
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 45ab34161..e766edb02 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -2491,7 +2491,13 @@ MDIView* Document::createView(const Base::Type& typeId, CreateViewMode mode)
+         view3D->resize(400, 300);
+ 
+         if (!cameraSettings.empty()) {
+-            view3D->setCamera(cameraSettings.c_str());
++            // settings from the file that cannot be read must not stop the view (#34079)
++            try {
++                view3D->setCamera(cameraSettings.c_str());
++            }
++            catch (const Base::Exception& e) {
++                Base::Console().error("{}\n", e.what());
++            }
+         }
+ 
+         // When cloning the view, don't add the view to the main window. The whole purpose of the
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 9419f076e..d498d44ae 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -4299,18 +4299,40 @@ void View3DInventorViewer::setCameraType(SoType type)
+ 
+ bool View3DInventorViewer::setCamera(const char* pCamera)
+ {
++    // The settings come from files (GuiDocument.xml) and are one camera node: fields, no
++    // children. Coin reads nested nodes recursively, and a file with thousands of nested groups
++    // here ran out of stack (#34079): turn away anything that is not the size and shape of one
++    // camera before Coin reads it.
++    const std::size_t length = std::strlen(pCamera);
++    constexpr std::size_t maxLength = 64 * 1024;
++    if (length > maxLength) {
++        throw Base::RuntimeError("Camera settings failed to read");
++    }
++    int depth = 0;
++    for (std::size_t i = 0; i < length; ++i) {
++        const char c = pCamera[i];
++        if (c == '{' || c == '[') {
++            if (++depth > 1) {
++                throw Base::RuntimeError("Camera settings failed to read");
++            }
++        }
++        else if (c == '}' || c == ']') {
++            --depth;
++        }
++    }
++
+     SoInput in;
+-    in.setBuffer(pCamera, std::strlen(pCamera));
++    in.setBuffer(pCamera, length);
+ 
+-    SoNode* Cam;
++    SoNode* Cam = nullptr;
+     SoDB::read(&in, Cam);
+ 
++    // this is to make sure to reliably delete the node, also when it is not a camera
++    CoinPtr<SoNode> camPtr {Cam};
++
+     if (!Cam || !Cam->isOfType(SoCamera::getClassTypeId())) {
+         throw Base::RuntimeError("Camera settings failed to read");
+     }
+-
+-    // this is to make sure to reliably delete the node
+-    CoinPtr<SoNode> camPtr {Cam};
+     auto* parsedCamera = static_cast<SoCamera*>(Cam);  // safe downward cast, checked above
+     return applyCameraState(*parsedCamera);
+ }
+diff --git a/src/Mod/Test/GuiDocument.py b/src/Mod/Test/GuiDocument.py
+index 645fba129..4053729ab 100644
+--- a/src/Mod/Test/GuiDocument.py
++++ b/src/Mod/Test/GuiDocument.py
+@@ -247,6 +247,23 @@ class TestGuiDocument(unittest.TestCase):
+ 
+         self.assertTrue(True)
+ 
++    def testNestedCameraSettingsAreRefused(self):
++        # camera settings from a file with thousands of nested nodes made Coin's reader run out
++        # of stack (FreeCAD#34079): they are turned away before reading
++        view = FreeCADGui.getDocument(self.doc).activeView()
++        camera = view.getCamera()
++        nested = "OrthographicCamera { " + "Separator { " * 200000 + "} " * 200000 + "}"
++        with self.assertRaises(Exception):
++            view.setCamera(nested)
++        with self.assertRaises(Exception):
++            view.setCamera("Separator { }")  # not a camera
++        view.setCamera(camera)  # a real camera still goes in
++
++        def kind(settings):
++            return settings.split("{")[0].split()[-1]
++
++        self.assertEqual(kind(view.getCamera()), kind(camera))
++
+     def testViewObjectRequiresMainThread(self):
+         obj = self.doc.addObject("App::FeaturePython", "ThreadGuard")
+ 
+-- 
+2.43.0
+

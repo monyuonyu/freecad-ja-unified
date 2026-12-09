@@ -1,0 +1,199 @@
+From d1a74cc0524fb5ebcf50ae256bda51783493f908 Mon Sep 17 00:00:00 2001
+From: Gregg Jaskiewicz <gryzman@gmail.com>
+Date: Wed, 16 Sep 2026 19:28:37 +0100
+Subject: [PATCH 593/802] Preserve seam edges during face refinement to
+ maintain closed wires
+
+---
+ src/Mod/Part/App/modelRefine.cpp       |  21 ++++-
+ tests/src/Mod/Part/App/CMakeLists.txt  |   1 +
+ tests/src/Mod/Part/App/ModelRefine.cpp | 122 +++++++++++++++++++++++++
+ 3 files changed, 142 insertions(+), 2 deletions(-)
+ create mode 100644 tests/src/Mod/Part/App/ModelRefine.cpp
+
+diff --git a/src/Mod/Part/App/modelRefine.cpp b/src/Mod/Part/App/modelRefine.cpp
+index 2c17ee18d..077552380 100644
+--- a/src/Mod/Part/App/modelRefine.cpp
++++ b/src/Mod/Part/App/modelRefine.cpp
+@@ -859,6 +859,22 @@ void collectConicEdges(const TopoDS_Shell& shell, TopTools_IndexedMapOfShape& ma
+ }
+ #endif
+ 
++// A seam is walked twice by its face's wire, with a pcurve for each pass. Fusing it
++// rebuilds only one of them, leaving the wire unable to close.
++// This is similar to collectConicEdges but for seam edges, which are always closed in their face.
++void collectSeamEdges(const TopoDS_Shell& shell, TopTools_IndexedMapOfShape& map)
++{
++    for (TopExp_Explorer fx(shell, TopAbs_FACE); fx.More(); fx.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(fx.Current());
++        for (TopExp_Explorer ex(face, TopAbs_EDGE); ex.More(); ex.Next()) {
++            const TopoDS_Edge edge = TopoDS::Edge(ex.Current());
++            if (!edge.IsNull() && BRep_Tool::IsClosed(edge, face)) {
++                map.Add(edge);
++            }
++        }
++    }
++}
++
+ FaceTypedBSpline::FaceTypedBSpline()
+     : FaceTypedBase(GeomAbs_BSplineSurface)
+ {}
+@@ -1316,12 +1332,13 @@ bool FaceUniter::process()
+         }
+ 
+         BRepLib_FuseEdges edgeFuse(workShell);
++        TopTools_IndexedMapOfShape map;
+ // TODO: change this version after occ fix. Freecad Mantis 1450
+ #if OCC_VERSION_HEX <= 0x7fffff
+-        TopTools_IndexedMapOfShape map;
+         collectConicEdges(workShell, map);
+-        edgeFuse.AvoidEdges(map);
+ #endif
++        collectSeamEdges(workShell, map);
++        edgeFuse.AvoidEdges(map);
+         TopTools_DataMapOfShapeShape affectedFaces;
+         edgeFuse.Faces(affectedFaces);
+         TopTools_DataMapIteratorOfDataMapOfShapeShape mapIt;
+diff --git a/tests/src/Mod/Part/App/CMakeLists.txt b/tests/src/Mod/Part/App/CMakeLists.txt
+index 93ec663bd..4de400680 100644
+--- a/tests/src/Mod/Part/App/CMakeLists.txt
++++ b/tests/src/Mod/Part/App/CMakeLists.txt
+@@ -20,6 +20,7 @@ add_executable(Part_tests_run
+         FuzzyBoolean.cpp
+         Geometry.cpp
+         LinkArrayPolar.cpp
++        ModelRefine.cpp
+         PartFeature.cpp
+         PartFeatures.cpp
+         PartTestHelpers.cpp
+diff --git a/tests/src/Mod/Part/App/ModelRefine.cpp b/tests/src/Mod/Part/App/ModelRefine.cpp
+new file mode 100644
+index 000000000..f921a560a
+--- /dev/null
++++ b/tests/src/Mod/Part/App/ModelRefine.cpp
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <gtest/gtest.h>
++
++#include <BRepAlgoAPI_BuilderAlgo.hxx>
++#include <BRepAlgoAPI_Fuse.hxx>
++#include <BRepBuilderAPI_MakeVertex.hxx>
++#include <BRepCheck_Analyzer.hxx>
++#include <BRepGProp.hxx>
++#include <BRepPrimAPI_MakeBox.hxx>
++#include <BRepPrimAPI_MakeCylinder.hxx>
++#include <GProp_GProps.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <gp_Pnt.hxx>
++
++#include <Mod/Part/App/modelRefine.h>
++
++namespace
++{
++
++double volumeOf(const TopoDS_Shape& shape)
++{
++    GProp_GProps props;
++    BRepGProp::VolumeProperties(shape, props);
++    return props.Mass();
++}
++
++TopoDS_Shape refine(const TopoDS_Shape& shape)
++{
++    Part::BRepBuilderAPI_RefineModel mkRefine(shape);
++    return mkRefine.Shape();
++}
++
++/// A cylinder fused with a box flush to its top, so refine has a coplanar pair to merge.
++///
++/// Without a merge FaceUniter::process returns before it ever reaches BRepLib_FuseEdges,
++/// and nothing below can happen.
++TopoDS_Shape cylinderWithCoplanarBox()
++{
++    const TopoDS_Shape cylinder = BRepPrimAPI_MakeCylinder(5.0, 10.0).Shape();
++    const TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(-3.0, 3.0, 6.0), 6.0, 5.0, 4.0).Shape();
++    return BRepAlgoAPI_Fuse(cylinder, box).Shape();
++}
++
++/// <shape> with <point> imprinted onto it, splitting whichever edge it lands on.
++TopoDS_Shape imprintVertex(const TopoDS_Shape& shape, const gp_Pnt& point)
++{
++    TopTools_ListOfShape arguments;
++    arguments.Append(shape);
++    arguments.Append(BRepBuilderAPI_MakeVertex(point).Shape());
++
++    BRepAlgoAPI_BuilderAlgo builder;
++    builder.SetArguments(arguments);
++    builder.SetNonDestructive(Standard_True);
++    builder.Build();
++
++    for (TopExp_Explorer xp(builder.Shape(), TopAbs_SOLID); xp.More(); xp.Next()) {
++        return xp.Current();
++    }
++    return {};
++}
++
++}  // namespace
++
++class ModelRefineTest: public ::testing::Test
++{
++protected:
++    /// The cylinder's seam runs up +X at y = 0, so this point lands on it two thirds up.
++    /// The vertex subdivides the seam while belonging to nothing else - 2 edges, 1 face.
++    static constexpr double seamX = 5.0;
++    static constexpr double seamZ = 6.0;
++};
++
++TEST_F(ModelRefineTest, testRefineKeepsASolidValidWhenAVertexSplitsASeam)
++{
++    // Arrange
++    const TopoDS_Shape solid = imprintVertex(cylinderWithCoplanarBox(), gp_Pnt(seamX, 0.0, seamZ));
++    ASSERT_FALSE(solid.IsNull());
++    ASSERT_TRUE(BRepCheck_Analyzer(solid).IsValid());
++
++    // Act
++    const TopoDS_Shape refined = refine(solid);
++
++    // Assert - BRepLib_FuseEdges rejoins the two seam halves into one edge, but the face
++    // walks its seam twice and needs a pcurve for each pass
++    EXPECT_TRUE(BRepCheck_Analyzer(refined).IsValid());
++}
++
++TEST_F(ModelRefineTest, testRefinePreservesVolumeWhenAVertexSplitsASeam)
++{
++    // Refine only merges faces lying on the same surface, so volume is an invariant.
++    const TopoDS_Shape solid = imprintVertex(cylinderWithCoplanarBox(), gp_Pnt(seamX, 0.0, seamZ));
++    ASSERT_FALSE(solid.IsNull());
++
++    EXPECT_NEAR(volumeOf(refine(solid)), volumeOf(solid), 1e-6);
++}
++
++TEST_F(ModelRefineTest, testRefineLeavesNoEmptyFaceWhenAVertexSplitsASeam)
++{
++    const TopoDS_Shape solid = imprintVertex(cylinderWithCoplanarBox(), gp_Pnt(seamX, 0.0, seamZ));
++    ASSERT_FALSE(solid.IsNull());
++
++    for (TopExp_Explorer xp(refine(solid), TopAbs_FACE); xp.More(); xp.Next()) {
++        GProp_GProps props;
++        BRepGProp::SurfaceProperties(xp.Current(), props);
++        EXPECT_GT(props.Mass(), 0.0);
++    }
++}
++
++TEST_F(ModelRefineTest, testRefineIsUnharmedByAVertexOffTheSeam)
++{
++    // The control: same construction, same imprint, only the angle differs. It is what
++    // makes the tests above point at the seam rather than at imprinting in general.
++    const TopoDS_Shape solid = imprintVertex(cylinderWithCoplanarBox(), gp_Pnt(0.0, seamX, seamZ));
++    ASSERT_FALSE(solid.IsNull());
++
++    const TopoDS_Shape refined = refine(solid);
++
++    EXPECT_TRUE(BRepCheck_Analyzer(refined).IsValid());
++    EXPECT_NEAR(volumeOf(refined), volumeOf(solid), 1e-6);
++}
+-- 
+2.43.0
+

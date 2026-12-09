@@ -1,0 +1,169 @@
+From 4481c18ece6fae225537d7a78eeba1203fdd0f84 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 9 Dec 2026 13:31:41 +0900
+Subject: [PATCH 740/802] Import: say so when nothing with a shape is exported
+ (FreeCAD#32184)
+
+Exporting objects without a shape (an opened VRML file is an
+App::VRMLObject) to STEP, IGES or glTF left the XCAF document empty;
+the writer then wrote no file and no error was raised, only a "has null
+shape" log line.
+
+After the objects are transferred, check that the document holds any
+geometry (Tools::hasShapes) and raise an error otherwise, in Import.export
+and ImportGui.export. Test: TestCliExport.NoShapeTest.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/AppImportPy.cpp    |  9 +++++++
+ src/Mod/Import/App/Tools.cpp          | 18 +++++++++++++
+ src/Mod/Import/App/Tools.h            |  4 +++
+ src/Mod/Import/Gui/AppImportGuiPy.cpp |  9 +++++++
+ src/Mod/Unified/TestCliExport.py      | 37 +++++++++++++++++++++++++++
+ 5 files changed, 77 insertions(+)
+
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index 9d768e527..5499bef76 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -424,6 +424,15 @@ private:
+                 ocaf.setPartColorsMap(partColor);
+                 ocaf.exportObjects(objs);
+             }
++            // a VRML object, a mesh: nothing to write, and the writers wrote no file without
++            // saying so (#32184)
++            if (!Import::Tools::hasShapes(hDoc)) {
++                hApp->Close(hDoc);
++                throw Base::RuntimeError(
++                    "None of the objects to export has a shape: nothing was written to "
++                    + Utf8Name
++                );
++            }
+ 
+             Base::FileInfo file(Utf8Name.c_str());
+             if (file.hasExtension({"stp", "step"})) {
+diff --git a/src/Mod/Import/App/Tools.cpp b/src/Mod/Import/App/Tools.cpp
+index 1a99d1dc6..e73c08cc0 100644
+--- a/src/Mod/Import/App/Tools.cpp
++++ b/src/Mod/Import/App/Tools.cpp
+@@ -26,6 +26,9 @@
+ #include <TDataStd_Name.hxx>
+ #include <TDF_ChildIterator.hxx>
+ #include <TDF_Tool.hxx>
++#include <TDF_LabelSequence.hxx>
++#include <TopExp_Explorer.hxx>
++#include <XCAFDoc_DocumentTool.hxx>
+ 
+ 
+ #include <boost/algorithm/string.hpp>
+@@ -145,3 +148,18 @@ void Tools::dumpLabels(
+         dumpLabels(it.Value(), aShapeTool, aColorTool, depth + 1);
+     }
+ }
++
++bool Tools::hasShapes(const Handle(TDocStd_Document) & hDoc)
++{
++    Handle(XCAFDoc_ShapeTool) shapeTool = XCAFDoc_DocumentTool::ShapeTool(hDoc->Main());
++    TDF_LabelSequence roots;
++    shapeTool->GetFreeShapes(roots);
++    for (Standard_Integer i = 1; i <= roots.Length(); ++i) {
++        TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(roots.Value(i));
++        // an object without a shape leaves nothing, or an empty compound for the assembly
++        if (!shape.IsNull() && TopExp_Explorer(shape, TopAbs_VERTEX).More()) {
++            return true;
++        }
++    }
++    return false;
++}
+diff --git a/src/Mod/Import/App/Tools.h b/src/Mod/Import/App/Tools.h
+index 37d6b008c..fed54ce14 100644
+--- a/src/Mod/Import/App/Tools.h
++++ b/src/Mod/Import/App/Tools.h
+@@ -27,6 +27,7 @@
+ #include <limits>
+ 
+ #include <Quantity_ColorRGBA.hxx>
++#include <TDocStd_Document.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <XCAFDoc_ColorTool.hxx>
+ #include <XCAFDoc_ShapeTool.hxx>
+@@ -79,6 +80,9 @@ struct Tools
+         Handle(XCAFDoc_ColorTool) aColorTool,
+         int depth = 0
+     );
++
++    /// True if a document made for export holds any geometry (a vertex at least)
++    static bool hasShapes(const Handle(TDocStd_Document) & hDoc);
+ };
+ 
+ }  // namespace Import
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index c760bef71..1fea83f14 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -587,6 +587,15 @@ private:
+                 ExportOCAFGui ocaf(hDoc, keepExplicitPlacement);
+                 ocaf.exportObjects(objs);
+             }
++            // a VRML object, a mesh: nothing to write, and the writers wrote no file without
++            // saying so (#32184)
++            if (!Import::Tools::hasShapes(hDoc)) {
++                hApp->Close(hDoc);
++                throw Base::RuntimeError(
++                    "None of the objects to export has a shape: nothing was written to "
++                    + Utf8Name
++                );
++            }
+ 
+             Base::FileInfo file(Utf8Name.c_str());
+             if (file.hasExtension({"stp", "step"})) {
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index b8f31bb2c..6e50b1ef3 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -768,5 +768,42 @@ class DxfPointTest(unittest.TestCase):
+         self.assertEqual(self.points(out), [(1.0, 2.0)])
+ 
+ 
++class NoShapeTest(unittest.TestCase):
++    """Objects without a shape (an opened VRML file) exported to STEP: no file and not a word
++    (FreeCAD#32184)"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.doc = App.newDocument("CliExportNoShape")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp)
++
++    def test_vrml_objects_to_step(self):
++        import Import
++
++        wrl = os.path.join(self.tmp, "box.wrl")
++        with open(wrl, "w") as f:
++            f.write("#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }\n")
++        objs = []
++        for name in ("One", "Two"):
++            obj = self.doc.addObject("App::VRMLObject", name)
++            obj.VrmlFile = wrl
++            objs.append(obj)
++        self.doc.recompute()
++        for given in (objs[:1], objs):
++            out = os.path.join(self.tmp, "out%d.step" % len(given))
++            with self.assertRaises(Exception) as cm:
++                Import.export(given, out)
++            self.assertIn("has a shape", str(cm.exception))
++            self.assertFalse(os.path.exists(out))
++        box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        out = os.path.join(self.tmp, "box.step")
++        Import.export([objs[0], box], out)  # one with a shape is enough
++        self.assertTrue(os.path.exists(out))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+
