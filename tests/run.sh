@@ -122,6 +122,10 @@ check "--render は無いフォルダを作る（--export-web と同じ）" 0 "W
 check "DWG に書くものが無ければ 1"               1 "nothing to write" "Traceback" -- "$CMD" sheet.FCStd -o empty.dwg
 [ -e empty.dwg ] && ng "書くものが無い DWG は作らない" "empty.dwg がある" || ok "書くものが無い DWG は作らない"
 check "3D の DWG は上から見た平面図と言う"        0 "seen from the top" "Converting:" -- "$CMD" ov.FCStd -o plan.dwg
+# Jw_cad に書く（0.10.4、jww-tools の dxf2jww を同梱）: ファイルの頭が JwwData.、用紙と縮尺の指定が届く
+check "-o x.jww で Jw_cad の図面を書く"           0 "dxf2jww:" "Traceback" -- "$CMD" ov.FCStd -o plan.jww --jww-paper A4 --jww-scale 1/2
+[ "$(head -c 8 plan.jww 2>/dev/null)" = "JwwData." ] && ok "書いた .jww の頭が JwwData." || ng "書いた .jww の頭が JwwData." "$(head -c 8 plan.jww 2>/dev/null | od -c | head -1)"
+check "書いた .jww を読み直せる"                   0 - "Traceback" -- "$CMD" plan.jww -o back.dxf
 check "--help に終了コードの表"                   0 "10  --check-update" - -- "$CMD" --help
 # 試用レポート（2026-12）の 3 回目（P1〜P9）: 旧記法の --sweep・--size・フォルダ・読めない一覧・検査の組み合わせ・上書き
 check "--sweep z:0:360 は JSON のファイルが要ると言う" 1 "--sweep takes a motion JSON file" "No such file" -- "$CMD" ov.FCStd --sweep z:0:360

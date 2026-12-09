@@ -6,12 +6,15 @@
 set -euo pipefail
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 TARGET=${2:-linux}
-VERSION=v0.1.2
-COMMIT=ab81c2c3b151250fd4e1ce240931724da5eff0de
+# the branch jww-write: the Jw_cad writer (dxf2jww) before its release (0.2.0)
+VERSION=jww-write
+COMMIT=cdb77b55fc18b3af8ee40f2b58be0e87be99ee29
 URL=https://github.com/monyuonyu/jww-tools.git
 
 WORK=$(mktemp -d)
-git -c advice.detachedHead=false clone -q --depth 1 --branch "$VERSION" "$URL" "$WORK/src"
+git init -q "$WORK/src"
+git -C "$WORK/src" fetch -q --depth 1 "$URL" "$COMMIT"
+git -c advice.detachedHead=false -C "$WORK/src" checkout -q FETCH_HEAD
 got=$(git -C "$WORK/src" rev-parse HEAD)
 [ "$got" = "$COMMIT" ] || { echo "jww-tools $VERSION is $got, expected $COMMIT"; exit 1; }
 args=(-DJWW_STATIC=ON -DCMAKE_BUILD_TYPE=Release)
@@ -28,15 +31,18 @@ EOF
 fi
 cmake -S "$WORK/src" -B "$WORK/build" "${args[@]}" > "$WORK/cmake.log" || { tail -30 "$WORK/cmake.log"; exit 1; }
 cmake --build "$WORK/build" -j"$(nproc)" > "$WORK/build.log" || { tail -30 "$WORK/build.log"; exit 1; }
-cp "$WORK/build/jww2dxf$exe" "$OUT/"
+cp "$WORK/build/jww2dxf$exe" "$WORK/build/dxf2jww$exe" "$OUT/"
 if [ "$TARGET" = win64 ]; then
-  x86_64-w64-mingw32-strip "$OUT/jww2dxf.exe"
-  # Windows に必ずある DLL だけに頼ること
-  bad=$(x86_64-w64-mingw32-objdump -p "$OUT/jww2dxf.exe" | awk '/DLL Name/ {print $3}' | grep -viE '^(kernel32|msvcrt|shell32)\.dll$' || true)
-  [ -z "$bad" ] || { echo "jww2dxf.exe needs DLLs: $bad"; exit 1; }
+  for x in jww2dxf dxf2jww; do
+    x86_64-w64-mingw32-strip "$OUT/$x.exe"
+    # Windows に必ずある DLL だけに頼ること
+    bad=$(x86_64-w64-mingw32-objdump -p "$OUT/$x.exe" | awk '/DLL Name/ {print $3}' | grep -viE '^(kernel32|msvcrt|shell32)\.dll$' || true)
+    [ -z "$bad" ] || { echo "$x.exe needs DLLs: $bad"; exit 1; }
+  done
 else
-  strip "$OUT/jww2dxf"
+  strip "$OUT/jww2dxf" "$OUT/dxf2jww"
   (cd "$WORK/build" && ctest --output-on-failure > /dev/null)
   "$OUT/jww2dxf" --version
+  "$OUT/dxf2jww" --version
 fi
 rm -rf "$WORK"

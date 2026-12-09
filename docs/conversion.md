@@ -25,6 +25,18 @@
 - メッシュを STEP・IGES・BREP にすると、三角形を平らな面にした立体になります（曲面には戻りません）。
 - 3D の立体が入った DWG・DXF・Jw_cad を STEP・IGES・BREP にすると、立体だけを書きます。線や面も入れるなら `--with-2d`。
 
+### Jw_cad（.jww）に書く
+
+`-o x.jww` は、DWG と同じ平面図（画層はグループごと、色は物の色）を DXF にしてから、jww-tools の
+`dxf2jww` で Jw_cad の図面（データの版 700、Jw_cad 7 以降で開ける）にします。
+
+- 画層は Jw_cad の 16 グループ × 16 レイヤに順に入れ、名前は残します。色はいちばん近い線色に、日本語の文字もそのまま
+- 用紙は `--jww-paper`（A0〜A4・2A〜5A、既定 A3）、縮尺は `--jww-scale 1/50`（既定は用紙に収まるいちばん小さい普通の縮尺）。
+  図は用紙の真ん中に置きます（設定 Mod/Draft/JWWExportFit を false にすると DXF の原点が用紙の左下）
+- `.jws` に書くと図形（部品の記号）になります
+- 試験は、公開されている Jw_cad の図面 1,167 本で「読んで書き戻すと 1 バイトも違わない」こと、DXF からの変換で
+  図形の 99.8% が同じ場所に戻ることで確かめています。Jw_cad 本体で開いての確認は、これからです
+
 ### DWG の平面図
 
 `-o x.dwg` は、3D モデルからでも**上から見た平面図**（mm）を書きます。3D のまま渡すなら `.step` にしてください。
@@ -71,6 +83,8 @@ FreeCADCmd scan.stl -o scan.step            # 平らな面の立体になる
 # 図面
 FreeCADCmd model.FCStd -o plan.dwg          # 上から見た平面図
 FreeCADCmd drawing.jww -o drawing.dwg       # Jw_cad を DWG に
+FreeCADCmd plan.dwg -o plan.jww              # DWG を Jw_cad に
+FreeCADCmd model.FCStd -o plan.jww --jww-paper A3 --jww-scale 1/50
 FreeCADCmd model.dwg -o model.step          # DWG の 3D の立体だけ
 FreeCADCmd model.dwg -o model.step --with-2d
 FreeCADCmd model.FCStd -o model.pdf         # 図面が無ければ 3 面図を作る
@@ -99,7 +113,7 @@ FreeCADCmd model.FCStd --export-mjcf robot.xml
 - ほかの書き出しは `Wrote out/model.html`、`Wrote 1 plates to cut (plates.json)`、
   `Wrote robot.xml: 3 bodies, 0 joints` のように書いたファイルを出します。
 - 失敗は標準エラーに 1 行で、終了コード 1 です:
-  - `File format not supported: x.jww`（書けない形式）
+  - `File format not supported: x.xyz`（書けない形式）
   - `Export failed: x.stl: it was written without triangles: ...; the file was removed`
     （書けたが中身が空・形が無い・立体が消えた。ファイルは消します）
   - `--export-drawings: No drawing page in model.FCStd`（図面のページが無い）
