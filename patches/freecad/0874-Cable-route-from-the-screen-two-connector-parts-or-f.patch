@@ -1,0 +1,534 @@
+From 2bfe8b7b186696e6a88a055e71c7002d99f3178b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 03:34:24 +0900
+Subject: [PATCH 874/877] Cable route from the screen: two connector parts or
+ faces picked, the route found and added, a cable file from the panel
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/ProgramHelp.cpp                       |   2 +
+ src/Mod/Unified/CMakeLists.txt                |   3 +
+ src/Mod/Unified/CableRouteGui.py              | 242 ++++++++++++++++++
+ src/Mod/Unified/CommandAliases.py             |   3 +
+ src/Mod/Unified/ContextRules.py               |   2 +
+ .../Gui/Resources/translations/Unified_ja.ts  |  99 +++++++
+ src/Mod/Unified/Gui/Workbench.cpp             |   1 +
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/TestGuiScript.py              |  32 +++
+ src/Mod/Unified/cable-route.md                |   8 +
+ 10 files changed, 394 insertions(+)
+ create mode 100644 src/Mod/Unified/CableRouteGui.py
+
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index fd400d8fc..9b0644719 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -671,6 +671,7 @@ const Topic topicList[] = {
+     An end: part (label or name, * and ?), point (in the part's coordinates; default the middle of the face on the direction's side), direction (the way the wire leaves; default the side with the most room), plug [width, height, length] (default the connector's size), pull (mm). Without a part: {"point": [x, y, z], "direction": "+Z"}. Defaults: min_bend_radius 5 x diameter, clearance 1 mm, service_loop 10 %, pull 20 mm, max_cells (grid size at most) 400000
+   No route: where it is closed or too narrow, and the parts there.
+   Exit status 1 when there is no route, a cable cuts into a part or a plug is blocked (a bend radius not met is a warning).
++  On the screen: pick two connector parts (or the face of each where the wire leaves), then "Cable Route" on the Check toolbar or the bar beside the picks; a cable file can be routed from its panel too.
+     @P@ model.FCStd --cables cables.json -o wired.FCStd --report route.json --design-check
+   More in cable-route.md (Help > How to use freecad-plus).
+ )~",
+@@ -683,6 +684,7 @@ const Topic topicList[] = {
+     端: part（ラベルか名前、* ? 可）、point（部品の座標。既定は direction 側の面の中央）、direction（線が出る向き。既定はいちばん空いている側）、plug [幅, 高さ, 長さ]（既定はコネクタの大きさ）、pull（mm）。部品の無い端は {"point": [x, y, z], "direction": "+Z"}。min_bend_radius の既定は太さの 5 倍、clearance 1 mm、service_loop（余長 %）10、pull 20 mm、max_cells（格子の数の上限）400000
+   経路が無ければ、閉じている所・狭い所と、そこを塞いでいる部品を出します。
+   終了コード: 経路が無い・部品に食い込む・抜き差しが当たる、のどれかで 1（曲げ半径が足りないのは警告）。
++  画面では: コネクタの部品を 2 つ（または線が出る面をそれぞれ）選び、「検査」のツールバーか選んだ物の横のバーの「配線の通り道」。パネルから配線のファイルも通せます。
+     @P@ model.FCStd --cables cables.json -o wired.FCStd --report route.json --design-check
+   詳しくは cable-route.md（ヘルプ › freecad-plus の使い方）。
+ )~"},
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 762093f28..0f8cb21e8 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -119,6 +119,9 @@ list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly
+ # Cable routing (配線の経路, --cables): a route around the parts, its length and bend radii, the
+ # cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
+ list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
++if(BUILD_GUI)
++    list(APPEND Unified_Scripts CableRouteGui.py)
++endif(BUILD_GUI)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+ list(APPEND Unified_Scripts RenderFrames.py)
+ if(BUILD_GUI)
+diff --git a/src/Mod/Unified/CableRouteGui.py b/src/Mod/Unified/CableRouteGui.py
+new file mode 100644
+index 000000000..df7acb807
+--- /dev/null
++++ b/src/Mod/Unified/CableRouteGui.py
+@@ -0,0 +1,242 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Cable routing from the screen (配線の通り道): pick the two connector parts (or a face on each,
++which gives the point and the way the wire leaves), give the wire's thickness, and the route is
++found around the parts (CableRoute.route), added to the model as a tube in 「配線」 and told in
++words: its length, the bend radius it got, the room to plug and unplug. A cable file (as
++--cables) can be routed from the panel too.
++"""
++
++import json
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import CableRoute
++
++translate = App.Qt.translate
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def _placement(obj):
++    return obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else obj.Placement
++
++
++def end_spec(sel):
++    """The spec of one end from a selection item (Gui.Selection.getSelectionEx): the part, and when
++    a flat face of it is picked, the face's centre and outward normal in the part's coordinates"""
++    obj = sel.Object
++    spec = {"part": obj.Name}
++    for name, sub in zip(sel.SubElementNames, sel.SubObjects):
++        if not name.startswith("Face") or sub is None:
++            continue
++        try:
++            u0, u1, v0, v1 = sub.ParameterRange
++            n = sub.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
++            c = sub.CenterOfMass
++        except Exception:
++            continue
++        inv = _placement(obj).inverse()
++        p = inv.multVec(c)
++        d = inv.Rotation.multVec(n)
++        spec["point"] = [round(p.x, 4), round(p.y, 4), round(p.z, 4)]
++        spec["direction"] = [round(d.x, 6), round(d.y, 6), round(d.z, 6)]
++        spec["face"] = name
++        break
++    return spec
++
++
++def picked_ends():
++    """The two ends picked (two parts, or faces on two parts), or None"""
++    sel = [s for s in Gui.Selection.getSelectionEx() if getattr(s.Object, "Shape", None) is not None]
++    if len(sel) != 2 or sel[0].Object == sel[1].Object:
++        return None
++    return [end_spec(s) for s in sel]
++
++
++def next_name(doc):
++    used = {getattr(o, "CableName", None) for o in doc.Objects}
++    k = 1
++    while "W%d" % k in used:
++        k += 1
++    return "W%d" % k
++
++
++class CablePanel:
++    def __init__(self, doc, ends=None):
++        self.doc = doc
++        self.ends = ends
++        self.spec_file = None
++        self.result = None
++        self.form = QtWidgets.QWidget()
++        self.form.setWindowTitle(translate("Unified_CableRoute", "Cable Route"))
++        lay = QtWidgets.QVBoxLayout(self.form)
++        self.intro = QtWidgets.QLabel()
++        self.intro.setWordWrap(True)
++        lay.addWidget(self.intro)
++        grid = QtWidgets.QFormLayout()
++
++        def number(value, low, high, suffix, decimals=1):
++            box = QtWidgets.QDoubleSpinBox()
++            box.setRange(low, high)
++            box.setDecimals(decimals)
++            box.setValue(value)
++            box.setSuffix(suffix)
++            return box
++
++        self.name = QtWidgets.QLineEdit(next_name(doc))
++        self.diameter = number(3.0, 0.1, 100, " mm")
++        self.bend = number(0.0, 0.0, 1000, " mm")
++        self.bend.setSpecialValueText(translate("Unified_CableRoute", "5 × thickness"))
++        self.clearance = number(CableRoute.DEFAULTS["clearance"], 0.0, 50, " mm")
++        self.loop = number(CableRoute.DEFAULTS["service_loop"], 0.0, 200, " %", 0)
++        grid.addRow(translate("Unified_CableRoute", "Name"), self.name)
++        grid.addRow(translate("Unified_CableRoute", "Thickness"), self.diameter)
++        grid.addRow(translate("Unified_CableRoute", "Smallest bend radius"), self.bend)
++        grid.addRow(translate("Unified_CableRoute", "Gap to the parts"), self.clearance)
++        grid.addRow(translate("Unified_CableRoute", "Extra length"), self.loop)
++        lay.addLayout(grid)
++        row = QtWidgets.QHBoxLayout()
++        self.run_btn = QtWidgets.QPushButton(translate("Unified_CableRoute", "Find the route"))
++        self.run_btn.clicked.connect(self.run)
++        row.addWidget(self.run_btn)
++        self.file_btn = QtWidgets.QPushButton(translate("Unified_CableRoute", "From a cable file…"))
++        self.file_btn.clicked.connect(self.pick_file)
++        row.addWidget(self.file_btn)
++        lay.addLayout(row)
++        self.status = QtWidgets.QLabel("")
++        self.status.setWordWrap(True)
++        lay.addWidget(self.status)
++        self.tree = QtWidgets.QTreeWidget()
++        self.tree.setHeaderLabels([translate("Unified_CableRoute", "Cable"), translate("Unified_CableRoute", "Length"),
++                                   translate("Unified_CableRoute", "Notes")])  # fmt: skip
++        self.tree.setRootIsDecorated(False)
++        self.tree.itemClicked.connect(self.show_cable)
++        lay.addWidget(self.tree, 1)
++        self.text = QtWidgets.QPlainTextEdit()
++        self.text.setReadOnly(True)
++        self.text.setMaximumHeight(160)
++        lay.addWidget(self.text)
++        self.update_intro()
++
++    def update_intro(self):
++        if self.spec_file:
++            self.intro.setText(translate("Unified_CableRoute", "The cables of the file “{}”.").format(self.spec_file))
++        elif self.ends:
++            def words(e):
++                obj = self.doc.getObject(e["part"])
++                label = obj.Label if obj is not None else e["part"]
++                if e.get("face"):
++                    return translate("Unified_CableRoute", "{0} (from the face picked)").format(label)
++                return translate("Unified_CableRoute", "{0} (the side with the most room)").format(label)
++
++            self.intro.setText(translate("Unified_CableRoute", "A cable from {0} to {1}, around the parts.").format(
++                words(self.ends[0]), words(self.ends[1])))
++        else:
++            self.intro.setText(translate(
++                "Unified_CableRoute",
++                "Pick two connector parts (or a face on each, where the wire leaves) and open this "
++                "again, or route the cables of a file."))  # fmt: skip
++        for w in (self.name, self.diameter, self.bend, self.clearance, self.loop):
++            w.setEnabled(not self.spec_file)
++        self.run_btn.setEnabled(bool(self.ends or self.spec_file))
++
++    def spec(self):
++        if self.spec_file:
++            return CableRoute.load_spec(self.spec_file)
++        c = {"name": self.name.text().strip() or next_name(self.doc),
++             "from": {k: v for k, v in self.ends[0].items() if k != "face"},
++             "to": {k: v for k, v in self.ends[1].items() if k != "face"},
++             "diameter": self.diameter.value()}  # fmt: skip
++        if self.bend.value() > 0:
++            c["min_bend_radius"] = self.bend.value()
++        return {"clearance": self.clearance.value(), "service_loop": self.loop.value(), "cables": [c]}
++
++    def pick_file(self):
++        path, _f = QtWidgets.QFileDialog.getOpenFileName(
++            self.form, translate("Unified_CableRoute", "Cable file"), "",
++            translate("Unified_CableRoute", "Cable files (*.json *.yaml *.yml)"))  # fmt: skip
++        if path:
++            self.spec_file = path
++            self.update_intro()
++
++    def run(self):
++        try:
++            spec = self.spec()
++        except Exception as e:
++            self.status.setText(str(e))
++            return
++        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++
++        def progress(text):
++            self.status.setText(text)
++            QtWidgets.QApplication.processEvents()
++
++        self.doc.openTransaction(translate("Unified_CableRoute", "Cable route"))
++        try:
++            self.result = CableRoute.route(self.doc, spec, progress=progress)
++        except Exception as e:
++            self.doc.abortTransaction()
++            self.status.setText(str(e))
++            return
++        finally:
++            QtWidgets.QApplication.restoreOverrideCursor()
++        self.doc.commitTransaction()
++        self.fill()
++
++    def fill(self):
++        rep = self.result.report
++        self.tree.clear()
++        for c in rep["cables"]:
++            notes = [i["message"] for i in c["issues"] if i["severity"] != CableRoute.INFO]
++            if c.get("found"):
++                length = "%.1f mm" % c["length_with_loop"]
++            else:
++                length = "—"
++                notes.insert(0, translate("Unified_CableRoute", "No route found"))
++            item = QtWidgets.QTreeWidgetItem([c["name"], length, "；".join(notes) or "OK"])
++            item.setData(0, QtCore.Qt.UserRole, c.get("object") or "")
++            self.tree.addTopLevelItem(item)
++        s = rep["summary"]
++        self.status.setText(translate("Unified_CableRoute", "{0} of {1} routed, errors {2}, warnings {3}").format(
++            s["routed"], s["cables"], s["errors"], s["warnings"]))
++        self.text.setPlainText(CableRoute.summary_text(rep))
++
++    def show_cable(self, item, _col=0):
++        label = item.data(0, QtCore.Qt.UserRole)
++        objs = self.doc.getObjectsByLabel(label) if label else []
++        Gui.Selection.clearSelection()
++        for o in objs:
++            Gui.Selection.addSelection(o)
++
++    def getStandardButtons(self):
++        return QtWidgets.QDialogButtonBox.Close
++
++    def reject(self):
++        Gui.Control.closeDialog()
++        return True
++
++
++class CableRouteCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "Part_Sweep",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_CableRoute", "Cable Route"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_CableRoute",
++                "A cable between the two picked connector parts (or faces), routed around the parts: "
++                "its length, bend radius and the room to plug it; added to the model in 「配線」",
++            ),
++        }
++
++    def IsActive(self):
++        return App.ActiveDocument is not None and not Gui.Control.activeDialog()
++
++    def Activated(self):
++        Gui.Control.showDialog(CablePanel(App.ActiveDocument, picked_ends()))
++
++
++Gui.addCommand("Unified_CableRoute", CableRouteCommand())
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 1b6eb44e9..53f163910 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -107,6 +107,9 @@ ALIASES = {
+     "Unified_PlaceFastener": ["ねじを置く", "ボルトを置く", "ねじ止め", "ねじで留める", "ボルトで留める", "締結",
+                               "キリ穴とタップ穴", "キリ穴", "タップ穴", "ボルトとナット", "Place fastener",
+                               "Fasten", "Bolt"],
++    # 配線の通り道 (CableRouteGui.py)
++    "Unified_CableRoute": ["配線", "配線の通り道", "配線の経路", "ケーブル", "ケーブルの長さ", "ハーネス", "線を通す",
++                           "Cable", "Cable route", "Wiring", "Harness"],
+     "Unified_InsertScrew": ["ねじを入れる", "ボルトを入れる", "穴にねじ", "ねじ", "ボルト", "Insert screw", "Fastener"],
+     "Unified_PlaceProfile": ["アルミフレーム", "フレーム", "アルミ押出材", "押出材", "押し出し材", "Tスロット", "T溝",
+                              "20角", "30角", "40角", "Aluminium profile", "Aluminum extrusion", "Extrusion", "T-slot"],
+diff --git a/src/Mod/Unified/ContextRules.py b/src/Mod/Unified/ContextRules.py
+index 3001a54d8..4a191874e 100644
+--- a/src/Mod/Unified/ContextRules.py
++++ b/src/Mod/Unified/ContextRules.py
+@@ -146,6 +146,8 @@ RULES = {
+         A("Unified_Align", T("Line up")),
+         # the first moved the shortest way until it touches the second (MatePlaceGui.py)
+         A("Unified_SnapContact", T("Move until touching")),
++        # a cable from one connector to the other, around the parts (CableRouteGui.py)
++        A("Unified_CableRoute", T("Cable")),
+         A("Part_Fuse", T("Join")),
+         A("Part_Cut", T("Subtract")),
+         A("Part_Common", T("Overlap")),
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 6d932db53..219c53ab2 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1783,6 +1783,10 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+ </context>
+ <context>
+     <name>ContextRules</name>
++    <message>
++        <source>Cable</source>
++        <translation>配線</translation>
++    </message>
+     <message>
+         <source>Video</source>
+         <translation>動画</translation>
+@@ -2122,4 +2126,99 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <translation>動かせなかった: {0}</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_CableRoute</name>
++    <message>
++        <source>Cable Route</source>
++        <translation>配線の通り道</translation>
++    </message>
++    <message>
++        <source>Name</source>
++        <translation>名前</translation>
++    </message>
++    <message>
++        <source>Thickness</source>
++        <translation>太さ</translation>
++    </message>
++    <message>
++        <source>Smallest bend radius</source>
++        <translation>最小の曲げ半径</translation>
++    </message>
++    <message>
++        <source>5 × thickness</source>
++        <translation>太さの 5 倍</translation>
++    </message>
++    <message>
++        <source>Gap to the parts</source>
++        <translation>部品とのすき間</translation>
++    </message>
++    <message>
++        <source>Extra length</source>
++        <translation>余長</translation>
++    </message>
++    <message>
++        <source>Find the route</source>
++        <translation>経路を探す</translation>
++    </message>
++    <message>
++        <source>From a cable file…</source>
++        <translation>配線のファイルから…</translation>
++    </message>
++    <message>
++        <source>Cable</source>
++        <translation>配線</translation>
++    </message>
++    <message>
++        <source>Length</source>
++        <translation>長さ</translation>
++    </message>
++    <message>
++        <source>Notes</source>
++        <translation>気づいたこと</translation>
++    </message>
++    <message>
++        <source>The cables of the file “{}”.</source>
++        <translation>ファイル「{}」の配線。</translation>
++    </message>
++    <message>
++        <source>{0} (from the face picked)</source>
++        <translation>{0}（選んだ面から）</translation>
++    </message>
++    <message>
++        <source>{0} (the side with the most room)</source>
++        <translation>{0}（いちばん空いている側から）</translation>
++    </message>
++    <message>
++        <source>A cable from {0} to {1}, around the parts.</source>
++        <translation>{0} から {1} へ、部品をよけて配線する。</translation>
++    </message>
++    <message>
++        <source>Pick two connector parts (or a face on each, where the wire leaves) and open this again, or route the cables of a file.</source>
++        <translation>コネクタの部品を 2 つ（または線が出る面をそれぞれ 1 つ）選んでから開き直すか、配線のファイルから通す。</translation>
++    </message>
++    <message>
++        <source>Cable file</source>
++        <translation>配線のファイル</translation>
++    </message>
++    <message>
++        <source>Cable files (*.json *.yaml *.yml)</source>
++        <translation>配線のファイル (*.json *.yaml *.yml)</translation>
++    </message>
++    <message>
++        <source>Cable route</source>
++        <translation>配線の通り道</translation>
++    </message>
++    <message>
++        <source>No route found</source>
++        <translation>経路が見つからない</translation>
++    </message>
++    <message>
++        <source>{0} of {1} routed, errors {2}, warnings {3}</source>
++        <translation>{1} 本中 {0} 本の経路、エラー {2}、警告 {3}</translation>
++    </message>
++    <message>
++        <source>A cable between the two picked connector parts (or faces), routed around the parts: its length, bend radius and the room to plug it; added to the model in 「配線」</source>
++        <translation>選んだ 2 つのコネクタの部品（または面）の間に、部品をよけて配線する。長さ・曲げ半径・抜き差しの空きを出し、モデルのグループ「配線」に足す</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index 39178480b..01052e456 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -368,6 +368,7 @@ Gui::ToolBarItem* Workbench::classicToolBars() const
+     check->setCommand("Unified Check");
+     *check << "Std_Measure"
+            << "Unified_DesignCheck"
++           << "Unified_CableRoute"
+            << "Unified_AIChat"
+            << "Unified_WatchChanges";
+ 
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 3fb3f935e..c834042fc 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -60,6 +60,8 @@ class UnifiedWorkbench(Workbench):
+         load_optional("FastenerGui")
+         # 基板を読み込む: kicad-plus の基板の機構データ（.mech.json）と、箱の穴・ボスとの位置合わせ
+         load_optional("BoardMechGui")
++        # 配線の通り道: 2 つのコネクタの間を部品をよけて通す経路・長さ・抜き差しの空き（CableRoute.py）
++        load_optional("CableRouteGui")
+         # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
+         if load_optional("LiveReloadGui"):
+             import LiveReloadGui
+diff --git a/src/Mod/Unified/TestGuiScript.py b/src/Mod/Unified/TestGuiScript.py
+index 53eb0ceea..bc2ae446e 100644
+--- a/src/Mod/Unified/TestGuiScript.py
++++ b/src/Mod/Unified/TestGuiScript.py
+@@ -209,5 +209,37 @@ print("restored", round(drive.Angle.Value, 3) == round(before, 3))
+ """
+ 
+ 
++class CableRoutePanelTest(unittest.TestCase):
++    def test_a_cable_between_two_picked_faces(self):
++        # from the screen: two connector faces picked, the route found and added (trial 2026-12)
++        code, out, err = gui_script(CABLE_PANEL)
++        self.assertEqual(code, 0, err)
++        self.assertIn("ends ConnA Face2 [1.0, 0.0, 0.0] ConnB Face1", out)
++        self.assertIn("rows 1 W1", out)
++        self.assertIn("cable True", out)
++        self.assertIn("selected ['Cable']", out)
++
++
++CABLE_PANEL = """
++import gc, FreeCAD as App, FreeCADGui as Gui
++import TestCableRoute, CableRouteGui
++doc = App.newDocument("CablePanel")
++TestCableRoute.straight_model(doc)
++Gui.Selection.addSelection(doc.Name, "ConnA", "Face2")
++Gui.Selection.addSelection(doc.Name, "ConnB", "Face1")
++Gui.runCommand("Unified_CableRoute")
++p = next(o for o in gc.get_objects() if isinstance(o, CableRouteGui.CablePanel))
++a, b = p.ends
++print("ends", a["part"], a["face"], a["direction"], b["part"], b["face"])
++p.diameter.setValue(3)
++p.run()
++print("rows", p.tree.topLevelItemCount(), p.tree.topLevelItem(0).text(0))
++c = [o for o in doc.Objects if getattr(o, "CableName", "") == "W1"]
++print("cable", len(c) == 1 and 95 < c[0].CableLength.Value < 115, p.text.toPlainText().splitlines()[0])
++p.show_cable(p.tree.topLevelItem(0))
++print("selected", [o.Name for o in Gui.Selection.getSelection()])
++p.reject()
++"""
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/cable-route.md b/src/Mod/Unified/cable-route.md
+index 4160c2e6f..fe32e1dbe 100644
+--- a/src/Mod/Unified/cable-route.md
++++ b/src/Mod/Unified/cable-route.md
+@@ -8,6 +8,14 @@
+ freecadcmd-plus model.FCStd --cables cables.json -o wired.FCStd --report route.json --design-check
+ ```
+ 
++## 画面から
++
++コネクタの部品を 2 つ選び（線が出る面をそれぞれ選ぶと、その面の中央から面の向きに出ます）、
++「検査」のツールバーか、選んだ物の横のバーの **配線の通り道** を押します。
++太さ・最小の曲げ半径（0 なら太さの 5 倍）・部品とのすき間・余長を入れて **経路を探す**。
++結果の行を押すと、その配線を選びます。**配線のファイルから…** で、下のファイルの配線をまとめて通せます。
++元に戻す（Ctrl+Z）で、足した配線を消せます。
++
+ ## ケーブルのファイル（JSON か YAML）
+ 
+ ```json
+-- 
+2.43.0
+

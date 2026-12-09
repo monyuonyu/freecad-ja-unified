@@ -1,0 +1,511 @@
+From 69cf9260361f75e6b70acb526636c581cecc6230 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 03:40:08 +0900
+Subject: [PATCH 875/877] Assembly sequence: parts tilted or turned in (motion:
+ moves and turns about a line), the first contact with the move and the angle
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/ProgramHelp.cpp                 |   2 +
+ src/Mod/Unified/AssemblySequence.py     | 271 +++++++++++++++++++++++-
+ src/Mod/Unified/TestAssemblySequence.py |  52 +++++
+ src/Mod/Unified/assembly-sequence.md    |  21 +-
+ 4 files changed, 334 insertions(+), 12 deletions(-)
+
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 9b0644719..8023bbe3b 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -633,6 +633,7 @@ const Topic topicList[] = {
+                {"parts": ["Screw*", "Washer*"], "direction": "axis"},
+                {"part": "Battery", "direction": "-X", "distance": 60}]}
+     direction: the way the part moves as it goes in (-Z: from above); axis: a screw's axis; distance: how far it moves (default its size along the direction + 5 mm)
++    A part that is tilted or turned in: "motion" instead of direction, the moves in order ending where it is: {"part": "Lid", "motion": [{"move": "-Z", "distance": 30}, {"turn": -25, "axis": "+X", "about": [0, 100, 40]}]} (turn: degrees about the line through "about"; stepped 1 mm at the farthest point, the first contact halved down; said with the move and the angle)
+   -o report.json: the JSON (steps, issues, blocking parts, distances); a summary on stdout (--json: the JSON). --size 640x480 and --view iso for the pictures.
+   Exit status 1 when a path, a tool or a pull-out is blocked (floating is a warning).
+     @P@ model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ \
+@@ -645,6 +646,7 @@ const Topic topicList[] = {
+                {"parts": ["六角穴付きボルト*", "平座金*"], "direction": "axis"},
+                {"part": "Battery", "direction": "-X", "distance": 60}]}
+     direction は部品が入っていく向き（-Z: 上から下へ）。axis はねじの軸。distance は動く距離（既定は向きに沿った部品の大きさ + 5 mm）
++    傾けて・回して入れる部品は direction の代わりに "motion"（動く順の並び。最後が置く所）: {"part": "Lid", "motion": [{"move": "-Z", "distance": 30}, {"turn": -25, "axis": "+X", "about": [0, 100, 40]}]}（turn は about を通る軸まわりの角度。いちばん外の点で 1 mm ずつ刻んで当たりを探し、何番目の動きの何度で当たるかを出す）
+   -o report.json で結果の JSON（手順・指摘・当たる部品・距離）。標準出力には文の要約（--json で JSON）。絵の大きさと向きは --size 640x480・--view iso。
+   終了コード: 道筋・工具・取り出しのどれかが当たれば 1（浮きは警告）。
+     @P@ model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ \
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 00ea9a2c3..8135d11e8 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -44,6 +44,19 @@ side goes with it; a nut comes from the tip side). "distance": how far the part
+ its size along the direction plus the margin). "tool": {"diameter": d, "length": L} or false.
+ "support": false to leave out the support check for that step.
+ 
++A part that does not go in straight: "motion", the moves in the order the part makes them going in,
++ending where it is (instead of "direction")::
++
++    {"part": "Lid", "motion": [
++        {"move": "-Z", "distance": 30},                         # straight down 30 mm
++        {"turn": -25, "axis": "+X", "about": [0, 100, 40]}]}    # then tilted down onto its hinge
++
++"move": a direction and "distance" (mm); "turn": degrees (right hand about "axis"), about the line
++through "about" ([x, y, z] in the model's coordinates). Each move is stepped (1 mm at most at the
++part's farthest point from the axis of a turn) and the first contact found by halving: the
++segment, the angle or the travel, the part it hits. Stepped, not swept exactly: a part thinner
++than the step can slip between two positions.
++
+     import AssemblySequence as AS
+     result = AS.check(doc, AS.load_sequence("seq.json"), service=["Battery:+X:140"])
+     print(AS.summary_text(result.report))
+@@ -240,6 +253,7 @@ class Step:
+         self.tool = tool
+         self.support = support
+         self.screw = screw  # (obj, start, axis, length, d) of the screw of the step
++        self.motion = None  # [Segment] when the part does not go in straight (parse_motion)
+         self.result = None
+ 
+ 
+@@ -302,6 +316,178 @@ def _screw_of(obj, shapes, names):
+     return None
+ 
+ 
++class Segment:
++    """One move of a motion: straight along v by distance, or turned by angle (degrees) about the
++    line through pivot along axis"""
++
++    def __init__(self, v=None, distance=0.0, angle=0.0, axis=None, pivot=None):
++        self.v, self.distance, self.angle, self.axis, self.pivot = v, distance, angle, axis, pivot
++
++    @property
++    def turn(self):
++        return self.axis is not None
++
++    def placement(self, f=1.0):
++        """The move made up to fraction f of it, as a placement of the model"""
++        if self.turn:
++            return App.Placement(V(), App.Rotation(self.axis, self.angle * f), self.pivot)
++        return App.Placement(self.v * (self.distance * f), App.Rotation())
++
++    def report(self):
++        if self.turn:
++            return {"turn": _r(self.angle, 3), "axis": _vec(self.axis), "about": _vec(self.pivot)}
++        return {"move": _vec(self.v), "distance": _r(self.distance)}
++
++    def words(self):
++        if self.turn:
++            return "(%g, %g, %g) まわりに %g°" % (*_vec(self.axis), _r(self.angle, 3))
++        return "(%g, %g, %g) へ %g mm" % (*_vec(self.v), _r(self.distance))
++
++
++def parse_motion(raw, where):
++    """[Segment] of a step's "motion" list"""
++    if not isinstance(raw, (list, tuple)) or not raw:
++        raise ValueError("%s: \"motion\" は動きの並び [{\"move\": ...}, {\"turn\": ...}] で" % where)
++    out = []
++    for j, m in enumerate(raw, 1):
++        w = "%s の動き %d" % (where, j)
++        if not isinstance(m, dict) or ("move" in m) == ("turn" in m):
++            raise ValueError("%s: {\"move\": 向き, \"distance\": mm} か {\"turn\": 角度, \"axis\": 向き, "
++                             "\"about\": [x, y, z]} で" % w)  # fmt: skip
++        if "move" in m:
++            v = parse_direction(m["move"], w)
++            if v == "axis":
++                raise ValueError("%s: move に axis は使えません" % w)
++            try:
++                d = float(m.get("distance"))
++            except (TypeError, ValueError):
++                raise ValueError("%s: \"distance\"（mm）が要ります" % w) from None
++            if d <= 0:
++                raise ValueError("%s: \"distance\" は 0 より大きく" % w)
++            out.append(Segment(v=v, distance=d))
++            continue
++        try:
++            angle = float(m["turn"])
++        except (TypeError, ValueError):
++            raise ValueError("%s: \"turn\" は角度（度）で" % w) from None
++        if abs(angle) < 1e-9:
++            raise ValueError("%s: \"turn\" が 0 です" % w)
++        axis = parse_direction(m.get("axis", "+Z"), w)
++        if axis == "axis":
++            raise ValueError("%s: axis は +X、[x, y, z] などで" % w)
++        try:
++            pivot = V(*[float(c) for c in m["about"]])
++        except Exception:
++            raise ValueError("%s: \"about\"（回す軸が通る点 [x, y, z]、モデルの座標）が要ります" % w) from None
++        out.append(Segment(angle=angle, axis=axis, pivot=pivot))
++    return out
++
++
++def motion_start(segments):
++    """The placement taking the part from where it is to where it starts (before the first move)"""
++    total = App.Placement()
++    for sg in segments:
++        total = sg.placement().multiply(total)
++    return total.inverse()
++
++
++def motion_pose(segments, i, f, start=None):
++    """The placement of the part (from where it is) at fraction f of move i"""
++    pl = start if start is not None else motion_start(segments)
++    for sg in segments[:i]:
++        pl = sg.placement().multiply(pl)
++    return segments[i].placement(f).multiply(pl)
++
++
++def _moved(shape, pl):
++    return shape.transformed(pl.toMatrix())
++
++
++def _reach(shape, sg):
++    """How far the farthest point of shape moves in the segment (mm): the distance of a move, the
++    arc of the farthest corner of the box in a turn"""
++    if not sg.turn:
++        return sg.distance
++    bb = shape.BoundBox
++    r = 0.0
++    for x in (bb.XMin, bb.XMax):
++        for y in (bb.YMin, bb.YMax):
++            for z in (bb.ZMin, bb.ZMax):
++                d = V(x, y, z) - sg.pivot
++                r = max(r, (d - sg.axis * d.dot(sg.axis)).Length)
++    return r * math.radians(abs(sg.angle))
++
++
++def motion_path(shape, segments, obstacles, opt=None, alternates=None):
++    """What shape (where it ends up) hits through the motion, as sweep_path. Each hit: {"name",
++    "segment" (1-based), "fraction", "angle" (a turn: degrees turned when it hits), "travel" (mm
++    along the motion, a turn counted by the arc of its farthest point), "volume"}"""
++    opt = options(opt)
++    start = motion_start(segments)
++    poses = []  # (segment index, fraction, travel)
++    travel0 = 0.0
++    lengths = []
++    for i, sg in enumerate(segments):
++        at = _moved(shape, motion_pose(segments, i, 0.0, start))
++        ln = max(_reach(at, sg), 1e-6)
++        lengths.append(ln)
++        n = min(MAX_SAMPLES, max(1, int(math.ceil(ln / opt["step"]))))
++        for k in range(0 if i == 0 else 1, n + 1):
++            poses.append((i, k / n, travel0 + ln * k / n))
++        travel0 += ln
++    hits, unchecked = [], []
++    thr = opt["overlap_mm3"]
++    for name, ob in obstacles:
++        moving = (alternates or {}).get(name, shape)
++        if moving is None or moving.isNull():
++            continue
++        prev = None
++        found = None
++        failed = False
++        for i, f, t in poses:
++            pl = motion_pose(segments, i, f, start)
++            box = App.BoundBox(moving.BoundBox).transformed(pl.toMatrix())
++            if not box.intersect(ob.BoundBox):
++                prev = (i, f, t)
++                continue
++            vol = _overlap(_moved(moving, pl), ob)
++            if vol is None:
++                failed = True
++                prev = (i, f, t)
++                continue
++            if vol > thr:
++                if prev is None:
++                    found = (i, f, t, vol)
++                    break
++                # halve between the last clear pose and this one (on this segment)
++                pi, pf, _pt = prev
++                lo = pf if pi == i else 0.0
++                hi = f
++                while (hi - lo) * lengths[i] > opt["resolution"]:
++                    mid = 0.5 * (lo + hi)
++                    vm = _overlap(_moved(moving, motion_pose(segments, i, mid, start)), ob)
++                    if vm is not None and vm > thr:
++                        hi = mid
++                    else:
++                        lo = mid
++                tr = sum(lengths[:i]) + lengths[i] * hi
++                vol = _overlap(_moved(moving, motion_pose(segments, i, min(1.0, hi + opt["step"] / lengths[i]), start)), ob)
++                found = (i, hi, tr, vol)
++                break
++            prev = (i, f, t)
++        if found is None:
++            if failed:
++                unchecked.append(name)
++            continue
++        i, f, t, vol = found
++        h = {"name": name, "segment": i + 1, "fraction": _r(f, 4), "travel": t, "volume": vol}
++        if segments[i].turn:
++            h["angle"] = _r(segments[i].angle * f, 2)
++        hits.append(h)
++    hits.sort(key=lambda h: h["travel"])
++    return hits, unchecked
++
++
+ def build_steps(doc, spec):
+     """[Step] of a sequence (dict of load_sequence / tree_sequence); ValueError for a step whose
+     parts are not found or whose direction is not known"""
+@@ -345,6 +531,22 @@ def build_steps(doc, spec):
+                 raise ValueError("手順 %d: \"distance\" は 0 より大きく" % k)
+         tool = raw.get("tool", True)
+         support = bool(raw.get("support", True))
++        if raw.get("motion") is not None:
++            if "direction" in raw or distance is not None:
++                raise ValueError("手順 %d: \"motion\" と \"direction\"・\"distance\" は一緒に使えません" % k)
++            motion = parse_motion(raw["motion"], "手順 %d" % k)
++            moves = [sg for sg in motion if not sg.turn]
++            screw = None
++            for o in members:
++                sh = _shank(o)
++                if sh is not None:
++                    screw = (o,) + sh
++                    break
++            st = Step(len(steps) + 1, members, [shapes[n] for n in found], moves[-1].v if moves else V(0, 0, -1),
++                      "motion", sum(sg.distance for sg in moves), name, tool, support, screw)  # fmt: skip
++            st.motion = motion
++            steps.append(st)
++            continue
+         raw_dir = raw.get("direction", spec.get("direction", "-Z"))
+         in_tree = raw_dir == "tree"
+         if in_tree:
+@@ -613,7 +815,11 @@ def check_step(step, placed, opt, doc):
+     res = {"index": step.index, "name": step.name,
+            "parts": [{"name": o.Name, "label": o.Label} for o in step.objs],
+            "direction": _vec(v), "direction_from": step.source, "distance": _r(distance)}  # fmt: skip
+-    start_shape = step.shape.translated(v * -distance)
++    if step.motion:
++        res["motion"] = [sg.report() for sg in step.motion]
++        start_shape = _moved(step.shape, motion_start(step.motion))
++    else:
++        start_shape = step.shape.translated(v * -distance)
+     step.start_shape = start_shape
+ 
+     # what overlaps where the part ends up: a screw in its tapped hole, else an overlap
+@@ -641,7 +847,7 @@ def check_step(step, placed, opt, doc):
+             ring = math.pi / 4 * (d * d - tap * tap) * length
+             if (hv is None or hv <= opt["overlap_mm3"]) and vol <= ring * 1.05 + 1e-3:
+                 threaded = True
+-                alternates[name] = head.translated(v * -distance)
++                alternates[name] = head if step.motion else head.translated(v * -distance)
+         final_overlaps.append({"name": name, "label": _label(doc, name), "volume": _r(vol, 3), "thread": threaded})
+         if threaded:
+             continue
+@@ -653,12 +859,18 @@ def check_step(step, placed, opt, doc):
+ 
+     # 1. the insertion path
+     obstacles = [(n, s) for n, s in placed if n not in skip]
+-    hits, unchecked = sweep_path(start_shape, v, distance, obstacles, opt, alternates)
++    if step.motion:
++        hits, unchecked = motion_path(step.shape, step.motion, obstacles, opt, alternates)
++    else:
++        hits, unchecked = sweep_path(start_shape, v, distance, obstacles, opt, alternates)
+     path = {"clear": not hits, "hits": []}
+     for h in hits:
+         entry = {"part": h["name"], "label": _label(doc, h["name"]), "travel": _r(h["travel"]),
+-                 "remaining": _r(distance - h["travel"]) if h["travel"] is not None else None,
++                 "remaining": _r(distance - h["travel"]) if h["travel"] is not None and not step.motion else None,
+                  "volume": _r(h["volume"], 3)}  # fmt: skip
++        for key in ("segment", "fraction", "angle"):
++            if key in h:
++                entry[key] = h[key]
+         path["hits"].append(entry)
+     if unchecked:
+         path["unchecked"] = [_label(doc, n) for n in unchecked]
+@@ -667,7 +879,14 @@ def check_step(step, placed, opt, doc):
+     if hits:
+         first = path["hits"][0]
+         path["first_hit"] = first
+-        if first["travel"] is not None:
++        if step.motion:
++            sg = step.motion[first["segment"] - 1]
++            if sg.turn:
++                where = "動き %d（%s）の %g° の所で" % (first["segment"], sg.words(), first["angle"])
++            else:
++                where = "動き %d（%s）の %.1f mm の所で" % (first["segment"], sg.words(),
++                                                       first["fraction"] * sg.distance)
++        elif first["travel"] is not None:
+             where = "動き始めから %.1f mm、置く所の手前 %.1f mm で" % (first["travel"], first["remaining"])
+         else:
+             where = "道筋の途中で"
+@@ -852,8 +1071,17 @@ def summary_text(report):
+             s = r["support"]
+             marks.append("最初の部品" if s.get("first") else ("支え OK" if s["supported"] else "支え NG"))
+         d = r["direction"]
+-        lines.append("  %2d. %s  向き (%g, %g, %g) %g mm  [%s]" % (r["index"], r["name"], d[0], d[1], d[2],
+-                                                                r["distance"], "・".join(marks)))  # fmt: skip
++        if r.get("motion"):
++            words = []
++            for m in r["motion"]:
++                if "turn" in m:
++                    words.append("(%g, %g, %g) まわりに %g°" % (*m["axis"], m["turn"]))
++                else:
++                    words.append("(%g, %g, %g) へ %g mm" % (*m["move"], m["distance"]))
++            lines.append("  %2d. %s  動き %s  [%s]" % (r["index"], r["name"], " → ".join(words), "・".join(marks)))
++        else:
++            lines.append("  %2d. %s  向き (%g, %g, %g) %g mm  [%s]" % (r["index"], r["name"], d[0], d[1], d[2],
++                                                                    r["distance"], "・".join(marks)))  # fmt: skip
+         for i in r["issues"]:
+             lines.append("      %s: %s" % (SEVERITY_JA[i["severity"]], i["message"]))
+     for s in report.get("service", []):
+@@ -951,7 +1179,10 @@ def _scene(result, upto, moving_offset=None, highlight=True, blockers=(), arrow=
+     if upto < len(result.steps):
+         st = result.steps[upto]
+         for o, s in zip(st.objs, st.shapes):
+-            shape = s.translated(moving_offset) if moving_offset is not None else s
++            if isinstance(moving_offset, App.Placement):
++                shape = _moved(s, moving_offset)
++            else:
++                shape = s.translated(moving_offset) if moving_offset is not None else s
+             items.append({"shape": shape, "color": COLOR_NEW if highlight else (_colors(o) or COLOR_PLACED),
+                           "label": o.Name})  # fmt: skip
+     if arrow is not None:
+@@ -975,7 +1206,11 @@ def render_stills(result, folder, size="640x480", view="iso", caption=True):
+         if r.get("tool") and r["tool"].get("checked") and not r["tool"]["clear"]:
+             tool = getattr(st, "tool_shape", None)
+             blockers += [h["part"] for h in r["tool"]["hits"]]
+-        arrow = _arrow(st.shape, st.direction, getattr(st, "distance_used", 10.0) * 0.8)
++        if st.motion:
++            # a motion: where the part starts, in the arrow's blue
++            arrow = getattr(st, "start_shape", None)
++        else:
++            arrow = _arrow(st.shape, st.direction, getattr(st, "distance_used", 10.0) * 0.8)
+         path = os.path.join(folder, "step_%02d.png" % (i + 1))
+         _render(_scene(result, i, None, True, blockers, arrow, tool), path, ropt)
+         if caption:
+@@ -1004,10 +1239,24 @@ def render_frames(result, folder, frames_per_step=12, size="640x480", view="iso"
+ 
+     for i, st in enumerate(result.steps):
+         dist = getattr(st, "distance_used", 10.0)
++        if st.motion:
++            start = motion_start(st.motion)
++            lengths = [max(_reach(_moved(st.shape, motion_pose(st.motion, j, 0.0, start)), sg), 1e-6)
++                       for j, sg in enumerate(st.motion)]  # fmt: skip
++            total = sum(lengths)
+         for k in range(n):
+-            left = dist * (1.0 - _ease(k / (n - 1)))
+             p = out()
+-            _render(_scene(result, i, st.direction * -left, True), p, ropt)
++            if st.motion:
++                # along the motion, each move taking its share of the time by how far the part goes
++                at = total * _ease(k / (n - 1))
++                j = 0
++                while j < len(lengths) - 1 and at > lengths[j]:
++                    at -= lengths[j]
++                    j += 1
++                offset = motion_pose(st.motion, j, min(1.0, at / lengths[j]), start)
++            else:
++                offset = st.direction * -(dist * (1.0 - _ease(k / (n - 1))))
++            _render(_scene(result, i, offset, True), p, ropt)
+             if caption:
+                 _caption(p, "手順 %d/%d  %s" % (i + 1, len(result.steps), st.name))
+     last = out()
+diff --git a/src/Mod/Unified/TestAssemblySequence.py b/src/Mod/Unified/TestAssemblySequence.py
+index e3e9912b6..ae30a8ac9 100644
+--- a/src/Mod/Unified/TestAssemblySequence.py
++++ b/src/Mod/Unified/TestAssemblySequence.py
+@@ -4,6 +4,7 @@
+ #   FreeCADCmd -t TestAssemblySequence
+ 
+ import json
++import math
+ import os
+ import shutil
+ import subprocess
+@@ -173,6 +174,57 @@ class TestAssemblySequence(unittest.TestCase):
+             f.write("steps:\n  - BasePlate\n  - part: Bracket\n    direction: -Z\n")
+         self.assertEqual(len(AS.load_sequence(path)["steps"]), 2)
+ 
++    def test_motion_turn(self):
++        # the lid closed on a hinge at the case's back edge (x 60, z 35): opened 60° to start
++        model(self.doc)
++        hinge = {"part": "Lid", "motion": [{"turn": 60, "axis": "+Y", "about": [60, 0, 35]}]}
++        spec = {"steps": ["BasePlate", "Case", "Battery", hinge]}
++        res = AS.check(self.doc, spec)
++        rep = res.report
++        lid = self.step(rep, 4)
++        self.assertTrue(lid["path"]["clear"], AS.summary_text(rep))
++        self.assertEqual(lid["direction_from"], "motion")
++        self.assertEqual(lid["motion"][0]["turn"], 60)
++        # it starts opened: the far end (x 110) up at x 60 + 50 cos 60, z 35 + 50 sin 60 (+ its 3 mm)
++        start = res.steps[3].start_shape.BoundBox
++        self.assertAlmostEqual(start.ZMax, 35 + 53 * 0.866 + 3 * 0.5 - 1.5, delta=2.0)
++        self.assertIn("まわりに 60°", AS.summary_text(rep))
++        # straight down from above it is clear too; through a shelf over the case it is not
++        _box(self.doc, "Shelf", (15, 20, 5), (95, 20, 45))
++        self.doc.recompute()
++        spec = {"steps": ["BasePlate", "Case", "Shelf", hinge]}
++        rep = AS.check(self.doc, spec).report
++        lid = self.step(rep, 4)
++        self.assertFalse(lid["path"]["clear"])
++        first = lid["path"]["first_hit"]
++        self.assertEqual(first["label"], "Shelf")
++        self.assertEqual(first["segment"], 1)
++        # coming down from above, the lid's underside (z = 35 + (x - 60) tan φ, φ how far open) meets
++        # the shelf's top edge (x 95, z 50) at tan φ = 15 / 35: φ 23.2°, so after 36.8° of the 60 turned
++        self.assertAlmostEqual(first["angle"], 60 - math.degrees(math.atan2(15, 35)), delta=0.3)
++        self.assertIn("path_blocked", self.codes(lid))
++        self.assertIn("Shelf", AS.summary_text(rep))
++
++    def test_motion_move_then_turn(self):
++        # down 20 mm then turned onto the hinge: the start is up 20 and opened
++        model(self.doc)
++        motion = [{"move": "-Z", "distance": 20}, {"turn": 30, "axis": "+Y", "about": [60, 0, 35]}]
++        res = AS.check(self.doc, {"steps": ["BasePlate", "Case", {"part": "Lid", "motion": motion}]})
++        st = res.steps[2]
++        self.assertTrue(st.result["path"]["clear"], AS.summary_text(res.report))
++        self.assertAlmostEqual(st.distance_used, 20.0)
++        self.assertGreater(st.start_shape.BoundBox.ZMin, 35 + 20 - 0.01)
++        frames = AS.render_frames(res, os.path.join(self.tmp, "frames"), frames_per_step=3, size="96x72")
++        self.assertEqual(len(frames), 3 * 3 + 1)
++        stills = AS.render_stills(res, os.path.join(self.tmp, "stills"), size="96x72")
++        self.assertEqual(len(stills), 3)
++        for bad in ([], [{"move": "-Z"}], [{"turn": 30, "axis": "+Y"}], [{"turn": 0, "about": [0, 0, 0]}],
++                    [{"move": "axis", "distance": 3}], [{"spin": 3}]):  # fmt: skip
++            with self.assertRaises(ValueError, msg=bad):
++                AS.check(self.doc, {"steps": ["BasePlate", {"part": "Lid", "motion": bad}]})
++        with self.assertRaises(ValueError):
++            AS.check(self.doc, {"steps": [{"part": "Lid", "motion": motion, "direction": "-Z"}]})
++
+     def test_stills_and_frames(self):
+         model(self.doc)
+         res = AS.check(self.doc, {"steps": ["BasePlate", "Bracket", {"parts": SCREW, "direction": "axis"}]})
+diff --git a/src/Mod/Unified/assembly-sequence.md b/src/Mod/Unified/assembly-sequence.md
+index df7dab0d9..4afb9e30e 100644
+--- a/src/Mod/Unified/assembly-sequence.md
++++ b/src/Mod/Unified/assembly-sequence.md
+@@ -61,6 +61,25 @@ YAML でも同じ形です（`.yaml`・`.yml`）。手順の並びだけ（`[...
+ `--assembly-sequence tree` はファイルなしで、文書のツリーの順に 1 部品ずつ、上から（`-Z`）置きます。
+ 「ねじを置く」のねじは軸に沿って、その座金はねじと一緒に入れます。
+ 
++## 傾けて・回して入れる（motion）
++
++まっすぐ入らない部品（ヒンジの蓋、引っかけてから倒す板）は、`direction` の代わりに `motion` に動きを順に書きます。
++最後の動きが終わった所が、モデルで置いてある位置です。
++
++```json
++{"part": "Lid", "motion": [
++  {"move": "-Z", "distance": 30},
++  {"turn": -25, "axis": "+X", "about": [0, 100, 40]}
++]}
++```
++
++- `move`: 向きと `distance`（mm）でまっすぐ動く
++- `turn`: `about`（モデルの座標の点）を通る `axis` の軸まわりに、角度（度、右ねじの向き）だけ回る
++- 部品のいちばん外の点が 1 mm 以下ずつ動くように刻んで重なりを調べ、当たったら 0.05 mm まで詰めます。
++  「動き 2（(1, 0, 0) まわりに -25°）の 12.3° の所で 棚 に当たる」のように出ます
++- 刻んで調べるので、刻みより薄い物はすり抜けることがあります（まっすぐの動きは形を掃いて厳密に調べます）
++- 絵では、動き始めの位置を青で描きます。動画は動きに沿って動きます
++
+ ## 工具の表（概略）
+ 
+ 頭の直径ほどの六角レンチ・ドライバ（六角穴付きボルト・皿ボルト）か、ソケット（六角ボルト）の外径と、
+@@ -112,7 +131,7 @@ info, frames = AS.render_video(res, "assembly.mp4", frames_dir=None, frames_per_
+ 
+ ## 限り
+ 
+-- 部品はまっすぐ動くだけ（回しながら入れる、傾けて入れるは調べない）
++- 回す動きは刻んで調べる（形を掃く厳密な検査はまっすぐの動きだけ）
+ - 工具は円柱の概略。L 形の六角レンチの曲がりや、回すための空間は見ない
+ - 置かれていない部品（順序に無い部品）は相手にしない（要約に名前を出す）
+ 
+-- 
+2.43.0
+
