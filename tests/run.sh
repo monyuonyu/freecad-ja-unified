@@ -110,7 +110,10 @@ check "--ignore-pairs の無いファイルは 1 行"      1 "--ignore-pairs: ca
 check "--sweep の無いファイルは 1 行"             1 "--sweep: cannot read nope.json" "Traceback" -- "$CMD" ov.FCStd --sweep nope.json
 echo '{bad' > bad.json
 check "--render-list の壊れた JSON は 1 行"       1 "--render-list: bad.json is not valid JSON" "Traceback" -- "$CMD" ov.FCStd --render-list bad.json
-check "--export-drawings に図面が無ければ 1 行"   1 "--export-drawings: No drawing page" "Traceback" -- "$CMD" ov.FCStd --export-drawings d.pdf
+# 図面のページの無い 3D モデルは図面を作って書く（寸法つき、--no-dimensions で無し）。描く物が無ければ 1 行
+check "--export-drawings にページが無ければ図面を作る" 0 "a drawing made for the model" "Traceback" -- "$CMD" ov.FCStd --export-drawings d.pdf
+"$CMD" -c 'import FreeCAD as App; App.newDocument("E").saveAs("empty.FCStd")' >/dev/null 2>&1
+check "--export-drawings に描く物が無ければ 1 行"   1 "--export-drawings: nothing to draw" "Traceback" -- "$CMD" empty.FCStd --export-drawings d.pdf
 out=$(timeout 120 "$CMD" ov.FCStd --render /proc/a.png 2>&1); code=$?
 [ "$code" = 1 ] && [ "$(grep -c 'Cannot write' <<<"$out")" = 1 ] && ! grep -q "<class" <<<"$out" && ok "--render の書けない場所は 1 回だけ言う" || ng "--render の書けない場所は 1 回だけ言う" "code=$code $(tr '\n' '|' <<<"$out" | head -c 120)"
 check "--render の親がファイルなら 1 行"          1 "--render: cannot write afile/a.png: Not a directory" "Traceback" -- "$CMD" ov.FCStd --render afile/a.png
