@@ -7,7 +7,8 @@ usage: pr_triage.py add '{"pr": 12345, ...}'   add (or update) one PR
        pr_triage.py render                      write README.md
 Fields: pr, title, author, area, date (examined), stage (選別 / 再現 / 修正 / 取り込み済み),
 verdict (取り込む / 見送り / 保留 / 本家で直っている / うちで直っている / 取り込み済み), reason (日本語),
-issues (related upstream issue numbers, a list), version (the build checked), patch (the queued patch file name
+issues (related upstream issue numbers, a list), version (the build checked), repro (a script in
+docs/issue-triage/repro, or ""), patch (the queued patch file name
 in the triage queue, or ""), commit (the commit in unified-ui, or the patch under patches/freecad, or "")"""
 import json
 import os
@@ -15,7 +16,7 @@ import sys
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "pr-triage")
 LEDGER = os.path.join(HERE, "ledger.jsonl")
-FIELDS = ("pr", "title", "author", "area", "date", "stage", "verdict", "reason", "issues", "version", "patch", "commit")
+FIELDS = ("pr", "title", "author", "area", "date", "stage", "verdict", "reason", "issues", "version", "repro", "patch", "commit")
 VERDICTS = ("取り込む", "取り込み済み", "見送り", "保留", "本家で直っている", "うちで直っている")
 
 
@@ -79,6 +80,8 @@ def render():
     for d in rows:
         n = int(d["pr"])
         issues = " ".join("[#%d](https://github.com/FreeCAD/FreeCAD/issues/%d)" % (i, i) for i in d.get("issues") or [])
+        if d.get("repro"):
+            d = {**d, "version": (d.get("version", "") + " [%s](../issue-triage/repro/%s)" % (d["repro"], d["repro"])).strip()}
         lines.append("| [#%d](https://github.com/FreeCAD/FreeCAD/pull/%d) %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             n, n, d.get("title", "").replace("|", "\\|"), d.get("author", ""), d.get("area", ""), d.get("verdict", ""),
             d.get("stage", ""), d.get("reason", "").replace("|", "\\|").replace("\n", " "), issues, d.get("version", ""),
