@@ -1,7 +1,8 @@
 # Issue 24530: Sketch002 is attached to Pad001.Face11, a top face lying inside (coplanar with)
 # a larger face. Increasing the first Pad's length breaks the reference.
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/24530/x_bug1/bug1.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/24530/x_bug1/bug1.FCStd")
 for o in d.Objects: o.touch()
 d.recompute()
 before = [(o.Name, o.getStatusString()) for o in d.Objects if not o.isValid()]

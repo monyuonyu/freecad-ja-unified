@@ -1,7 +1,7 @@
 # Issue 23959: changing VarSet values updates the sketches but not the loft until
 # the file is saved and reopened.
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/23959/x/Parametric Trapazoidal Solid.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/23959/x/Parametric Trapazoidal Solid.FCStd")
 doc.recompute()
 vs = doc.VarSet
 props = ["baseWidth", "baseDepth", "wallThickness", "Height"]

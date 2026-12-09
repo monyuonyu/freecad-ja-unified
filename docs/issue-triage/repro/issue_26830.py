@@ -1,8 +1,9 @@
 # Issue 26830: Compound filter (made like Part_CompoundFilter: window-volume 80..100%) on
 # BooleanFragments (CompSolid) drops a block whose placement was modified.
+import os
 import FreeCAD as App, Part
 import CompoundTools.CompoundFilter as CF
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/26830/doc.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/26830/doc.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 a, b, bf = doc.Extrude, doc.Extrude001, doc.BooleanFragments

@@ -1,7 +1,8 @@
 # Issue 25302: Part Loft between two SubShapeBinders of annular faces (tube ends) should
 # give a tapered pipe. Force a recompute of everything and inspect the Loft result.
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/25302/mwe.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/25302/mwe.FCStd")
 for o in d.Objects: o.touch()
 d.recompute()
 for b in (d.Binder, d.Binder001):

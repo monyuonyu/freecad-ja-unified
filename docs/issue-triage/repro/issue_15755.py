@@ -4,7 +4,7 @@
 # before the timeout, the GUI tessellation hang is REPRODUCED. Log: /tmp/b41_15755.log
 import FreeCAD as App, FreeCADGui as Gui, time, os
 from PySide import QtCore
-F = "/home/shota/upstream-prep/issue-pilot/b4_1/dl/15755/Loft2.FCStd"   # 2nd attachment (with the loft)
+F = os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/15755/Loft2.FCStd"   # 2nd attachment (with the loft)
 log = open('/tmp/b41_15755.log', 'w')
 def w(s): log.write(s + "\n"); log.flush()
 def run():

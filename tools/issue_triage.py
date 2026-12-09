@@ -62,7 +62,7 @@ def render():
         "",
         "本家で開いたままの不具合の報告を、この改良版で確かめて、直して取り込むかを決めた記録。",
         "取り込んだものも見送ったものも、全部その理由を残す（正本は `ledger.jsonl`、この表は `tools/issue_triage.py render` で作る）。",
-        "再現は `repro/issue_<番号>.py`（REPRODUCED か NOT_REPRODUCED を出す）。中の `/home/...` は、issue の添付をダウンロードした手元の場所。",
+        "再現は `repro/issue_<番号>.py`（REPRODUCED か NOT_REPRODUCED を出す）。添付ファイルの置き場所は環境変数（`TRIAGE_DL`・`TRIAGE_PILOT`）で、FreeCADCmd は `FREECADCMD` で渡す。",
         "",
         "段階: 選別＝読んで決めた／再現＝この版で動かして決めた／修正＝直した。判定: 取り込む・見送り・保留・本家で直っている・うちで直っている（本家ではまだ起きるが、この改良版の前からのパッチで直っている）。",
         "",

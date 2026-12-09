@@ -1,6 +1,6 @@
 # Issue 21540: TechDraw drawing made in 0.20.1 opens with broken section view and dimensions
 import FreeCAD as App, os, sys, tempfile
-fn='/home/shota/upstream-prep/issue-pilot/b3_2/dl/21540/older_drawings.FCStd'
+fn=os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/21540/older_drawings.FCStd'
 logf=tempfile.mktemp()
 fd1,fd2=os.dup(1),os.dup(2); f=os.open(logf,os.O_WRONLY|os.O_CREAT|os.O_TRUNC); os.dup2(f,1); os.dup2(f,2)
 try:

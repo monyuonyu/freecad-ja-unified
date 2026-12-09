@@ -1,6 +1,7 @@
 # Issue 18987: Pad "up to face" (BB outer cylinder) works at OD 130 but gives null shape at OD 128
+import os
 import FreeCAD as App
-fn='/home/shota/upstream-prep/issue-pilot/b3_2/dl/18987/bike.FCStd'
+fn=os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/18987/bike.FCStd'
 def run(dia, rev=False):
     doc=App.openDocument(fn)
     s1=doc.getObject('Sketch001'); s1.setDatum(3, App.Units.Quantity('%g mm'%dia))

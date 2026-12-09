@@ -1,6 +1,7 @@
 # Issue 19105: with a Block constraint on an arc, arcs tangent to it can no longer be dragged
+import os
 import FreeCAD as App
-doc=App.openDocument('/home/shota/upstream-prep/issue-pilot/b3_2/dl/19105/Test-Block.FCStd')
+doc=App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/19105/Test-Block.FCStd')
 res={}
 for name in ('Sketch','Sketch001'):
     sk=doc.getObject(name)

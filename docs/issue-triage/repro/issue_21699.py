@@ -1,7 +1,7 @@
 # Issue 21699: PartDesign AdditivePipe along a path of straight segments fails (empty result),
 # and reopening the file reports an expression restore error.
 import FreeCAD as App, os
-F = "/home/shota/upstream-prep/issue-pilot/b3_1/files/21699/netcuptrellis.FCStd"
+F = os.environ.get("TRIAGE_PILOT", ".") + "/b3_1/files/21699/netcuptrellis.FCStd"
 d = App.openDocument(F)
 for o in d.Objects: o.touch()
 d.recompute()

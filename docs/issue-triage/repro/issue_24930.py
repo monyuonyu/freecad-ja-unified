@@ -2,7 +2,7 @@
 # Build a tiny glTF: one triangle (0,0,0),(1,0,0),(0,1,0); node A uniform scale 3,
 # node B non-uniform scale (3,3,3.0001) for comparison.
 import json, base64, struct, os, FreeCAD as App
-d = "/home/shota/upstream-prep/issue-pilot/b2_2/tmp/gltf"
+d = os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/tmp/gltf"
 pos = struct.pack("<9f", 0,0,0, 1,0,0, 0,1,0)
 idx = struct.pack("<3H", 0, 1, 2) + b"\0\0"
 buf = pos + idx

@@ -1,7 +1,8 @@
 # Issue 23154: Pad of PostSketch (4 circles) with Type "UpToShape" (no shape selected -> base
 # shape) and Reversed only builds one of the four posts.
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/23154/x_C1CamMount-v1.FCStd/C1CamMount-v1.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/23154/x_C1CamMount-v1.FCStd/C1CamMount-v1.FCStd")
 b = d.Body001; s = d.Sketch012
 b.Tip = b.Group[-1] if b.Group[-1].isDerivedFrom("PartDesign::Feature") else b.Tip
 feats = [o for o in b.Group if o.isDerivedFrom("PartDesign::Feature") and o.TypeId != "PartDesign::Body"]

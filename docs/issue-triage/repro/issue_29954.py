@@ -1,6 +1,7 @@
 # Issue 29954: PD Mirrored fails ("One transformed shape does not intersect the support") once a subtractive cylinder is added.
+import os
 import FreeCAD as App
-f = "/home/shota/upstream-prep/issue-pilot/data/29954/adapter_AC2.FCStd.zip"
+f = os.environ.get("TRIAGE_PILOT", ".") + "/data/29954/adapter_AC2.FCStd.zip"
 for allow in (False, True):
     d = App.openDocument(f)
     d.getObject("Body").AllowCompound = allow

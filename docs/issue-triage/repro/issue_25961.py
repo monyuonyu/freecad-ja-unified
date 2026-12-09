@@ -1,4 +1,5 @@
 # Issue 25961: Part_Mirror on an App::Part does not mirror objects inside a nested App::Part.
+import os
 import FreeCAD as App, Part
 doc = App.newDocument("m")
 outer = doc.addObject("App::Part", "Outer")
@@ -18,7 +19,7 @@ src = Part.getShape(outer)
 print("source solids:", len(src.Solids), "volume:", round(src.Volume, 3))
 print("mirror solids:", len(m.Shape.Solids), "volume:", round(m.Shape.Volume, 3), "bbox:", m.Shape.BoundBox)
 # also check the original file from the report
-d2 = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b21_25961/test917-ko.FCStd")
+d2 = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b21_25961/test917-ko.FCStd")
 for o in d2.Objects: o.touch()
 d2.recompute()
 ps = Part.getShape(d2.getObject("Part")); ms = d2.getObject("Mirror").Shape

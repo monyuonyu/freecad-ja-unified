@@ -1,7 +1,7 @@
 # Issue 30009 (GUI, run under xvfb): clearing the Selection View search text must show the selection again.
 import os, FreeCAD as App, FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-LOG = open("/home/shota/upstream-prep/issue-pilot/repro/issue_30009.log", "w")
+LOG = open(os.environ.get("TRIAGE_PILOT", ".") + "/repro/issue_30009.log", "w")
 def log(*a):
     LOG.write(" ".join(map(str, a)) + "\n"); LOG.flush()
 def items(lw):

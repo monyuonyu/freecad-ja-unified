@@ -1,7 +1,8 @@
 # Issue 25071: a Part::Part2DObject (pAXIS002, Part2DObjectPython) inside a PartDesign Body.
 # Re-attaching Sketch to pAXIS002 makes Pad fail ("Null shape" / "Tip shape is empty").
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/25071/Body_internals_test103a.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/25071/Body_internals_test103a.FCStd")
 for o in d.Objects: o.touch()
 d.recompute()
 print("before: Pad valid", d.Pad.isValid(), d.Pad.getStatusString(), "solids", len(d.Pad.Shape.Solids))

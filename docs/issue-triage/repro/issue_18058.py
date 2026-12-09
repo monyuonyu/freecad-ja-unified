@@ -1,6 +1,7 @@
 # Issue 18058: Refine produces shapes whose BOP check reports "invalid curve on surface".
+import os
 import FreeCAD as App, Part
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_1/dl/18058/refine.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/18058/refine.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 res = {}

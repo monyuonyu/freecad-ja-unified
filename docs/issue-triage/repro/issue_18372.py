@@ -1,6 +1,7 @@
 # Issue 18372: files saved with 0.21.1 get wrong/no edges for Fillet/Chamfer after recompute in 1.x
+import os
 import FreeCAD as App
-D = "/home/shota/upstream-prep/issue-pilot/b4_0/files/18372/"
+D = os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/18372/"
 bad = []
 for fn in ("v0211_FilletsOK.FCStd", "v0211_ChamfersOK.FCStd"):
     d = App.openDocument(D + fn)

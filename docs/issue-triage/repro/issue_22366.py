@@ -3,7 +3,7 @@
 # Headless equivalent: Shape.check(True) runs the BOP argument analyzer. Run in a child process
 # so a crash is observed as a return code.
 import FreeCAD as App, sys, os, subprocess, time
-FILE = "/home/shota/upstream-prep/issue-pilot/dl/22366/Sabre_V3_Hull.FCStd"
+FILE = os.environ.get("TRIAGE_PILOT", ".") + "/dl/22366/Sabre_V3_Hull.FCStd"
 if os.environ.get("I22366_CHILD"):
     doc = App.openDocument(FILE)
     s = doc.Objects[0].Shape
@@ -15,7 +15,7 @@ if os.environ.get("I22366_CHILD"):
     except Exception as e:
         print("CHILD check(True) raised (no crash) %.0fs: %s" % (time.time() - t, str(e)[:300]))
     sys.stdout.flush(); os._exit(0)
-exe = "/home/shota/freecad-src/build/release/bin/FreeCADCmd"
+exe = os.environ.get("FREECADCMD", "FreeCADCmd")
 try:
     r = subprocess.run([exe, os.path.abspath(__file__)], env=dict(os.environ, I22366_CHILD="1"),
                        capture_output=True, text=True, timeout=1500)

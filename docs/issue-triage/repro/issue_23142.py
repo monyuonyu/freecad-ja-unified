@@ -2,7 +2,7 @@
 # boolean (box + cylinder of a Part Common) instead of only the visible result.
 import FreeCAD as App, Part, shutil, os, tempfile
 import Arch
-src = "/home/shota/upstream-prep/issue-pilot/dl/b21_23142/Test-Cutout.FCStd"
+src = os.environ.get("TRIAGE_PILOT", ".") + "/dl/b21_23142/Test-Cutout.FCStd"
 tmp = tempfile.mkdtemp(); f = os.path.join(tmp, "Test-Cutout.FCStd"); shutil.copy(src, f)
 s = App.openDocument(f)
 visible = [o for o in s.Objects if o.Visibility and hasattr(o, "Shape") and not o.Shape.isNull() and o.Shape.Solids]

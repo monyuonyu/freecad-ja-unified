@@ -3,9 +3,10 @@
 # clicked->onMouseButtonClicked connect is in DlgSettingsNavigation::loadSettings,
 # which DlgPreferencesImp::reload() calls on every theme change.
 # GUI (xvfb): count receivers of mouseButton.clicked before/after 2 theme changes.
+import os
 import FreeCAD as App, FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-OUT = "/home/shota/upstream-prep/issue-pilot/b2_2/tmp/out_23304.txt"
+OUT = os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/tmp/out_23304.txt"
 out = open(OUT, "w")
 def p(*a):
     out.write(" ".join(str(x) for x in a) + "\n"); out.flush()

@@ -1,7 +1,8 @@
 # Issue 24804: symmetric Pocket "UpToFirst" from a sketch in the middle of a cup
 # does not stop at the inner wall but cuts into the wall.
+import os
 import FreeCAD as App, Part
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/24804/x/Failed_Grove_Inside_Cup.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/24804/x/Failed_Grove_Inside_Cup.FCStd")
 doc.recompute()
 p = doc.Pocket
 print("Pocket Type=%s SideType=%s state=%s" % (p.Type, p.SideType, p.State))

@@ -1,6 +1,7 @@
 # Issue 18566: PartDesign AdditiveHelix with Refine=True produces an invalid shape.
+import os
 import FreeCAD as App, glob, sys
-f = glob.glob("/home/shota/upstream-prep/issue-pilot/b4_0/files/18566/example/*.FCStd")[0]
+f = glob.glob(os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/18566/example/*.FCStd")[0]
 d = App.openDocument(f)
 d.recompute()
 bad = []

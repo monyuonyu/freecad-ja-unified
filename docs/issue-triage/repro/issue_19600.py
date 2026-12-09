@@ -1,6 +1,7 @@
 # Issue 19600: getParent() result depends on InList order after moving a group out and back
+import os
 import FreeCAD as App, sys
-path=sys.argv[-1] if sys.argv[-1].endswith('.FCStd') else '/home/shota/upstream-prep/issue-pilot/b3_2/dl/19600/closeGroupWires_bug.FCStd'
+path=sys.argv[-1] if sys.argv[-1].endswith('.FCStd') else os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/19600/closeGroupWires_bug.FCStd'
 doc=App.openDocument(path)
 w=doc.getObject("Wire006")
 def show(o): return None if o is None else o.Name

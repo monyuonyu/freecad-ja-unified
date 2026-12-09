@@ -2,7 +2,7 @@
 # does not move its elements when the array parameters change and the document is recomputed.
 import FreeCAD as App, shutil, tempfile, os
 t = tempfile.mkdtemp(); f = os.path.join(t, "a.FCStd")
-shutil.copy("/home/shota/upstream-prep/issue-pilot/dl/b30_19279/Exp_array.FCStd", f)
+shutil.copy(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b30_19279/Exp_array.FCStd", f)
 d = App.openDocument(f)
 a = d.getObject("Array")
 print("ExpandArray", a.ExpandArray, "AlwaysSyncPlacement", a.AlwaysSyncPlacement)

@@ -1,6 +1,7 @@
 # Issue 18151: spring STEP file imports slowly and renders wrongly. Check shape validity / timing.
+import os
 import FreeCAD as App, Part, time
-f = "/home/shota/upstream-prep/issue-pilot/b4_1/dl/18151/304209.stp"
+f = os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/18151/304209.stp"
 t = time.time()
 s = Part.Shape(); s.read(f)
 print("read %.1fs" % (time.time() - t), "valid", s.isValid(), "solids", len(s.Solids), "faces", len(s.Faces), "vol %.3f" % (s.Volume if s.Solids else 0))

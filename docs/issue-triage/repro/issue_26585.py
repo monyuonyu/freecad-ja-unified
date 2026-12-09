@@ -1,7 +1,8 @@
 # Issue 26585: external projection of an arc (Sketch.Edge3) onto a perpendicular sketch is misplaced.
 # Expected: a segment covering the arc's X extent (the sketch plane is XZ, so local x = global X).
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/26585/doc.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/26585/doc.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 e = doc.Sketch.Shape.Edge3

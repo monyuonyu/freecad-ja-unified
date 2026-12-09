@@ -1,6 +1,6 @@
 # Issue 20456: STL export of the Body tip from the reporter's file has open edges (empty layers).
 import FreeCAD as App, Mesh, tempfile, os
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b30_20456/klinV2.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b30_20456/klinV2.FCStd")
 bodies = [o for o in d.Objects if o.TypeId == "PartDesign::Body"]
 res = []
 for b in bodies:

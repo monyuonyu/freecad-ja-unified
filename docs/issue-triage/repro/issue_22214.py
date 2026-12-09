@@ -1,6 +1,7 @@
 # Issue 22214: C++ DXF importer with "paper space objects" imports only one of several layouts
+import os
 import FreeCAD as App, Import, re
-fn='/home/shota/upstream-prep/issue-pilot/b3_2/dl/22214/sample-arch-multiple-layoute.dxf'
+fn=os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/22214/sample-arch-multiple-layoute.dxf'
 # --- count entities per layout directly from the DXF text
 lines=open(fn,encoding='latin-1').read().splitlines()
 pairs=[(lines[i].strip(),lines[i+1].strip()) for i in range(0,len(lines)-1,2)]

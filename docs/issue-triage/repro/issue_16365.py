@@ -1,6 +1,7 @@
 # Issue 16365: Cut002 ("left pipe" minus "mid cut001") leaves the pipe whole instead of removing a chunk.
+import os
 import FreeCAD
-doc = FreeCAD.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b42/16365/lampshde.FCStd")
+doc = FreeCAD.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/16365/lampshde.FCStd")
 doc.recompute()
 bad = [(o.Name, o.getStatusString()) for o in doc.Objects if not o.isValid()]
 print("invalid:", bad)

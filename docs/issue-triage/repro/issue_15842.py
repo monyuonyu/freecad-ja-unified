@@ -1,7 +1,8 @@
 # Issue 15842: Draft link array with LinkTransform=True displays the base's placement, but its Shape
 # (used by Cut/Compound/Body/Clone/Shape2DView...) ignores it.
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_1/dl/15842/link_transform_ignored.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/15842/link_transform_ignored.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 arr = doc.PointArray; base = doc.Box

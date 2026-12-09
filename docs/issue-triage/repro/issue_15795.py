@@ -1,7 +1,8 @@
 # Issue 15795: TechDraw complex section through screws (Fasteners) empty with Aligned strategy;
 # the weekly build is also said to segfault when opening the original file.
+import os
 import FreeCAD as App, sys
-fn = sys.argv[-1] if sys.argv[-1].endswith(".FCStd") else "/home/shota/upstream-prep/issue-pilot/b4_0/files/15795/a/test-thread-section-box.FCStd"
+fn = sys.argv[-1] if sys.argv[-1].endswith(".FCStd") else os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/15795/a/test-thread-section-box.FCStd"
 print("opening", fn, flush=True)
 d = App.openDocument(fn)
 print("opened", flush=True)

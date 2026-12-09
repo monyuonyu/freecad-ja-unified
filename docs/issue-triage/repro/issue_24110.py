@@ -2,7 +2,7 @@
 # under the Page in the tree instead of under its View. GUI (xvfb).
 import FreeCAD as App, FreeCADGui as Gui
 from PySide import QtWidgets
-OUT = "/home/shota/upstream-prep/issue-pilot/b2_2/tmp/out_24110.txt"
+OUT = os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/tmp/out_24110.txt"
 out = open(OUT, "w")
 def p(*a):
     out.write(" ".join(str(x) for x in a) + "\n"); out.flush()

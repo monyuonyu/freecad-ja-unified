@@ -1,6 +1,7 @@
 # Issue 25807: Subtractive helix (1 turn, pitch 5 < profile height 20) leaves a "wall" artifact.
+import os
 import FreeCAD as App, math
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/25807/x/Subtractive helix 11rc1.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/25807/x/Subtractive helix 11rc1.FCStd")
 doc.recompute()
 h = doc.SubtractiveHelix
 print("state:", h.State)

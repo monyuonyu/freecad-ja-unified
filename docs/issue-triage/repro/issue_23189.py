@@ -3,8 +3,9 @@
 # constraints. Python cannot call addSymmetric(..., addSymmetryConstraints=True),
 # so we mirror without constraints and add the symmetry constraints by hand, then
 # run autoRemoveRedundants() like Gui/Utils.cpp tryAutoRecompute does.
+import os
 import FreeCAD as App, Sketcher
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/23189/x/RedundantConstraint.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/23189/x/RedundantConstraint.FCStd")
 sk = doc.Sketch
 n0 = len(sk.Constraints)
 print("before:", n0, "constraints:", [c.Type for c in sk.Constraints])

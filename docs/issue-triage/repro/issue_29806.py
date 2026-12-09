@@ -1,8 +1,9 @@
 # Issue 29806: a Pad in a Body shows the mesh of an outside object.
 # The Pad's sketch is attached to a face of an outside Part::Refine (mesh-derived solid, 743 faces).
 # ProfileBased::getBaseObject() takes that support as an implicit base, so the Pad is fused with it.
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/data/29806/Binder.pad.mesh.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/data/29806/Binder.pad.mesh.FCStd")
 p = d.getObject("Pad"); s = d.getObject("Sketch")
 for o in d.Objects: o.touch()
 d.recompute()

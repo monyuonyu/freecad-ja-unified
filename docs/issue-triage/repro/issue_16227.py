@@ -1,12 +1,13 @@
 # Issue 16227: Part Union of a Draft link array and a Sweep: AttributeError ShapeAppearance + "Resulting shape is invalid".
 # Run in the GUI (needs ViewObjects). Log -> /tmp/b40/16227.log
+import os
 import FreeCAD as App, FreeCADGui as Gui, traceback
 from PySide import QtCore
 L = open("/tmp/b40/16227.log", "w")
 def P(*a): L.write(" ".join(map(str, a)) + "\n"); L.flush()
 res = []
 try:
-    d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_0/files/16227/fan.FCStd"); d.recompute()
+    d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/16227/fan.FCStd"); d.recompute()
     arr = d.getObject("Array"); sw = d.getObject("Sweep")
     P("array viewprovider", type(arr.ViewObject).__name__, getattr(arr, "ExpandArray", None), "solids", len(arr.Shape.Solids))
     from BOPTools import BOPFeatures

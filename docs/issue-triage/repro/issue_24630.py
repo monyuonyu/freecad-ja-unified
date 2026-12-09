@@ -1,6 +1,7 @@
 # Issue 24630: SubShapeBinder of a sketch has zero-length / too-small edges (sketch has 8 edges).
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/24630/binder.edge.too.small.problem.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/24630/binder.edge.too.small.problem.FCStd")
 doc.recompute()
 for o in doc.Objects:
     if o.TypeId in ("Sketcher::SketchObject", "PartDesign::SubShapeBinder"):

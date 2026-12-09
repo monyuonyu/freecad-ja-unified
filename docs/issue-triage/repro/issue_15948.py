@@ -1,7 +1,8 @@
 # Issue 15948: spreadsheet configuration table: when the option strings change (they are formatted from
 # values), the selected option resets to the first one, because selection is kept by string, not index.
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_1/dl/15948/Unnamed.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/15948/Unnamed.FCStd")
 sh = doc.Spreadsheet
 sh.touch(); doc.recompute()
 print("options:", sh.getEnumerationsOfProperty("ABC"), "value:", sh.ABC)

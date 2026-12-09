@@ -1,7 +1,8 @@
 # Issue 26259: padding Sketch007 (an arc that follows an external projection of another arc)
 # gives "multiple solids" / null shape / access violation.
+import os
 import FreeCAD as App, Part
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b21_26259/faulty project file.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b21_26259/faulty project file.FCStd")
 for o in d.Objects: o.touch()
 d.recompute()
 print("errors after reload:", [(o.Name, o.getStatusString()) for o in d.Objects if "Invalid" in o.State or "Error" in o.State])

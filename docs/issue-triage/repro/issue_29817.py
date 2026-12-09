@@ -2,7 +2,7 @@
 # 'addMetaMethod: Cannot add dynamic method "sortItems()" ... No Wrapper found.'
 import os, sys, FreeCAD as App, FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-LOG = open("/home/shota/upstream-prep/issue-pilot/repro/issue_29817.log", "w")
+LOG = open(os.environ.get("TRIAGE_PILOT", ".") + "/repro/issue_29817.log", "w")
 def log(*a):
     LOG.write(" ".join(map(str, a)) + "\n"); LOG.flush()
 msgs = []

@@ -1,6 +1,7 @@
 # Issue 29401: Part union (MultiFuse) of a tubular shaft and an additive helix thread gives an invalid shape.
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/data/29401/x/freecad-1.1-thread-union-tubular-defect.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/data/29401/x/freecad-1.1-thread-union-tubular-defect.FCStd")
 for o in d.Objects: o.touch()
 d.recompute()
 bad = []

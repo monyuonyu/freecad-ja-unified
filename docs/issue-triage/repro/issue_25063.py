@@ -1,6 +1,7 @@
 # Issue 25063: PartDesign PolarPattern of the last feature (Pocket) crashes FreeCAD (OCC, with Refine).
+import os
 import FreeCAD as App, sys
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/25063/doc.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/25063/doc.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 body = doc.Body

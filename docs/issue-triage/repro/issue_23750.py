@@ -1,6 +1,7 @@
 # Issue 23750: LinearPattern corrupts the body (invalid solid, wrong volume).
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/23750/linearpattern_corrupt.FCStd.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/23750/linearpattern_corrupt.FCStd.FCStd")
 doc.recompute()
 lp = doc.LinearPattern
 print("Originals:", [o.Name for o in lp.Originals], "Occurrences:", lp.Occurrences, "Length:", lp.Length, "Mode:", getattr(lp, "Mode", None))

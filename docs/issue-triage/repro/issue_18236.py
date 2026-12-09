@@ -1,7 +1,8 @@
 # Issue 18236: PartDesign AdditivePipe along a curved spine crossing a padded hexagon
 # fails with "Tool shape is not valid for boolean operation".
+import os
 import FreeCAD
-p = "/home/shota/upstream-prep/issue-pilot/dl/b42/18236/2L-curves.FCStd"
+p = os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/18236/2L-curves.FCStd"
 doc = FreeCAD.openDocument(p)
 doc.recompute()
 for s in ("Sketch", "Sketch001", "Sketch002"):

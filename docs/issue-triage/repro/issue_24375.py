@@ -1,7 +1,8 @@
 # Issue 24375: Pad with Refine=True leaves an edge that only goes away after editing the Pad.
 # Check: after recompute, does removeSplitter() still simplify the pad results?
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/24375/edge.refine.problem.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/24375/edge.refine.problem.FCStd")
 doc.recompute()
 bad = []
 def check(tag):

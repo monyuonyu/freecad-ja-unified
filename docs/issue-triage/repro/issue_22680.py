@@ -1,6 +1,7 @@
 # Issue 22680: PartDesign Boolean Union FrontCase <- PalmCurve fails with Null shape, reverse works
+import os
 import FreeCAD as App, sys
-fn='/home/shota/upstream-prep/issue-pilot/b3_2/dl/22680/RetroPie_rebuild_test_04.FCStd'
+fn=os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/22680/RetroPie_rebuild_test_04.FCStd'
 def bodies(doc):
     return {o.Label:o for o in doc.Objects if o.TypeId=='PartDesign::Body'}
 def trial(target, tool, op='Fuse'):

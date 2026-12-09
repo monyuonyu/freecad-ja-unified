@@ -3,7 +3,7 @@ import FreeCAD as App, Part, Import, tempfile, os
 tmp=tempfile.mkdtemp()
 res=[]
 for fn in ('step_geometry_issues.FCStd','geometry_issue_2.FCStd'):
-    doc=App.openDocument('/home/shota/upstream-prep/issue-pilot/b3_2/dl/21216/'+fn)
+    doc=App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/21216/'+fn)
     doc.recompute()
     for b in [o for o in doc.Objects if o.TypeId=='PartDesign::Body']:
         def chk(sh):

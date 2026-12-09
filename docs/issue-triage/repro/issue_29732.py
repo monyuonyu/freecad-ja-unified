@@ -1,7 +1,8 @@
 # Issue 29732: Part > Create a copy > Refine shape crashes on "workpiece001 (Solid)".
 # The GUI command creates a Part::Refine with Source = the object. Run under timeout; a segfault = REPRODUCED.
+import os
 import time, FreeCAD as App, Part
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/data/29732/Refined.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/data/29732/Refined.FCStd")
 src = d.getObject("workpiece001_solid")
 print("faces:", len(src.Shape.Faces), "valid:", src.Shape.isValid(), flush=True)
 t = time.time()

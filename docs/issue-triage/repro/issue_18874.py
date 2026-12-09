@@ -1,7 +1,7 @@
 # Issue 18874: Pocket "UpToFace" on a cylindrical face goes through all instead of stopping,
 # when the profile extends past the cylinder (threshold on the transversal circle diameter).
 import FreeCAD as App, shutil, tempfile, os
-src = "/home/shota/upstream-prep/issue-pilot/dl/b30_18874/ToFace_Bug.FCStd"
+src = os.environ.get("TRIAGE_PILOT", ".") + "/dl/b30_18874/ToFace_Bug.FCStd"
 t = tempfile.mkdtemp(); f = os.path.join(t, "t.FCStd"); shutil.copy(src, f)
 d = App.openDocument(f)
 sk = d.getObject("Sketch002"); pk = d.getObject("Pocket001")

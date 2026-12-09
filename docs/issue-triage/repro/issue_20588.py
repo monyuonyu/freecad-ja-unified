@@ -1,7 +1,7 @@
 # Issue 20588: STEP export of a valid solid (Cut025 of the reduced testcase) gives an invalid shell.
 # The file needs the Curves addon to recompute; the saved shapes are used as they are.
 import FreeCAD as App, Part, Import, tempfile, os
-src = "/home/shota/upstream-prep/issue-pilot/dl/b30_20588/reduced testcase.FCStd"
+src = os.environ.get("TRIAGE_PILOT", ".") + "/dl/b30_20588/reduced testcase.FCStd"
 d = App.openDocument(src)
 o = d.getObject("Cut025"); sh = o.Shape
 print("in FreeCAD: valid=%s solids=%d V=%.3f" % (sh.isValid(), len(sh.Solids), sh.Volume))

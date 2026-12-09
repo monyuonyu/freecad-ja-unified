@@ -1,6 +1,7 @@
 # Issue 26588: PolarPattern of subtractive helixes gives a defective ring (faults at 12 and 3 o'clock).
+import os
 import FreeCAD as App, Part, sys
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/26588/GearRingRendering/V3RingPolar.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/26588/GearRingRendering/V3RingPolar.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 bad = []

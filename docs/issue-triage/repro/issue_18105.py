@@ -1,7 +1,8 @@
 # Issue 18105: Pad/Pocket after a modeled-thread Hole fails ("Removing splitter failed") / invalid
+import os
 import FreeCAD as App, glob
 bad = []
-for f in sorted(glob.glob("/home/shota/upstream-prep/issue-pilot/b4_0/files/18105/*.FCStd")):
+for f in sorted(glob.glob(os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/18105/*.FCStd")):
     d = App.openDocument(f)
     for o in d.Objects: o.touch()
     d.recompute()

@@ -1,6 +1,6 @@
 # Issue 25567: STEP export of a PartDesign Body writes the second-to-last feature instead of the Tip.
 import FreeCAD as App, Part, Import, tempfile, os
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b21_25567/doc.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b21_25567/doc.FCStd")
 body = d.getObject("Body")
 def report(tag):
     tip = body.Tip

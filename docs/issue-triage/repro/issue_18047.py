@@ -1,6 +1,7 @@
 # Issue 18047: Cut of Box and Extrude001 (extrusion of Offset2D with Fill) fails with a fatal boolean error.
+import os
 import FreeCAD
-doc = FreeCAD.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b42/18047/boolean-problem.FCStd")
+doc = FreeCAD.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/18047/boolean-problem.FCStd")
 doc.recompute()
 for o in doc.Objects: print(o.Name, o.TypeId, o.isValid())
 ext = doc.getObject("Extrude001"); box = doc.getObject("Box")

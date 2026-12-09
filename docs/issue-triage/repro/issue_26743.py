@@ -1,7 +1,8 @@
 # Issue 26743: PartDesign Boolean in body "Koerper001" with body "Koerper" (both have BaseFeature)
 # pulls the base solid (Body002) into the Boolean group as well.
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/26743/boolean_base_feature.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/26743/boolean_base_feature.FCStd")
 target = doc.getObject("Body005")   # Koerper001
 tool = doc.getObject("Body004")     # Koerper (BaseFeature -> Body002)
 b = target.newObject("PartDesign::Boolean", "Boolean")

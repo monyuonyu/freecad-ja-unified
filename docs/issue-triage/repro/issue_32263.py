@@ -1,8 +1,9 @@
 # Issue 32263: sketch with a line symmetric about the V axis whose ends are on an arc centred at the origin.
 # True state: 1 DoF (the line can slide up/down along the arc); the Symmetric constraint is partly redundant.
 # Bug: the sketch is reported redundant on the Radius and as fully constrained at the same time.
+import os
 import glob, FreeCAD as App
-f = glob.glob("/home/shota/upstream-prep/issue-pilot/data/32263/x/*.FCStd")[0]
+f = glob.glob(os.environ.get("TRIAGE_PILOT", ".") + "/data/32263/x/*.FCStd")[0]
 d = App.openDocument(f)
 s = d.getObject("Sketch")
 r = s.solve()

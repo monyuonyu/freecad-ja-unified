@@ -1,7 +1,8 @@
 # Issue 27252: PolarPattern of a pad with negative taper fails/shows wrong result for some
 # occurrence counts (6, 3, 13...). Compare pattern volume with base and with n copies.
+import os
 import FreeCAD as App, Part
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/27252/Polar.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/27252/Polar.FCStd")
 pp, pad = doc.PolarPattern, doc.Pad
 print("OCC", Part.OCC_VERSION, "mode", getattr(pp, "TransformMode", None), "originals", [o.Name for o in pp.Originals])
 for o in doc.Objects: o.touch()

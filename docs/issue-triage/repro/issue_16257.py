@@ -14,7 +14,7 @@ def log(*a):
 def run():
     try:
         from pivy import coin
-        doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/16257/t.zip"); doc.recompute()
+        doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/16257/t.zip"); doc.recompute()
         Gui.updateGui()
         bad = []
         for o in doc.Objects:

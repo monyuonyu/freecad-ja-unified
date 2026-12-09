@@ -1,8 +1,9 @@
 # Issue 25982: Sketch001 takes Binder.Face8 as external geometry; Pad of it fails "Wire is not closed".
 # Also checks the suspected cause: the straight edge's 3D curve end (curve.Value(last)) differs
 # from its vertex point, and projectLine() in SketchObjectExternal.cpp uses the curve value.
+import os
 import FreeCAD as App, Part
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/25982/x_partdesign_external_face_wire_not_closed/partdesign_external_face_wire_not_closed.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/25982/x_partdesign_external_face_wire_not_closed/partdesign_external_face_wire_not_closed.FCStd")
 d.recompute()
 pad_ok = d.Pad.isValid()
 print("Pad status:", d.Pad.getStatusString())

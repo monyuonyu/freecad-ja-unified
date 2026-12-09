@@ -1,6 +1,7 @@
 # Issue 17807: STEP import with "merge compound" off drops wireframe edges (GEOMETRIC_CURVE_SET).
+import os
 import FreeCAD, Part, Import
-D = "/home/shota/upstream-prep/issue-pilot/dl/b42/17807/"
+D = os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/17807/"
 def free_edges(shape):
     return len(shape.Edges) - len(Part.Compound(shape.Faces).Edges) if shape.Faces else len(shape.Edges)
 bad = []

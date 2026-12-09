@@ -4,7 +4,7 @@
 #   ./run_gui.sh issue_26802.py 300 2>&1 | grep -c "QBrush: Incorrect use of TexturePattern"
 import FreeCAD as App, FreeCADGui as Gui, sys, os
 from PySide import QtWidgets
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/26802/doc.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/26802/doc.FCStd")
 pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
 hatches = [o.Name for o in doc.Objects if o.TypeId == "TechDraw::DrawHatch"]
 geoh = [o.Name for o in doc.Objects if o.TypeId == "TechDraw::DrawGeomHatch"]

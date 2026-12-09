@@ -1,6 +1,7 @@
 # Issue 21832: Part Fusion of a Draft polar array (of an Offset of a ruled surface) and a Sweep fails
+import os
 import FreeCAD as App, Part
-doc=App.openDocument('/home/shota/upstream-prep/issue-pilot/b3_2/dl/21832/Archimedes2.FCStd')
+doc=App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/21832/Archimedes2.FCStd')
 doc.recompute()
 for o in doc.Objects:
     if hasattr(o,'Shape') and o.TypeId!='Sketcher::SketchObject':

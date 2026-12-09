@@ -1,7 +1,8 @@
 # Issue 17994: arc (centre on origin) + line + coincident + symmetric about X axis:
 # sketch reported redundant in some positions, under-constrained in others.
+import os
 import FreeCAD as App
-f = "/home/shota/upstream-prep/issue-pilot/b4_0/files/17994/test-redundent-2.FCStd"
+f = os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/17994/test-redundent-2.FCStd"
 d = App.openDocument(f); d.recompute()
 s = d.getObject("Sketch")
 r0 = s.solve(); red0 = list(s.RedundantConstraints)

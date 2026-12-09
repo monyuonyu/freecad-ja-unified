@@ -1,7 +1,7 @@
 # Issue 29654: SubShapeBinder Offset=1 on this shape hangs (makeOffset2D).
 # Run under `timeout`; a hang means REPRODUCED (the wrapper prints that).
 import sys, time, FreeCAD as App, Part
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/data/29654/x/subshapebinder_offset_crash_test.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/data/29654/x/subshapebinder_offset_crash_test.FCStd")
 b = d.getObject("Binder")
 print("binder edges:", len(b.Shape.Edges), "faces:", len(b.Shape.Faces), "join", b.OffsetJoinType, flush=True)
 import os

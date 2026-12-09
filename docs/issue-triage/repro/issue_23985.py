@@ -1,7 +1,7 @@
 # Issue 23985: face (as given by the selection) -> toNurbs() -> Faces[0].isValid() segfaults.
 # Run each face in a child process so a segfault is observed, not fatal to the test.
 import FreeCAD as App, Part, sys, os, subprocess
-FILE = "/home/shota/upstream-prep/issue-pilot/dl/23985/t23_segfault_repro.FCStd"
+FILE = os.environ.get("TRIAGE_PILOT", ".") + "/dl/23985/t23_segfault_repro.FCStd"
 if len(sys.argv) > 2 and sys.argv[-2] == "--child":
     pass
 mode = os.environ.get("I23985_CHILD")
@@ -24,7 +24,7 @@ if mode:
 doc = App.openDocument(FILE); doc.recompute()
 targets = [o for o in doc.Objects if o.TypeId in ("PartDesign::AdditivePipe", "PartDesign::Body")]
 print("pipes:", [o.Name for o in targets])
-exe = sys.executable if "FreeCADCmd" in sys.executable else "/home/shota/freecad-src/build/release/bin/FreeCADCmd"
+exe = sys.executable if "FreeCADCmd" in sys.executable else os.environ.get("FREECADCMD", "FreeCADCmd")
 crashed = []
 for o in targets:
     for i in range(len(o.Shape.Faces)):

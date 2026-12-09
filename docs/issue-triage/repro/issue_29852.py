@@ -1,7 +1,7 @@
 # Issue 29852 (Roy-043's "normal link" variant): App::Link with ElementCount=4 and LinkCopyOnChange; give one element
 # its own value of a CopyOnChange property, save, reopen: does the element keep its own copy/value?
 import FreeCAD as App, os, tempfile
-src = "/home/shota/upstream-prep/issue-pilot/data/29852/roy/drill_bit_folder_normal_link.FCStd"
+src = os.environ.get("TRIAGE_PILOT", ".") + "/data/29852/roy/drill_bit_folder_normal_link.FCStd"
 d = App.openDocument(src)
 def show(d, tag):
     print(tag, [(e.Name, e.LinkCopyOnChange, e.LinkedObject.Name, round(float(e.d), 3) if hasattr(e.d, "__float__") else e.d,

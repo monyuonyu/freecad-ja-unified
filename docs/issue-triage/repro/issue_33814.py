@@ -1,6 +1,7 @@
 # Issue 33814: PD Pad on the end face of an additive pipe/loft adds nothing (worked in 1.1.0).
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/data/33814/part-additive-problem.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/data/33814/part-additive-problem.FCStd")
 pad = d.getObject("Pad"); base = d.getObject("AdditivePipe")
 for o in d.Objects: o.touch()
 d.recompute()

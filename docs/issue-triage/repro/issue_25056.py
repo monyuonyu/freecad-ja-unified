@@ -1,6 +1,7 @@
 # Issue 25056: Shape From Mesh with "Sew shape" produces degenerate edges.
+import os
 import FreeCAD as App, Part, Mesh
-F = "/home/shota/upstream-prep/issue-pilot/b2_2/dl/25056/SewShapeDegenerateEdges.FCStd.FCStd"
+F = os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/25056/SewShapeDegenerateEdges.FCStd.FCStd"
 doc = App.openDocument(F)
 meshes = [o for o in doc.Objects if o.isDerivedFrom("Mesh::Feature")]
 print("mesh objects:", [(m.Name, m.Mesh.CountFacets) for m in meshes])

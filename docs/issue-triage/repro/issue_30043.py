@@ -2,7 +2,7 @@
 # so with multiplier 10 the text shows 10x too large. Expected ScaleMultiplier 1 for imported texts.
 import os, FreeCAD as App, FreeCADGui as Gui
 from PySide import QtCore
-LOG = open("/home/shota/upstream-prep/issue-pilot/repro/issue_30043.log", "w")
+LOG = open(os.environ.get("TRIAGE_PILOT", ".") + "/repro/issue_30043.log", "w")
 def log(*a):
     LOG.write(" ".join(map(str, a)) + "\n"); LOG.flush()
 def run():
@@ -15,7 +15,7 @@ def run():
             h.SetInt("DxfImportMode", mode)
             import importDXF
             d = App.newDocument("M%d" % mode)
-            importDXF.insert("/home/shota/upstream-prep/issue-pilot/data/30043/FC-text-height-import.dxf", d.Name)
+            importDXF.insert(os.environ.get("TRIAGE_PILOT", ".") + "/data/30043/FC-text-height-import.dxf", d.Name)
             d.recompute()
             texts = [o for o in d.Objects if hasattr(o, "Proxy") and o.Proxy.__class__.__name__ == "Text"]
             for t in texts:

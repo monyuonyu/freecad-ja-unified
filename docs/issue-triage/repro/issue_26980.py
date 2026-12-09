@@ -1,7 +1,8 @@
 # Issue 26980: a line attached to a projected (external) line - coincident to its start and
 # point-on-object - collapses to a point when a Horizontal constraint is added.
+import os
 import FreeCAD as App, Part, Sketcher
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/26980/doc.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/26980/doc.FCStd")
 doc.recompute()
 s = doc.Sketch001
 e = s.ExternalGeo[2]

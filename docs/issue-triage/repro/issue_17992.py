@@ -1,7 +1,8 @@
 # Issue 17992: external geometry from Body001.Edge21 in Sketch003 turns from Circle to Ellipse after
 # changing Sketch002 constraint (Edge10 distance 8 -> 6), then the external geometry breaks.
+import os
 import FreeCAD as App, Part
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_1/dl/17992/Unnamed.fcstd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/17992/Unnamed.fcstd")
 doc.recompute()
 b = doc.getObject("Draft"); s3 = doc.getObject("Sketch003"); s2 = doc.getObject("Sketch002")
 e = b.Shape.Edge21

@@ -1,8 +1,9 @@
 # Issue 17046: the C++ DXF importer ignores the extrusion direction (gc 210) of 2D polylines, so
 # LWPOLYLINEs with normal (0,0,-1) come in mirrored. Compare imported vertex positions with the OCS->WCS
 # expectation (normal -Z: X_wcs = -X_ocs).
+import os
 import FreeCAD as App, Part, Import
-P = "/home/shota/upstream-prep/issue-pilot/b4_1/dl/17046/Seite.dxf"
+P = os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/17046/Seite.dxf"
 lines = [l.strip() for l in open(P, errors="replace").read().splitlines()]
 pairs = list(zip(lines[0::2], lines[1::2]))
 ents, cur = [], None

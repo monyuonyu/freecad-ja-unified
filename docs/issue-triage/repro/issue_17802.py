@@ -1,6 +1,7 @@
 # Issue 17802: Pocket (Symmetric, Through all) from Sketch003 fails with "Removing splitter failed" when Refine is on.
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/17802/berry-picker.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/17802/berry-picker.FCStd")
 doc.recompute()
 body = doc.getObject("Body"); sk = doc.getObject("Sketch003")
 print("body tip", body.Tip.Name, "valid", body.Shape.isValid(), "vol", round(body.Shape.Volume, 2))

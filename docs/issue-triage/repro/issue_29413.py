@@ -1,4 +1,5 @@
 # Issue 29413: Part Explode Compound / CompoundFilter (single item) drops the child's Placement
+import os
 import FreeCAD as App, Part
 import CompoundTools.CompoundFilter as CF
 doc = App.newDocument("t")
@@ -23,7 +24,7 @@ if abs(bb_orig.XMin - bb_f.XMin) > 1e-6 or abs(bb_orig.YMin - bb_f.YMin) > 1e-6:
 else:
     print("NOT_REPRODUCED: filtered item stays at its placement")
 # reporter's file: item 0 is a box at x=-15
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/data/29413/explodecompoundbug1.zip")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/data/29413/explodecompoundbug1.zip")
 g = d.getObject("CompoundFilter"); g.items = "0"; d.recompute()
 print("reporter file item0 XMin:", g.Shape.BoundBox.XMin, "(expected -15)")
 print("REPRODUCED (file)" if abs(g.Shape.BoundBox.XMin + 15) > 1e-6 else "NOT_REPRODUCED (file)")

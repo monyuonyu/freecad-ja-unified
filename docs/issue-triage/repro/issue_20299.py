@@ -1,7 +1,7 @@
 # Issue 20299: importXLSX drops "shared" (dragged) formulas: cells E5,E6 empty
 import FreeCAD as App, sys, os
 import importXLSX
-path='/home/shota/upstream-prep/issue-pilot/b3_2/dl/20299/bug_demo.xlsx'
+path=os.environ.get("TRIAGE_PILOT", ".") + '/b3_2/dl/20299/bug_demo.xlsx'
 doc=App.newDocument("x")
 importXLSX.insert(path, doc.Name)
 doc.recompute()

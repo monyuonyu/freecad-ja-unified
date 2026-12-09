@@ -1,9 +1,10 @@
 # Issue 23347: loading the attached project aborts with uncaught Standard_ConstructionError (macOS report; Detail2 suspected).
 # Headless: open the file (the reported abort happens on load), then recompute only the TechDraw pages/views.
 # (A full forced recompute of every object ran > 10 min on this laptop, so it is not done here.)
+import os
 import FreeCAD as App, time, sys
 t = time.time()
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/23347/file.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/23347/file.FCStd")
 print("opened", doc.Name, "objects", len(doc.Objects), "%.0fs" % (time.time() - t)); sys.stdout.flush()
 td = [o for o in doc.Objects if o.TypeId.startswith("TechDraw::")]
 print("TechDraw objects:", [(o.Name, o.Label, o.TypeId) for o in td if "Detail" in o.TypeId or "Detail" in o.Label]); sys.stdout.flush()

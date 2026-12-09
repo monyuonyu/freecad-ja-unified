@@ -1,6 +1,7 @@
 # Issue 16933: Part_Section of an extruded sketch with a plane gives a wire that is "not closed".
+import os
 import FreeCAD, Part
-doc = FreeCAD.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b42/16933/part_section_bug.FCStd")
+doc = FreeCAD.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/16933/part_section_bug.FCStd")
 doc.recompute()
 for o in doc.Objects: print(o.Name, o.TypeId, o.isValid(), o.getStatusString())
 secs = [o for o in doc.Objects if o.TypeId == "Part::Section"]

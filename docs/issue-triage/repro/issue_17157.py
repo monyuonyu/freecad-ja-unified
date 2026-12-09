@@ -1,7 +1,8 @@
 # Issue 17157: TechDraw iso view of a Group of two touching bodies shows lines that should be hidden;
 # with a fused source the view is right. Compare visible edges.
+import os
 import FreeCAD as App, glob, Part, TechDraw
-f = glob.glob("/home/shota/upstream-prep/issue-pilot/b4_0/files/17157/**/*.FCStd", recursive=True)[0]
+f = glob.glob(os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/17157/**/*.FCStd", recursive=True)[0]
 d = App.openDocument(f)
 d.recompute()
 page = d.getObject("Page")

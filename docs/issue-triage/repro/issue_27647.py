@@ -6,7 +6,7 @@ import FreeCAD as App, sys
 if App.GuiUp:
     sys.stdout = open('/tmp/issue_27647.log', 'w')
 import ArchSectionPlane
-F = "/home/shota/upstream-prep/issue-pilot/files01/27647/doc.FCStd"
+F = os.environ.get("TRIAGE_PILOT", ".") + "/files01/27647/doc.FCStd"
 def svg(mode, drop):
     doc = App.openDocument(F)
     for n in drop:

@@ -4,7 +4,7 @@
 # a path is picked, which is expected (the same as a helix with default values).
 import os, FreeCAD as App, FreeCADGui as Gui, Part, Sketcher
 from PySide import QtCore, QtWidgets
-LOG = open("/home/shota/upstream-prep/issue-pilot/repro/issue_28953.log", "w")
+LOG = open(os.environ.get("TRIAGE_PILOT", ".") + "/repro/issue_28953.log", "w")
 def log(*a):
     LOG.write(" ".join(map(str, a)) + "\n"); LOG.flush()
 def run():

@@ -1,8 +1,9 @@
 # Issue 25173: Sketch002 (on DatumPlane001, FlatFace on ReferenceCut.Face9) jumps when the
 # spreadsheet angle schaaf_helling is stepped by 1 degree. Step 43..47 and watch the plane's
 # normal and in-plane X axis.
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/25173/x_nieuwe-schaaf.6FCStd/nieuwe-schaaf 6FCStd.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/25173/x_nieuwe-schaaf.6FCStd/nieuwe-schaaf 6FCStd.FCStd")
 sh = [o for o in d.Objects if o.TypeId == "Spreadsheet::Sheet"][0]
 cell = sh.getCellFromAlias("schaaf_helling")
 prev = None; jumps = []

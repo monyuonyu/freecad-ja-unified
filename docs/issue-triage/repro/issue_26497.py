@@ -3,7 +3,7 @@
 # what a TechDraw view of it actually projects (front view: X/Z only, so use a Top view
 # where the two copies are separated in Y).
 import FreeCAD as App, Part, TechDraw
-F = "/home/shota/upstream-prep/issue-pilot/b2_0/dl/26497/x_212-017-000-01.Ag.Spr.BrkAwy.Adt.Brk.-.Copy/212-017-000-01 Ag Spr BrkAwy Adt Brk - Copy.FCStd"
+F = os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/26497/x_212-017-000-01.Ag.Spr.BrkAwy.Adt.Brk.-.Copy/212-017-000-01 Ag Spr BrkAwy Adt Brk - Copy.FCStd"
 d = App.openDocument(F)
 p = d.Part001
 s = Part.getShape(p)

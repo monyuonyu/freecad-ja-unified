@@ -1,8 +1,9 @@
 # Issue 29677: Sketcher external geometry projected wrongly.
 # Sketch044 projects Pocket006 Edge17 (a planar BSpline in a plane perpendicular to the sketch).
 # The projected line must join the projected end points of the edge; on the bad build it is horizontal.
+import os
 import FreeCAD as App
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/data/29677/geometry_issue.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/data/29677/geometry_issue.FCStd")
 s = d.getObject("Sketch044")
 s.touch(); d.recompute()
 obj, subs = s.ExternalGeometry[0]

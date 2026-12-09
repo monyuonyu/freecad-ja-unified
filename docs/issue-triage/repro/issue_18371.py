@@ -1,7 +1,8 @@
 # Issue 18371: in egg.FCStd a Hole (subtractive) adds material / a Pad removes material. The base model is
 # built from a BSpline sweep and is reported as defective. Checks volume change sign of each feature and validity.
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_1/dl/18371/egg.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/18371/egg.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 wrong = []

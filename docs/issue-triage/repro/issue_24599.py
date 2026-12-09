@@ -1,7 +1,8 @@
 # Issue 24599: Core DatumPlane attached "Tangent to surface" (vertex + XY plane) comes out
 # rotated 180 deg about the plane normal compared to the plane it is attached to.
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/24599/Example001.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/24599/Example001.FCStd")
 doc.recompute()
 for o in doc.Objects:
     if hasattr(o, "MapMode") and o.MapMode != "Deactivated":

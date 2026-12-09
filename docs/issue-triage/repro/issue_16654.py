@@ -1,6 +1,7 @@
 # Issue 16654: Part Fillet fails on the refined shape but works on the same edges of the unrefined shape
+import os
 import FreeCAD as App, glob
-f = glob.glob("/home/shota/upstream-prep/issue-pilot/b4_0/files/16654/**/*.FCStd", recursive=True)[0]
+f = glob.glob(os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/16654/**/*.FCStd", recursive=True)[0]
 d = App.openDocument(f); d.recompute()
 f1, f2 = d.getObject("Fillet001"), d.getObject("Fillet002")
 for fo in (f1, f2):

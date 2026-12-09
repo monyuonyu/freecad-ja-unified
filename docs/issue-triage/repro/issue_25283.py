@@ -1,7 +1,8 @@
 # Issue 25283: after deleting a feature before a PartDesign Boolean cut, the Boolean
 # result is wrong until something forces it to recompute again.
+import os
 import FreeCAD as App
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_2/dl/25283/boolean-recompute-bug.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_2/dl/25283/boolean-recompute-bug.FCStd")
 doc.recompute()
 def rep(tag):
     b = doc.Boolean

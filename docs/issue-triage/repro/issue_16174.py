@@ -1,6 +1,7 @@
 # Issue 16174: Pad "Up to face" -- does the Reversed option change anything?
+import os
 import FreeCAD
-doc = FreeCAD.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b42/16174/test1.FCStd")
+doc = FreeCAD.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/16174/test1.FCStd")
 doc.recompute()
 p = doc.getObject("Pad001")
 print("Pad001 Type", p.Type, "SideType", getattr(p, "SideType", None), "Reversed", p.Reversed, "UpToFace", p.UpToFace, "valid", p.isValid())

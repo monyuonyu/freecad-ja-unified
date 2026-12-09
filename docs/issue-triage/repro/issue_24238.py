@@ -1,7 +1,8 @@
 # Issue 24238: Trim of the circle near external lines removes the whole circle.
 # Check: does trim delete the circle, and do the external lines actually reach the circle?
+import os
 import FreeCAD as App, math
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/files01/24238/doc.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/files01/24238/doc.FCStd")
 s = doc.Sketch129
 circ = s.Geometry[0]
 R = circ.Radius

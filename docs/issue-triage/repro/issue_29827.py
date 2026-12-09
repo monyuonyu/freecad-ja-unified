@@ -1,7 +1,8 @@
 # Issue 29827: a sketch made on a face of an outside object gets a ShapeBinder copy that sits offset.
 # Checks the reporter's saved result (made by the GUI workflow): the binder copy should coincide with its source.
+import os
 import glob, FreeCAD as App
-d = App.openDocument(glob.glob("/home/shota/upstream-prep/issue-pilot/data/29827/x/*.FCStd")[0])
+d = App.openDocument(glob.glob(os.environ.get("TRIAGE_PILOT", ".") + "/data/29827/x/*.FCStd")[0])
 src = d.getObject("Part__Feature404"); b = d.getObject("CopyPart__Feature404")
 d.recompute()
 def gbb(o):

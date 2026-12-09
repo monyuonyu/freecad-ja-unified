@@ -1,7 +1,8 @@
 # Issue 24400: Part Compound made from tree-selected objects ignores groups/containers.
 # Compound.Links = [Group(Box), Cylinder]; Compound001.Links = [BuildingPart (BIM container)].
+import os
 import FreeCAD as App, Part
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/24400/Compaund_Problem.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/24400/Compaund_Problem.FCStd")
 for o in d.Objects: o.touch()
 d.recompute()
 for c in (d.Compound, d.Compound001):

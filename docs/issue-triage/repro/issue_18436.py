@@ -1,8 +1,9 @@
 # Issue 18436: Pad "UpToFace" onto a cylindrical face stops at the first frontier, so the prism does not
 # fill the whole way to the curved face (gap / partial contact). Checks, for each UpToFace pad, whether the
 # whole prism bottom lies on the target face (distance of the prism's lowest face vertices to the face).
+import os
 import FreeCAD as App, Part
-doc = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_1/dl/18436/PadToCylindrical.FCStd")
+doc = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/18436/PadToCylindrical.FCStd")
 for o in doc.Objects: o.touch()
 doc.recompute()
 bad = []

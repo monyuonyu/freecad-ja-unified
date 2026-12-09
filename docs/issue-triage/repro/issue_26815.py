@@ -1,8 +1,9 @@
 # Issue 26815: Mirrored018 (Base XZ plane, after Fillet022) - refine fails with an empty message.
 # 1.0.2 turned this into an error; upstream dev only prints "Refine failed:".
 # Here we check whether refine (modelRefine / removeSplitter) fails on the mirrored result.
+import os
 import FreeCAD as App, Part
-F = "/home/shota/upstream-prep/issue-pilot/files01/26815/broken-mirror-minimal.1.0.2.FCStd"
+F = os.environ.get("TRIAGE_PILOT", ".") + "/files01/26815/broken-mirror-minimal.1.0.2.FCStd"
 doc = App.openDocument(F)
 for o in doc.Objects:
     o.touch()

@@ -1,5 +1,6 @@
 # Issue 15996: sketch made from imported SVG (Draft2Sketch) shows empty in sketch edit mode.
 # GUI: open the reporter's file, enter edit mode, count curve points drawn in the scene. Log -> /tmp/b40/15996.log
+import os
 import FreeCAD as App, FreeCADGui as Gui, traceback
 from PySide import QtCore
 from pivy import coin
@@ -12,7 +13,7 @@ def coords(node):
     sa.apply(node); return sum(p.getTail().point.getNum() for p in sa.getPaths())
 res = "NOT_REPRODUCED"
 try:
-    d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b4_0/files/15996/a/RVC_Enduro2024.FCStd")
+    d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b4_0/files/15996/a/RVC_Enduro2024.FCStd")
     sk = [o for o in d.Objects if o.TypeId == "Sketcher::SketchObject"][0]
     P("sketch", sk.Name, "geometry", sk.GeometryCount, "constraints", sk.ConstraintCount, "short bsplines", sorted(round(g.length(), 6) for g in sk.Geometry)[:4])
     Gui.activateWorkbench("SketcherWorkbench")

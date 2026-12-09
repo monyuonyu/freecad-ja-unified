@@ -7,7 +7,7 @@ def events(ms):
     loop = QtCore.QEventLoop(); QtCore.QTimer.singleShot(ms, loop.quit); loop.exec_()
 try:
     t = tempfile.mkdtemp(); f = os.path.join(t, "open_modified2.FCStd")
-    shutil.copy("/home/shota/upstream-prep/issue-pilot/dl/b30_19029/open_modified2.FCStd", f)
+    shutil.copy(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b30_19029/open_modified2.FCStd", f)
     d = App.openDocument(f); events(3000)
     g = Gui.getDocument(d.Name)
     touched = [o.Name for o in d.Objects if "Touched" in o.State]

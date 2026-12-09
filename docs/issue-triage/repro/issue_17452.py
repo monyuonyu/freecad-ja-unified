@@ -1,7 +1,8 @@
 # Issue 17452: a second PartDesign fillet on an edge adjacent to a first fillet rounds an extra edge (Fillet_1)
 # or fails with BRep_API: command not done (Fillet_2).
+import os
 import FreeCAD as App, Part
-D = "/home/shota/upstream-prep/issue-pilot/b4_1/dl/17452/"
+D = os.environ.get("TRIAGE_PILOT", ".") + "/b4_1/dl/17452/"
 def info(sh):
     cyl = [f for f in sh.Faces if f.Surface.__class__.__name__ != "Plane"]
     return "faces=%d nonplanar=%d vol=%.3f valid=%s" % (len(sh.Faces), len(cyl), sh.Volume, sh.isValid())

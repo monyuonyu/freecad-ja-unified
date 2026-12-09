@@ -1,7 +1,8 @@
 # Issue 15671: SubShapeBinder of a sketch drops the sketch's points in the reporter's file
 # (but keeps them in a fresh document).
+import os
 import FreeCAD, Part
-doc = FreeCAD.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b42/15671/Core.FCStd")
+doc = FreeCAD.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/15671/Core.FCStd")
 doc.recompute()
 def free_pts(sh):
     ev = set()

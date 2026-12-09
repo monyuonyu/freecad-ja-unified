@@ -2,7 +2,7 @@
 # Body002 (inside Part004, which is moved) is active; pick a face of the outside rail and make a new sketch.
 import os, glob, FreeCAD as App, FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-LOG = open("/home/shota/upstream-prep/issue-pilot/repro/issue_30087.log", "w")
+LOG = open(os.environ.get("TRIAGE_PILOT", ".") + "/repro/issue_30087.log", "w")
 def log(*a):
     LOG.write(" ".join(map(str, a)) + "\n"); LOG.flush()
 def poke():
@@ -14,7 +14,7 @@ def poke():
             w.accept()
 def run():
     try:
-        d = App.openDocument(glob.glob("/home/shota/upstream-prep/issue-pilot/data/30087/x/*.FCStd")[0])
+        d = App.openDocument(glob.glob(os.environ.get("TRIAGE_PILOT", ".") + "/data/30087/x/*.FCStd")[0])
         d.recompute()
         Gui.activateWorkbench("PartDesignWorkbench")
         body = d.getObject("Body")

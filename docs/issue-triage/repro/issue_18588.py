@@ -1,8 +1,9 @@
 # Issue 18588: a Mirrored of subtractive helices fails to remove material in places.
 # Check: the mirrored cut must remove as much material as the helices it mirrors.
+import os
 import FreeCAD, time
 t0 = time.time()
-doc = FreeCAD.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b42/18588/InfinityAchse_002a.FCStd")
+doc = FreeCAD.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b42/18588/InfinityAchse_002a.FCStd")
 doc.recompute()
 print("recompute %.1fs" % (time.time() - t0))
 for o in doc.Objects:

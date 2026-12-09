@@ -1,7 +1,8 @@
 # Issue 26209: TechDraw.findShapeOutline() on Pocket.Face9 returns only part of the face outline.
 # Check: the XY bounding box of the returned outline vs. the face's own XY bounding box.
+import os
 import FreeCAD as App, Part, TechDraw
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/b2_0/dl/26209/double_spline_sweep_cut.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/b2_0/dl/26209/double_spline_sweep_cut.FCStd")
 sub = d.Pocket.Shape.Face9
 # Face.BoundBox is inflated by huge vertex tolerances (up to 2119 mm) in this shape, so take
 # the extent from points sampled on the face's edges instead.

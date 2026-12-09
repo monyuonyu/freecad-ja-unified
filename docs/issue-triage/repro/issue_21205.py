@@ -1,7 +1,8 @@
 # Issue 21205: a closed DXF spline (slot shape) is imported with an irregularity.
 # Compare each imported spline with the curve built directly from the DXF poles/knots.
+import os
 import FreeCAD as App, Part, Import
-F = "/home/shota/upstream-prep/issue-pilot/dl/b30_21205/spline-slots-2000.dxf"
+F = os.environ.get("TRIAGE_PILOT", ".") + "/dl/b30_21205/spline-slots-2000.dxf"
 lines = [l.strip() for l in open(F, encoding="latin1").read().splitlines()]
 pairs = list(zip(lines[0::2], lines[1::2]))
 refs = []

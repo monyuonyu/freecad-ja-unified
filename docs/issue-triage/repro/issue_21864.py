@@ -1,8 +1,9 @@
 # Issue 21864: a body with subtractive helixes cannot be cut (TechDraw section on the XZ plane
 # shows a plain projection). Cut the saved Body shape with a half-space box at y=0, as a section does.
+import os
 import FreeCAD as App, Part, time
 t0 = time.time()
-d = App.openDocument("/home/shota/upstream-prep/issue-pilot/dl/b30_21864/base testa.FCStd")
+d = App.openDocument(os.environ.get("TRIAGE_PILOT", ".") + "/dl/b30_21864/base testa.FCStd")
 bodies = [o for o in d.Objects if o.TypeId == "PartDesign::Body"]
 print("opened in %.1fs, bodies %s" % (time.time() - t0, [b.Name for b in bodies]))
 b = bodies[0]; sh = b.Shape
