@@ -24,5 +24,7 @@ open(p, "w", encoding="utf-8", newline="").write(s)
 PY
   fi
 done
+# 設計の検査のヘルプは本体の中が正本（配布物に入る）。公開の docs にも同じものを置く
+cp "$SRC/src/Mod/Unified/design-check.md" "$HERE/docs/design-check.md"
 git -C "$SRC/src/3rdParty/OndselSolver" format-patch -q "$ONDSEL_BASE"..HEAD -o "$HERE/patches/ondselsolver"
 echo "freecad: $(ls "$HERE"/patches/freecad | wc -l)  ondselsolver: $(ls "$HERE"/patches/ondselsolver | wc -l)"
