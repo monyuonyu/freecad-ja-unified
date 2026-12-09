@@ -506,6 +506,7 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 - 「ねじを置く」を道具の列と Ctrl+K の検索に入れた
 - C ロケール（LANG=C の ssh・サービス・コンテナ）でも、日本語のファイル名・フォルダ名が壊れない。Python の UTF-8 Mode を入れる
 - 設計の検査の説明を書いた → [docs/design-check.md](docs/design-check.md)
+- コマンドラインの形式変換（`-o`、777 通り）を測り直した。`-o` で FCStd・PDF・WRL・3D からの SVG も書け、黙って欠ける組み合わせは 145 → 0、そのまま使える組み合わせは 95 → 289 → [docs/conversion/matrix-0.10.1.md](docs/conversion/matrix-0.10.1.md)
 - **浮いている部品・つながっていない部品**（`--design-check contact`、`all` にも入る）:
   - 0.1 mm 以内で何にも触れていない部品を、いちばん近い部品とすき間つきで出す。
   - 基準（`--ground "F1_*"`）とつながらない部品のかたまりを出す。
