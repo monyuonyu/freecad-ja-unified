@@ -79,6 +79,27 @@ command line and from scripts. Kept as patches on top of FreeCAD; not submitted 
     `squashfs-root/AppRun freecadcmd …`（画面ありは `squashfs-root/AppRun`）で起動する
 - Windows: `FreeCAD_<版>-Windows-x86_64-installer.exe`（インストーラー）または `.7z`（展開して `bin/FreeCAD.exe`）
 
+### 入れ方（Linux のランチャー）
+
+ランチャーは `freecad-plus`（画面あり）と `freecadcmd-plus`（コマンドライン）の 2 つ。どちらも
+`~/.local/share/freecad-plus/current` という 1 本のリンクの先を起動するので、2 つが別々の版を指すことはない。
+
+```sh
+chmod +x FreeCAD_<版>-Linux-x86_64.AppImage
+./FreeCAD_<版>-Linux-x86_64.AppImage freecadcmd --install-launchers   # ~/.local/bin に 2 つ作る
+freecadcmd-plus --check-update        # 新しい版があるか（gh も curl も要らない。あれば終了コード 10）
+freecadcmd-plus --update ~/opt/freecad-plus   # 取ってきて SHA256 を確かめ、ランチャーを新しい版に切り替える
+```
+
+- FUSE の無い環境（WSL の一部・コンテナ）では、`--install-launchers` と `--update` が AppImage を
+  `~/.local/share/freecad-plus/versions/<版>/squashfs-root` に展開して、そちらを指す（毎回の展開待ちが無い）。
+  展開済みのフォルダを渡すこともできる: `squashfs-root/AppRun freecadcmd --install-launchers $PWD/squashfs-root`
+- `~/.local/bin` に前からある freecad-plus の版を指すランチャー（`freecad-ja`・`freecadcmd-ja` など、
+  freecad-plus・freecad-ja・ja-unified の AppImage を起動するリンクや短いスクリプト）も、同じ形に書き直して新しい版に向ける。
+  本家 FreeCAD の AppImage を指すもの、ほかのプログラムのファイルには触れない
+- `--check-update` は、各ランチャーがどの版を起動するかも出し、版がばらばらなら知らせる
+- ダウンロードだけにしたいときは `--update <フォルダ> --no-launchers`
+
 署名はしていないので、Windows では SmartScreen の警告が出る（「詳細情報」→「実行」）。
 
 設定・マクロ・ウィンドウの配置は本家の FreeCAD と別の場所（`freecad-plus`。0.9.15 までは `FreeCAD-ja-unified`）に置く。Windows のインストーラーも
@@ -289,12 +310,38 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 | スクリプトに引数を渡す | — | `FreeCADCmd a.py -- x y`（`--` の後ろが `sys.argv`）。`FreeCADCmd a.py x` で `x` がファイルでないときは「`script.py -- x` で渡す」と案内する |
 | `Mesh.addFacets(shape.tessellate(d))` | 接した箱どうしの面を**黙って捨てる**（52 個の箱で 624 → 12 面） | 全部入れる（`check=True` のときだけ捨て、数を警告） |
 
+### 部品の取り込み・配置・質量（0.10.1）
+
+試用の報告（2026-12-09）から。メーカーの STEP は向きも原点もばらばらで、回転を試行錯誤で決めていた。
+
+| | 使い方 |
+|---|---|
+| STEP の中身を見る | `freecadcmd-plus --step-info tnut.step`（外形・慣性の主軸・円筒面の軸と半径と長さ・向きごとの平面・取付面の候補（広い面と穴のある面）。面の名前 `Face12` つき）。`--json` で標準出力に JSON、`-o info.json` でファイルに |
+| 面と軸で置く | スクリプト: `MatePlace.place(nut, face_on=("TNut.Face1", "Rail.Face4"), axis_to=("TNut.Face11", "Plate.Face7"), offset=0)`。向きだけ合わせるときは `parallel=("TNut.Edge2", (1, 0, 0))`。2 つの拘束を満たす回転のうち最小のものを選び、残りの誤差（面の角度・距離、軸の角度・距離）を返す。拘束で決まらない分（溝に沿った位置など）は `ref`（部品の基準点。`"center"` で外形の中心）を `at` にできるだけ近づける。コマンド: `--place place.json`（置いて保存） |
+| はまっているか確かめる | `MatePlace.fit_check(nut, [rail])` / `--fit-check "TNut,Rail"`。食い込みの体積と深さ、向かい合う平面ごとのすきま（負なら食い込み）、軸の合う円筒の半径のすきま。溝の中で 90° 回った T ナットは「食い込み」になる。食い込みがあれば終了コード 1 |
+| 同じ STEP を何度も読まない | `StepTools.read("tnut.step")` / `StepTools.insert("tnut.step", doc)`: 同じパス・更新時刻・大きさなら 1 回目の形を使い回す（`Part.read` 自体は変えていない）。穴 48 個の板（面 158、STEP 170 KB）で `Part.read` は毎回 172 ms、2 回目からは 0.05 ms（同じ板を 30 個置いて 0.14 秒、`Part.read` なら 5.2 秒） |
+| 質量と重心 | `--mass`（部品ごとの材質・密度・質量・重心、まとまりごと、全体）。`--json`、`--mass mass.json`。材質は `MassReport.set_material(部品, "A5052")`（プロパティ MaterialName）、ラベルの材質記号（`架台_SUS304`）、`--mass-density map.json`（`{"Frame*": "A6063", "Motor*": {"mass": 1.2}}`）の順で決め、無ければ鋼 7850 kg/m³ とみなして名前を出す。鋼・SUS304・A5052・A6063・POM・ABS など 40 種の表を持つ |
+| 進み具合と時間 | `--render`・`--export-web`・`--export-drawings`・`--design-check`・`--mass` などは、手順ごとの開始と所要時間（「進行: 絵 a.png 3.2 秒（開始から 12.5 秒）」）を標準エラーに出す（既定）。`--quiet` で出さない。標準出力の JSON はそのまま |
+| `--export-web` を軽く | 小さい部品（模型の対角の 3 % まで、ねじ・ナット・座金）は 6 倍粗い三角形で書く（既定）。`--web-small 40,8`（40 mm まで 8 倍）、`--web-small 0` で切る。M3 ねじ 200 本と板 1 枚の合成モデルで 2.47 MB → 0.91 MB |
+| `--design-check` の出力 | JSON（`--json` は要らない。付けてもよい） |
+
+`--help` の終わりに「よくある使い方」（STEP の取り込み → 配置 → 確認、図面の出力、調べる → 直す → 調べる）を足した。
+
+### 保存のときのバックアップ（*.FCBak）
+
+本家の設定（編集 → 設定 → 一般 → 文書の「バックアップを作る」「数」）に、次の 2 つを足した。設定の画面は「編集 → 設定 → 標準 → バックアップ」。
+
+- **git の作業フォルダの中のファイルでは作らない**（`Document/NoBackupInGit`、既定で入）: ファイルのあるフォルダかその上に `.git` があれば、バックアップを作らない（履歴は git にある）。git の外では本家と同じ
+- **置き場所**（`Document/BackupFolder`）: 空ならファイルと同じフォルダ（本家と同じ、既定）。`.freecad-backup` のような名前ならファイルの横のそのフォルダ、絶対パスならそこへまとめる
+
+スクリプトからは `App.ParamGet("User parameter:BaseApp/Preferences/Document").SetString("BackupFolder", ".freecad-backup")` など。
+
 ### 終了コード（コマンドライン）
 
 | 終了コード | いつ |
 |---|---|
 | 0 | うまくいった（`--design-check` はエラーが無い。警告・情報だけなら 0） |
-| 1 | オプションの誤り・開けない／読めない／書けないファイル（`-o` で書くものが無いときも）・スクリプトの例外・`--design-check` でエラー（`--strict` なら警告でも）・`--sweep` で当たった・ファイルを 2 つ以上渡して検査や書き出しを頼んだ |
+| 1 | オプションの誤り・開けない／読めない／書けないファイル（`-o` で書くものが無いときも）・スクリプトの例外・`--design-check` でエラー（`--strict` なら警告でも）・`--sweep` で当たった・`--fit-check`（`--place` の `fit`）で食い込みがあった・ファイルを 2 つ以上渡して検査や書き出しを頼んだ |
 | n | スクリプトが `sys.exit(n)` した値 |
 | 10 | `--check-update`: 新しい版が出ている |
 
