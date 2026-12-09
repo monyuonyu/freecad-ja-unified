@@ -59,7 +59,7 @@ command line and from scripts. Kept as patches on top of FreeCAD; not submitted 
 - `--export-svg` / `--export-pptx`（隠れ線を消した 2D）、`--export-drawings out.pdf`（図面の PDF。`--line-width 0.25` で線の太さ、`--check-layout` で枠・表題欄へのはみ出しを知らせる）
 - `--export-web model.html`（ブラウザで回して見る 3D。1 つの HTML で、ネットなし・スマホでも。`--web-simplify fasteners` でねじ類を軽く）
 - `--gui-script work.py -- 引数`（画面の機能が要るスクリプトを画面なしで。出力とエラーはそのまま）
-- `--interference`（干渉検査。300 部品で約 1 秒）、`--design-check`（設計の検査を JSON で。`--ignore-pairs` でわざと当てた組を外す、`--sweep` で動く部品を回しながら干渉を調べる）
+- `--interference`（干渉検査。300 部品で約 1 秒）、`--design-check`（設計の検査を JSON で。`--ignore-pairs` でわざと当てた組を外す、`--sweep` で動く部品を回しながら干渉を調べる、`--no-ignore` で除外を効かせずに最終確認。→ [docs/design-check.md](docs/design-check.md)）
 - DWG（AutoCAD）を R2018 まで読み書き、Jw_cad の図面（JWW）を開く
 
 ![面をクリックすると、その横に次の操作が出る](docs/images/08_face_actions.png)
@@ -164,6 +164,8 @@ OK で確定（「元に戻す」1 回で戻る）、キャンセルか Esc で�
 基板 CAD の DRC のように、モデル全体の間違いを一覧にする。失敗した手順・部品どうしの干渉・スケッチの拘束の矛盾・
 浮いた部品・形を見失った図面の寸法など。行を選ぶと部品に寄って、場所に赤い印が出る。
 ステータスバーには常に結果（「検査: エラー 2・警告 2」）が出る。
+「わざと」として除外した指摘があるあいだは緑の OK にはならず「検査: OK（除外 3）」と出て、一覧の最後に灰色で残る。
+除外の見直し方・戻し方と出荷前の最終確認（`--design-check --no-ignore`）→ [docs/design-check.md](docs/design-check.md)
 
 ![設計の検査](docs/images/09_design_check.png)
 
