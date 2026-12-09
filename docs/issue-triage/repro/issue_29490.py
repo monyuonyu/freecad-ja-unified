@@ -3,7 +3,6 @@
 # Make a 10 mm box, a view and a distance dimension with an equal tolerance of 0.05 mm, and read the
 # dimension text (getText) with units hidden and shown.
 import FreeCAD, os
-from PySide import QtCore
 doc = FreeCAD.newDocument("td")
 box = doc.addObject("Part::Box", "Box")
 page = doc.addObject("TechDraw::DrawPage", "Page")
@@ -14,7 +13,7 @@ view = doc.addObject("TechDraw::DrawViewPart", "View")
 page.addView(view)
 view.Source = [box]
 doc.recompute()
-loop = QtCore.QEventLoop(); t = QtCore.QTimer(); t.setSingleShot(True); t.timeout.connect(loop.quit); t.start(4000); loop.exec_()
+# without the GUI, DrawViewPart computes the projection synchronously (no event loop needed)
 dim = doc.addObject("TechDraw::DrawViewDimension", "Dim")
 page.addView(dim)
 dim.Type = "Distance"

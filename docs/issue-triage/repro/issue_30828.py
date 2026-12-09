@@ -1,6 +1,9 @@
 # Issue 30828: in the reporter's file a Body is based on a solid made with Mesh -> Shape -> solid, and a
 # simple Pad on it fails (reported as a regression after weekly 2026.05.27). Recompute the file and check
 # every PartDesign feature and the base solid.
+# Note: the file holds no Pad, only the Clone (BaseFeature) of the converted solid; "REPRODUCED" here
+# means the Clone is invalid, which on 2026-12-09 came from the converted solid itself being invalid
+# (isValid False, 28120 faces): the mesh has holes, so the solid is not closed.
 import FreeCAD, os
 doc = FreeCAD.openDocument(os.path.join(os.environ["TRIAGE_DL"], "30828", "mesh-to-solid.FCStd"))
 for o in doc.Objects:
