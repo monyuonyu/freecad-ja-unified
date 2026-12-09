@@ -506,6 +506,7 @@ AI が実行しようとするコードは、既定では毎回表示され、�
 - 「ねじを置く」を道具の列と Ctrl+K の検索に入れた
 - C ロケール（LANG=C の ssh・サービス・コンテナ）でも、日本語のファイル名・フォルダ名が壊れない。Python の UTF-8 Mode を入れる
 - 設計の検査の説明を書いた → [docs/design-check.md](docs/design-check.md)
+- 報告の各項目の扱い → [docs/field-report-2026-12.md](docs/field-report-2026-12.md)
 
 ## 0.10.0 の変更
 
