@@ -1,0 +1,132 @@
+From 5eafce1642645793e38a9f175c06da501db88d08 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 03:13:19 +0900
+Subject: [PATCH 892/897] IFC face colours of faces with holes, drawings with
+ solids to STEP say all they leave out
+
+- the colour of a face with a hole (the middle of its parameters in the hole) was taken from a
+  neighbour: a point of one of its triangles is used
+- a drawing with 3D solids to STEP/IGES/BREP: its texts and dimensions were said to be written
+  as shapes and then left out with the 2D; now counted with the 2D left out (--with-2d)
+- angular dimensions as shapes (their arc, rays and value)
+- an element chosen itself and in its group was written twice
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py | 10 +++++++++-
+ src/Mod/Unified/CliDrawingMesh.py  | 13 +++++++++++++
+ src/Mod/Unified/CliExport.py       | 31 ++++++++++++++++++++++++------
+ 3 files changed, 47 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index e677f7ea5..897183625 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -2595,7 +2595,15 @@ def _faceColours(obj, orig, shape, colors):
+         u0, u1, v0, v1 = f.ParameterRange
+         pt = f.valueAt((u0 + u1) / 2, (v0 + v1) / 2)
+         if not f.isInside(pt, 1e-7, True):
+-            pt = f.Vertexes[0].Point if f.Vertexes else pt
++            # the middle of the parameters is in a hole (a plate with a hole): the middle of a
++            # triangle of the face, not a corner shared with the faces around it (a red face
++            # with a hole went out grey: survey 2026-12)
++            try:
++                pts, tris = f.tessellate(max(f.BoundBox.DiagonalLength / 50.0, 1e-3))
++                big = max(tris, key=lambda t: ((pts[t[1]] - pts[t[0]]).cross(pts[t[2]] - pts[t[0]])).Length)
++                pt = (pts[big[0]] + pts[big[1]] + pts[big[2]]) * (1.0 / 3.0)
++            except Exception:  # noqa: BLE001
++                pt = f.Vertexes[0].Point if f.Vertexes else pt
+         v = Part.Vertex(pt)
+         best = min(range(len(orig.Faces)), key=lambda i: orig.Faces[i].distToShape(v)[0])
+         out.append(cols[best])
+diff --git a/src/Mod/Unified/CliDrawingMesh.py b/src/Mod/Unified/CliDrawingMesh.py
+index 1758b5140..513d96892 100644
+--- a/src/Mod/Unified/CliDrawingMesh.py
++++ b/src/Mod/Unified/CliDrawingMesh.py
+@@ -336,6 +336,19 @@ def annotation_shape(o):
+     Returns (shape, note)"""
+     import Part
+ 
++    if is_dimension(o) and hasattr(o, "FirstAngle"):
++        # an angular dimension: its arc and rays as edges, its value as letters
++        _faces, letters = _dimension(o, 0)
++        c, r = V(o.Center), (V(o.Dimline) - V(o.Center)).Length
++        a1, a2 = math.radians(float(o.FirstAngle)), math.radians(float(o.LastAngle))
++        while a2 <= a1:
++            a2 += 2 * math.pi
++        if r < 1e-9:
++            return None, None
++        at = lambda a: c + V(math.cos(a), math.sin(a), 0) * r  # noqa: E731
++        edges = [Part.Edge(Part.Circle(c, V(0, 0, 1), r), a1, a2),
++                 Part.LineSegment(c, at(a1)).toShape(), Part.LineSegment(c, at(a2)).toShape()]  # fmt: skip
++        return Part.Compound(edges + list(letters or [])), None
+     if is_dimension(o):
+         p1, p2, dl = V(o.Start), V(o.End), V(o.Dimline)
+         d = V(getattr(o, "Direction", V(0, 0, 0)))
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 87c76aa7d..685e5d35c 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -520,12 +520,18 @@ def from_ifc():
+     return any(os.path.splitext(f)[1].lower().lstrip(".") in IFC_SOURCES for f in _sources())
+ 
+ 
+-def _leaves(objs):
++def _leaves(objs, seen=None):
++    """The objects with shapes in objs and their groups, each once (an element chosen itself and
++    in its group was written twice: survey 2026-12)"""
++    seen = set() if seen is None else seen
+     out = []
+     for o in objs:
++        if o.Name in seen:
++            continue
++        seen.add(o.Name)
+         kids = [c for c in getattr(o, "Group", []) or [] if not _is_datum(c)] if _is_container(o) else []
+         if kids:
+-            out += _leaves(kids)
++            out += _leaves(kids, seen)
+         elif _shape(o) is not None:
+             out.append(o)
+     return out
+@@ -696,9 +702,14 @@ def prepare(path):
+         selected = _drawing_as_mesh(doc, selected, path)
+     elif kind(path) == "mesh" and doc is not None:
+         _say_lines_left_out(selected, path)
++    solids_of_drawing = (kind(path) == "brep" and doc is not None and from_drawing()
++                         and App.ConfigGet("ExportWith2d") != "1"
++                         and any(_shape(o) is not None and _shape(o).Solids for o in selected))  # fmt: skip
+     if kind(path) == "brep" and doc is not None:
+         selected = _meshes_as_shapes(doc, selected, path)
+-        if App.ConfigGet("AnnotationsAsShapes") != "0":
++        if App.ConfigGet("AnnotationsAsShapes") != "0" and not solids_of_drawing:
++            # (with the solids only, the texts and dimensions are 2D left out with the rest: they
++            # were said to be written as shapes and then left out; survey 2026-12)
+             selected = _annotations_as_shapes(doc, selected, path)
+         if from_ifc():
+             selected = _elements_as_solids(doc, selected, path)
+@@ -712,11 +723,19 @@ def prepare(path):
+             # element was drawn as the lines of its triangles; survey 2026-12)
+             selected = _elements_as_solids(doc, selected, path)
+     if kind(path) == "brep" and from_drawing() and App.ConfigGet("ExportWith2d") != "1":
++        import CliDrawingMesh
++
+         selected, left = solids_only(selected)
+-        if left:
++        anns = [o for o in doc.Objects if CliDrawingMesh.is_text(o) or CliDrawingMesh.is_dimension(o)] \
++            if solids_of_drawing else []  # fmt: skip
++        if left or anns:
++            texts = sum(1 for o in anns if CliDrawingMesh.is_text(o))
+             App.Console.PrintWarning(
+-                "%s: the 3D solids only; %d 2D object%s of the drawing (lines, curves, flat regions) "
+-                "left out, --with-2d writes them too\n" % (os.path.basename(path), len(left), "" if len(left) == 1 else "s"))
++                "%s: the 3D solids only; %d 2D object%s of the drawing (lines, curves, flat regions), "
++                "%d text%s and %d dimension%s left out, --with-2d writes them too (with their names "
++                "and layers)\n" % (os.path.basename(path), len(left), "" if len(left) == 1 else "s",
++                                   texts, "" if texts == 1 else "s", len(anns) - texts,
++                                   "" if len(anns) - texts == 1 else "s"))  # fmt: skip
+     return selected
+ 
+ 
+-- 
+2.43.0
+

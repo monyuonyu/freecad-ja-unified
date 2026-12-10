@@ -1,0 +1,1122 @@
+From b8b108d054538cba3e0f3f95ec9bb04ab8300a94 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 04:26:03 +0900
+Subject: [PATCH 894/897] Colours of drawings kept (GUI DXF/JWW, SVG
+ conversions, DXF entities), PDF text beyond U+FFFF, IGES to IFC
+
+- DXF/JWW opened in the GUI: a layer painted its objects its colour (cyan lines on a layer of
+  colour 7 opened grey); a layer whose objects have colours of their own no longer does
+- the DXF writer gives an entity of a drawing its own colour (62) when it is not its layer's
+- an SVG converted (-o) keeps its colours (the default style made it black); the GUI keeps the
+  preference
+- the PDF of a drawing: the characters Qt left out of the ToUnicode maps (beyond U+FFFF) or gave
+  as Kangxi radicals are completed by an incremental update
+- IFC: a shape the serializer has no entity for (surfaces of revolution) as B-splines instead
+  of triangles; faces of an IGES sewn at 1e-4 or 1e-3 when they do not close at 1e-6
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py      |  17 ++
+ src/Mod/Draft/importDXF.py              |  99 +++++-
+ src/Mod/Draft/importSVG.py              |  16 +
+ src/Mod/Import/App/AppImportPy.cpp      |  21 ++
+ src/Mod/Import/App/dxf/dxf.cpp          |  15 +
+ src/Mod/Import/App/dxf/dxf.h            |  12 +
+ src/Mod/Import/Gui/dxf/ImpExpDxfGui.cpp | 382 ++++++++++++------------
+ src/Mod/Import/TestImportGui.py         |  33 ++
+ src/Mod/Unified/CliExport.py            |   9 +
+ src/Mod/Unified/CliWriters.py           | 143 +++++++++
+ src/Mod/Unified/TestCliExport.py        |  74 +++++
+ 11 files changed, 629 insertions(+), 192 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index 4c2c10a48..426a2972d 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -2339,6 +2339,23 @@ def getRepresentation(
+                                     # IfcOpenShell v0.6.0
+                                     # Serialization.cpp:IfcUtil::IfcBaseClass* IfcGeom::serialise(const std::string& schema_name, const TopoDS_Shape& shape, bool advanced)
+                                     p = geom.serialise(preferences["SCHEMA"], brep_data)
++                                if not p:
++                                    # surfaces the serializer has no entity for (the surfaces of
++                                    # revolution of an IGES part): its faces as B-spline surfaces,
++                                    # the same shape. It was triangulated (survey 2026-12)
++                                    try:
++                                        nurbs = clean.toNurbs()
++                                        try:
++                                            p = geom.serialise(nurbs.exportBrepToString())
++                                        except TypeError:
++                                            p = geom.serialise(preferences["SCHEMA"], nurbs.exportBrepToString())
++                                        if p:
++                                            clean = nurbs
++                                            FreeCAD.Console.PrintMessage(
++                                                "IFC: %s written with its faces as B-spline surfaces "
++                                                "(surfaces IFC's writer has no entity for)\n" % obj.Label)
++                                    except Exception as e:  # noqa: BLE001
++                                        FreeCAD.Console.PrintLog("IFC: %s not as B-splines: %s\n" % (obj.Label, e))
+                             if p:
+                                 productdef = ifcfile.add(p)
+                                 for rep in productdef.Representations:
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index a3199d193..cbb8c1fd4 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -3053,6 +3053,8 @@ def _import_dxf_file(filename, doc_name=None):
+ 
+     if not gui and isinstance(stats, dict) and stats.get("colors"):
+         _keep_colors_without_gui(doc, objects_before, stats["colors"], draft_postprocessor)
++    elif gui and isinstance(stats, dict) and stats.get("colors"):
++        _keep_colors_with_gui(doc, objects_before, stats["colors"], draft_postprocessor)
+ 
+     if hGrp.GetBool("dxfImportAcis", True):
+         done = set()
+@@ -3853,12 +3855,55 @@ def _layers_for_writer(objectslist):
+             # a model without Draft layers (parts): a layer per object named after it, as the
+             # writer did, so the parts keep their names; a drawing: the objects outside its layers
+             # on "0"
+-            out[ob.Name] = ("0" if layer_of else _layer_name(ob.Label), None)
++            # (the colour of its lines when it was read from a file: an SVG's red and blue lines)
++            out[ob.Name] = ("0" if layer_of else _layer_name(ob.Label), None, _file_line_color(ob))
+         else:
+-            out[ob.Name] = (layer.Label, _layer_color(layer))
++            out[ob.Name] = (layer.Label, _layer_color(layer), _object_line_color(ob))
+     return out
+ 
+ 
++def _file_line_color(ob):
++    """(r, g, b) of the lines of an object as read from a drawing without the GUI, or None"""
++    try:
++        import CliExport
++
++        col = CliExport.line_colors(ob.Document).get(ob.Name)
++        return tuple(col[:3]) if col else None
++    except ImportError:
++        return None
++
++
++def _object_line_color(ob):
++    """(r, g, b) of the lines (or the text) of an object of a drawing, or None: its view provider,
++    or without the GUI the colour read from the drawing or kept from the .FCStd. The writer gave
++    every entity its layer's colour: cyan lines on a layer of colour 7 went out white (survey
++    2026-12)"""
++    vobj = getattr(ob, "ViewObject", None)
++    if vobj is not None:
++        for prop in ("LineColor", "TextColor"):
++            if hasattr(vobj, prop):
++                return tuple(getattr(vobj, prop)[:3])
++        return None
++    try:
++        import CliExport
++
++        col = CliExport.line_colors(ob.Document).get(ob.Name)
++        if col:
++            return tuple(col[:3])
++    except ImportError:
++        pass
++    try:
++        import KeepGuiData
++
++        kept = KeepGuiData.view_colors(ob.Document).get(ob.Name, {})
++        col = kept.get("LineColor") or kept.get("TextColor")
++        if col:
++            return tuple(col[:3])
++    except Exception:  # noqa: BLE001
++        pass
++    return None
++
++
+ def _layer_name(label):
+     """A layer name for a label: without the characters a layer name cannot have"""
+     import re
+@@ -4863,6 +4908,13 @@ def _keep_colors_without_gui(doc, objects_before, colors, postprocessor):
+         import CliExport
+     except ImportError:
+         return
++    found, _layer_of = _object_colours(doc, objects_before, colors, postprocessor)
++    CliExport.line_colored(doc, found)
++
++
++def _object_colours(doc, objects_before, colors, postprocessor):
++    """({object name: its colour read}, {object name: its layer's name}) of the objects imported;
++    an object without a colour of its own has its layer's"""
+     sources = postprocessor.sources if postprocessor is not None else {}
+     layer_of = {}
+     new = [o for o in doc.Objects if o not in objects_before]
+@@ -4877,7 +4929,48 @@ def _keep_colors_without_gui(doc, objects_before, colors, postprocessor):
+             col = colors.get(layer_of[o.Name])
+         if col is not None:
+             found[o.Name] = tuple(col)
+-    CliExport.line_colored(doc, found)
++    return found, layer_of
++
++
++def _keep_colors_with_gui(doc, objects_before, colors, postprocessor):
++    """With the GUI the importer coloured each object, then its layer painted it the layer's
++    colour (OverrideLineColorChildren) and the Draft objects made of them had the defaults: a
++    drawing of cyan lines on a layer of colour 7 opened grey (survey 2026-12). A layer whose
++    objects have colours of their own no longer paints them; each gets its colour read."""
++    found, layer_of = _object_colours(doc, objects_before, colors, postprocessor)
++    mixed = set()
++    for name, col in found.items():
++        lay = layer_of.get(name)
++        own = colors.get(lay) if lay else None
++        if own is not None and max(abs(a - b) for a, b in zip(col[:3], tuple(own)[:3])) > 1e-3:
++            mixed.add(lay)
++    for name in mixed:
++        vo = getattr(doc.getObject(name), "ViewObject", None)
++        for prop in ("OverrideLineColorChildren", "OverrideShapeAppearanceChildren"):
++            if vo is not None and hasattr(vo, prop):
++                setattr(vo, prop, False)
++    for name, col in found.items():
++        if layer_of.get(name) not in mixed:
++            continue  # the layer's colour is the object's
++        obj = doc.getObject(name)
++        vo = getattr(obj, "ViewObject", None)
++        if vo is None:
++            continue
++        rgb = tuple(col[:3])
++        for prop in ("LineColor", "PointColor", "TextColor"):
++            if hasattr(vo, prop):
++                try:
++                    setattr(vo, prop, rgb)
++                except Exception:  # noqa: BLE001  (colours only)
++                    pass
++        if hasattr(vo, "ShapeAppearance") and getattr(getattr(obj, "Shape", None), "Faces", None):
++            try:
++                mats = vo.ShapeAppearance
++                for m in mats:
++                    m.DiffuseColor = rgb
++                vo.ShapeAppearance = mats
++            except Exception:  # noqa: BLE001
++                pass
+ 
+ 
+ class DxfDraftPostProcessor:
+diff --git a/src/Mod/Draft/importSVG.py b/src/Mod/Draft/importSVG.py
+index 6f0086116..bbc8c085a 100644
+--- a/src/Mod/Draft/importSVG.py
++++ b/src/Mod/Draft/importSVG.py
+@@ -516,6 +516,10 @@ class svgHandler(xml.sax.ContentHandler):
+         super().__init__()
+         """Retrieve Draft parameters and initialize."""
+         self.style = params.get_param("svgstyle")
++        if self.style == 0 and FreeCAD.ConfigGet("SaveFile"):
++            # a conversion (-o): the colours of the file are kept. With the default style a red
++            # and blue drawing went out black (survey 2026-12); the GUI keeps the preference
++            self.style = 1
+         self.disableUnitScaling = params.get_param("svgDisableUnitScaling")
+         self.make_cuts = params.get_param("svgMakeCuts")
+         self.add_wire_for_invalid_face = params.get_param("svgAddWireForInvalidFace")
+@@ -555,6 +559,18 @@ class svgHandler(xml.sax.ContentHandler):
+                 v.LineWidth = self.width
+             if self.fill:
+                 v.ShapeColor = self.fill
++        elif FreeCAD.ConfigGet("SaveFile") and obj is not None:
++            # without the GUI (a conversion): the colours kept for the writers and the saved file
++            try:
++                import CliExport
++
++                if self.color:
++                    CliExport.line_colored(obj.Document, {obj.Name: tuple(self.color[:3])})
++                shape = getattr(obj, "Shape", None)
++                if self.fill and shape is not None and shape.Faces:
++                    CliExport._imported_colors[(obj.Document.Name, obj.Name)] = [tuple(self.fill[:3]) + (1.0,)]
++            except Exception:  # noqa: BLE001  (colours only)
++                pass
+ 
+     def __addShapeToDoc(self, named_shape):
+         """Create a named document object from a name/shape tuple
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index 4e161a4cd..60484e2c1 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -957,6 +957,9 @@ private:
+             }
+             std::map<std::string, std::string> layerOf;
+             std::map<std::string, int> layerColor;
++            // the third element, (r, g, b) or None: the colour of the object's lines when it is
++            // not its layer's (the entity's own colour; else BYLAYER)
++            std::map<std::string, int> objectColor;
+             if (layersObj && PyDict_Check(layersObj)) {
+                 Py::Dict layers(layersObj);
+                 for (auto item : layers) {
+@@ -971,6 +974,14 @@ private:
+                             double(Py::Float(rgb[2]))
+                         );
+                     }
++                    if (value.size() > 2 && value[2].isSequence()) {
++                        Py::Sequence rgb(value[2]);
++                        objectColor[Py::String(item.first).as_std_string("utf-8")] = nearestAci(
++                            double(Py::Float(rgb[0])),
++                            double(Py::Float(rgb[1])),
++                            double(Py::Float(rgb[2]))
++                        );
++                    }
+                 }
+             }
+ 
+@@ -1003,6 +1014,16 @@ private:
+                             layerName = obj->getNameInDocument();
+                         }
+                         writer.setLayerName(layerName);
++                        {
++                            int aci = 256;
++                            auto own = objectColor.find(obj->getNameInDocument());
++                            if (own != objectColor.end()) {
++                                auto lc = layerColor.find(layerName);
++                                const int layerAci = lc != layerColor.end() ? lc->second : 7;
++                                aci = own->second == layerAci ? 256 : own->second;
++                            }
++                            writer.setEntityColor(aci);
++                        }
+                         // A Draft text: its lines as TEXT (they were left out, so a DWG written
+                         // from a drawing lost every text; company test 0.7.6)
+                         if (exportDraftText(writer, obj)) {
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index df0d8a4d5..1d5389fa5 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -593,6 +593,7 @@ void CDxfWrite::writeSolid(const Base::Vector3d corners[4])
+     }
+     (*m_ssEntity) << "  8" << endl;
+     (*m_ssEntity) << getLayerName() << endl;
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbTrace" << endl;
+@@ -627,6 +628,7 @@ void CDxfWrite::putLine(
+     }
+     (*outStream) << "  8" << endl;           // Group code for layer name
+     (*outStream) << getLayerName() << endl;  // Layer number
++    putEntityColor(outStream);
+     if (m_version > 12) {
+         (*outStream) << "100" << endl;
+         (*outStream) << "AcDbLine" << endl;
+@@ -667,6 +669,7 @@ void CDxfWrite::writeLWPolyLine(const LWPolyDataOut& pd)
+     }
+     (*m_ssEntity) << "  8" << endl;           // Group code for layer name
+     (*m_ssEntity) << getLayerName() << endl;  // Layer name
++    putEntityColor(m_ssEntity);
+     (*m_ssEntity) << " 90" << endl;
+     (*m_ssEntity) << pd.nVert << endl;  // number of vertices
+     (*m_ssEntity) << " 70" << endl;
+@@ -721,6 +724,7 @@ void CDxfWrite::writePolyline(const LWPolyDataOut& pd)
+     }
+     (*m_ssEntity) << "  8" << endl;
+     (*m_ssEntity) << getLayerName() << endl;  // Layer name
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;  // 100 groups are not part of R12
+         (*m_ssEntity) << "AcDbPolyline" << endl;
+@@ -771,6 +775,7 @@ void CDxfWrite::writePoint(const double* point)
+     }
+     (*m_ssEntity) << "  8" << endl;           // Group code for layer name
+     (*m_ssEntity) << getLayerName() << endl;  // Layer name
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbPoint" << endl;
+@@ -813,6 +818,7 @@ void CDxfWrite::writeArc(const double* start, const double* end, const double* c
+     }
+     (*m_ssEntity) << "  8" << endl;           // Group code for layer name
+     (*m_ssEntity) << getLayerName() << endl;  // Layer number
++    putEntityColor(m_ssEntity);
+                                               //    (*m_ssEntity) << " 62"          << endl;
+                                               //    (*m_ssEntity) << "     0"       << endl;
+     if (m_version > 12) {
+@@ -852,6 +858,7 @@ void CDxfWrite::writeCircle(const double* center, double radius)
+     }
+     (*m_ssEntity) << "  8" << endl;           // Group code for layer name
+     (*m_ssEntity) << getLayerName() << endl;  // Layer number
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbCircle" << endl;
+@@ -896,6 +903,7 @@ void CDxfWrite::writeEllipse(
+     }
+     (*m_ssEntity) << "  8" << endl;           // Group code for layer name
+     (*m_ssEntity) << getLayerName() << endl;  // Layer number
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbEllipse" << endl;
+@@ -943,6 +951,7 @@ void CDxfWrite::writeSpline(const SplineDataOut& sd)
+     }
+     (*m_ssEntity) << "  8" << endl;           // Group code for layer name
+     (*m_ssEntity) << getLayerName() << endl;  // Layer name
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbSpline" << endl;
+@@ -1110,6 +1119,7 @@ void CDxfWrite::writeMText(const std::string& text, const Base::Vector3d& baseli
+     (*m_ssEntity) << "AcDbEntity" << endl;
+     (*m_ssEntity) << "  8" << endl;
+     (*m_ssEntity) << getLayerName() << endl;
++    putEntityColor(m_ssEntity);
+     (*m_ssEntity) << "100" << endl;
+     (*m_ssEntity) << "AcDbMText" << endl;
+     (*m_ssEntity) << " 10" << endl << top.x << endl;
+@@ -1164,6 +1174,7 @@ void CDxfWrite::putText(
+     }
+     (*outStream) << "  8" << endl;
+     (*outStream) << getLayerName() << endl;
++    putEntityColor(outStream);
+     if (m_version > 12) {
+         (*outStream) << "100" << endl;
+         (*outStream) << "AcDbText" << endl;
+@@ -1296,6 +1307,7 @@ void CDxfWrite::writeLinearDim(
+     }
+     (*m_ssEntity) << "  8" << endl;
+     (*m_ssEntity) << getLayerName() << endl;
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbDimension" << endl;
+@@ -1389,6 +1401,7 @@ void CDxfWrite::writeAngularDim(
+     }
+     (*m_ssEntity) << "  8" << endl;
+     (*m_ssEntity) << getLayerName() << endl;
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbDimension" << endl;
+@@ -1481,6 +1494,7 @@ void CDxfWrite::writeRadialDim(
+     }
+     (*m_ssEntity) << "  8" << endl;
+     (*m_ssEntity) << getLayerName() << endl;
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbDimension" << endl;
+@@ -1551,6 +1565,7 @@ void CDxfWrite::writeDiametricDim(
+     }
+     (*m_ssEntity) << "  8" << endl;
+     (*m_ssEntity) << getLayerName() << endl;
++    putEntityColor(m_ssEntity);
+     if (m_version > 12) {
+         (*m_ssEntity) << "100" << endl;
+         (*m_ssEntity) << "AcDbDimension" << endl;
+diff --git a/src/Mod/Import/App/dxf/dxf.h b/src/Mod/Import/App/dxf/dxf.h
+index af65d64d3..3b61977cd 100644
+--- a/src/Mod/Import/App/dxf/dxf.h
++++ b/src/Mod/Import/App/dxf/dxf.h
+@@ -348,6 +348,13 @@ protected:
+     std::string m_layerName;
+     std::vector<std::string> m_layerList;
+     std::map<std::string, int> m_layerColors;  // layer name -> ACI colour (7 if not given)
++    int m_entityColor = 256;  // BYLAYER
++    void putEntityColor(std::ostringstream* outStream) const
++    {
++        if (m_entityColor >= 0 && m_entityColor < 256) {
++            (*outStream) << " 62" << std::endl << m_entityColor << std::endl;
++        }
++    }
+     std::string m_dimBlockName;
+     int m_dimCount = 0;
+     std::vector<std::string> m_blockList;
+@@ -376,6 +383,11 @@ public:
+         return m_layerName;
+     }
+     void setLayerName(std::string name);
++    // the colour (ACI) of the entities written next, 256 (BYLAYER) for their layer's
++    void setEntityColor(int aci)
++    {
++        m_entityColor = aci;
++    }
+     void setLayerColor(const std::string& name, int aci)
+     {
+         m_layerColors[name] = aci;
+diff --git a/src/Mod/Import/Gui/dxf/ImpExpDxfGui.cpp b/src/Mod/Import/Gui/dxf/ImpExpDxfGui.cpp
+index 91fc3e485..3f1f77c99 100644
+--- a/src/Mod/Import/Gui/dxf/ImpExpDxfGui.cpp
++++ b/src/Mod/Import/Gui/dxf/ImpExpDxfGui.cpp
+@@ -1,189 +1,193 @@
+-// SPDX-License-Identifier: LGPL-2.1-or-later
+-
+-/***************************************************************************
+- *   Copyright (c) 2015 Yorik van Havre (yorik@uncreated.net)              *
+- *                                                                         *
+- *   This file is part of the FreeCAD CAx development system.              *
+- *                                                                         *
+- *   This library is free software; you can redistribute it and/or         *
+- *   modify it under the terms of the GNU Library General Public           *
+- *   License as published by the Free Software Foundation; either          *
+- *   version 2 of the License, or (at your option) any later version.      *
+- *                                                                         *
+- *   This library  is distributed in the hope that it will be useful,      *
+- *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+- *   GNU Library General Public License for more details.                  *
+- *                                                                         *
+- *   You should have received a copy of the GNU Library General Public     *
+- *   License along with this library; see the file COPYING.LIB. If not,    *
+- *   write to the Free Software Foundation, Inc., 59 Temple Place,         *
+- *   Suite 330, Boston, MA  02111-1307, USA                                *
+- *                                                                         *
+- ***************************************************************************/
+-
+-#include <FCConfig.h>
+-
+-#include <Standard_Version.hxx>
+-#if OCC_VERSION_HEX < 0x070600
+-# include <BRepAdaptor_HCurve.hxx>
+-#endif
+-#include <Approx_Curve3d.hxx>
+-#include <BRepAdaptor_Curve.hxx>
+-#include <BRepBuilderAPI_MakeEdge.hxx>
+-#include <BRepBuilderAPI_MakeVertex.hxx>
+-#include <BRep_Builder.hxx>
+-#include <GCPnts_UniformAbscissa.hxx>
+-#include <GeomAPI_Interpolate.hxx>
+-#include <GeomAPI_PointsToBSpline.hxx>
+-#include <Geom_BSplineCurve.hxx>
+-#include <TColgp_Array1OfPnt.hxx>
+-#include <TopExp_Explorer.hxx>
+-#include <TopoDS.hxx>
+-#include <TopoDS_Compound.hxx>
+-#include <TopoDS_Edge.hxx>
+-#include <TopoDS_Shape.hxx>
+-#include <TopoDS_Vertex.hxx>
+-#include <gp_Ax1.hxx>
+-#include <gp_Ax2.hxx>
+-#include <gp_Circ.hxx>
+-#include <gp_Dir.hxx>
+-#include <gp_Elips.hxx>
+-#include <gp_Pnt.hxx>
+-#include <gp_Vec.hxx>
+-
+-#include <regex>
+-
+-#include <App/Link.h>
+-
+-#include <Gui/Application.h>
+-#include <Gui/ViewProvider.h>
+-#include <Gui/ViewProviderDocumentObject.h>
+-#include <Gui/ViewProviderLink.h>
+-#include <Mod/Part/Gui/ViewProvider.h>
+-
+-#include "ImpExpDxfGui.h"
+-
+-using namespace ImportGui;
+-
+-ImpExpDxfReadGui::ImpExpDxfReadGui(const std::string& filepath, App::Document* pcDoc)
+-    : ImpExpDxfRead(filepath, pcDoc)
+-    , GuiDocument(Gui::Application::Instance->getDocument(pcDoc))
+-{}
+-
+-void ImpExpDxfReadGui::ApplyGuiStyles(Part::Feature* object) const
+-{
+-    auto view = static_cast<PartGui::ViewProviderPart*>(GuiDocument->getViewProvider(object));
+-    Base::Color color = ObjectColor(m_entityAttributes.m_Color);
+-    view->LineColor.setValue(color);
+-    view->PointColor.setValue(color);
+-    view->ShapeAppearance.setDiffuseColor(color);
+-    view->DrawStyle.setValue(GetDrawStyle());
+-    view->Transparency.setValue(0);
+-}
+-
+-void ImpExpDxfReadGui::ApplyGuiStyles(App::Link* object) const
+-{
+-    auto view = GuiDocument->getViewProvider(object);
+-
+-    // The ViewProvider for an App::Link is a ViewProviderLink
+-    auto* vpLink = dynamic_cast<Gui::ViewProviderLink*>(view);
+-    if (!vpLink) {
+-        return;
+-    }
+-
+-    if (m_preserveColors) {
+-        // The user wants to see colors from the DXF file.
+-        // We style the link by setting its ViewProvider's properties directly,
+-        // which is the same mechanism used for standard Part::Features.
+-        Base::Color color = ObjectColor(m_entityAttributes.m_Color);
+-
+-        // The ViewProviderLink does not have LineColor/PointColor properties itself,
+-        // but setting them on the base ViewProvider seems to be respected by the renderer.
+-        // If this does not work, the properties would need to be added to ViewProviderLink.
+-        if (auto* prop = view->getPropertyByName("LineColor")) {
+-            static_cast<App::PropertyColor*>(prop)->setValue(color);
+-        }
+-        if (auto* prop = view->getPropertyByName("PointColor")) {
+-            static_cast<App::PropertyColor*>(prop)->setValue(color);
+-        }
+-        if (auto* prop = view->getPropertyByName("ShapeColor")) {
+-            static_cast<App::PropertyColor*>(prop)->setValue(color);
+-        }
+-        if (auto* prop = view->getPropertyByName("DrawStyle")) {
+-            static_cast<App::PropertyEnumeration*>(prop)->setValue(GetDrawStyle());
+-        }
+-        if (auto* prop = view->getPropertyByName("Transparency")) {
+-            static_cast<App::PropertyInteger*>(prop)->setValue(0);
+-        }
+-    }
+-}
+-
+-void ImpExpDxfReadGui::ApplyGuiStyles(App::FeaturePython* object) const
+-{
+-    static Base::Type PropertyColorType = App::PropertyColor::getClassTypeId();
+-
+-    auto view = static_cast<Gui::ViewProviderDocumentObject*>(GuiDocument->getViewProvider(object));
+-    Base::Color color = ObjectColor(m_entityAttributes.m_Color);
+-
+-    // The properties on this object depend on which Python object is wrapped around it.
+-    // For now we look for the two colors we expect in text and dimensions, and check that they
+-    // exist and have the correct type before setting them.
+-    // A more general choice would be to iterate over all the properties and set all the ones of
+-    // this type, or perhaps only if their name ends in "Color"
+-    auto prop = view->getPropertyByName("TextColor");
+-    if (prop != nullptr && prop->getTypeId() == PropertyColorType) {
+-        static_cast<App::PropertyColor*>(prop)->setValue(color);
+-    }
+-    prop = view->getPropertyByName("LineColor");
+-    if (prop != nullptr && prop->getTypeId() == PropertyColorType) {
+-        static_cast<App::PropertyColor*>(prop)->setValue(color);
+-    }
+-    prop = view->getPropertyByName("DrawStyle");
+-    if (prop != nullptr && prop->getTypeId() == PropertyColorType) {
+-        static_cast<App::PropertyColor*>(prop)->setValue(GetDrawStyle());
+-    }
+-}
+-
+-int ImpExpDxfReadGui::GetDrawStyle() const
+-{
+-    // The DXF line type can be quite complex, including both patterns, in-line text (for instance,
+-    // so a line can mark itself as "Gas Main"), and shapes from a .SHX file (so a line can have,
+-    // say, diamond shapes along it). The coin package we use to render objects into the screen has
+-    // no facility for doing the in-line text or shapes, and has limited control over line/space
+-    // patterns. The line pattern is divided into 16 pieces which can be either drawn or not. There
+-    // is also support for line pattern scaling (to match the LTSCALE DXF property). Unfortunately
+-    // neither of these is exposed at the FreeCAD level; line types are dumbed down to four choices:
+-    // 0  "Solid"   0xffff i.e. solid
+-    // 1  "Dashed"  0xf00f i.e. coarse dashes
+-    // 2  "Dotted"  0x0f0f i.e. fine (half-size) dashes
+-    // 3  "DashDot" 0xff88 i.e. long dash/dot (like a center line)
+-    // Right now we infer these from the DXF LINETYPE name. In the long run we should look at the
+-    // actual pattern, but the CDxfRead class does nothing with the LTYPE table. In the longer run,
+-    // FreeCAD should expose the line pattern (the 16-bit number) for more versatility.
+-
+-    // Make an array of patterns whose index is the "draw style" enum value for the pattern.
+-    static std::array<std::regex, 4> matchers {
+-        // Starts with "cont" (i.e. continuous) : return solid
+-        // I can't find anything that actually says what happens if you have a top-level (i.e. not
+-        // in a BLOCK) object whose line type is BYBLOCK. We treat this as Continuous.
+-        std::basic_regex("^cont|^byblock$", std::regex::icase),
+-        // starts with hidden, border, dash : return dashed
+-        std::basic_regex("^hidden|^border|^dash", std::regex::icase),
+-        // starts with dot : return dotted
+-        std::basic_regex("^dot", std::regex::icase),
+-        // dash & dot or center/centre/divide/phantom : return DashDot
+-        std::basic_regex("dot.*dash|dash.*dot|^cent(er|re)|^divide|^phantom", std::regex::icase)
+-    };
+-    // Some line type names can match several patterns, in particular dotdash can also match ^dot
+-    // and dashdot can match ^dash Rather than code the latter patterns to forbid subsequent "dash"
+-    // or "dot" so they are mutually exclusive, we just match the more specific pattern, which is
+-    // the last one, first.
+-    for (int i = matchers.size(); --i >= 0;) {
+-        if (regex_search(m_entityAttributes.m_LineType, matchers.at(i))) {
+-            return i;
+-        }
+-    }
+-    // If we don't understand it, return solid
+-    return 0;
+-}
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++/***************************************************************************
++ *   Copyright (c) 2015 Yorik van Havre (yorik@uncreated.net)              *
++ *                                                                         *
++ *   This file is part of the FreeCAD CAx development system.              *
++ *                                                                         *
++ *   This library is free software; you can redistribute it and/or         *
++ *   modify it under the terms of the GNU Library General Public           *
++ *   License as published by the Free Software Foundation; either          *
++ *   version 2 of the License, or (at your option) any later version.      *
++ *                                                                         *
++ *   This library  is distributed in the hope that it will be useful,      *
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
++ *   GNU Library General Public License for more details.                  *
++ *                                                                         *
++ *   You should have received a copy of the GNU Library General Public     *
++ *   License along with this library; see the file COPYING.LIB. If not,    *
++ *   write to the Free Software Foundation, Inc., 59 Temple Place,         *
++ *   Suite 330, Boston, MA  02111-1307, USA                                *
++ *                                                                         *
++ ***************************************************************************/
++
++#include <FCConfig.h>
++
++#include <Standard_Version.hxx>
++#if OCC_VERSION_HEX < 0x070600
++# include <BRepAdaptor_HCurve.hxx>
++#endif
++#include <Approx_Curve3d.hxx>
++#include <BRepAdaptor_Curve.hxx>
++#include <BRepBuilderAPI_MakeEdge.hxx>
++#include <BRepBuilderAPI_MakeVertex.hxx>
++#include <BRep_Builder.hxx>
++#include <GCPnts_UniformAbscissa.hxx>
++#include <GeomAPI_Interpolate.hxx>
++#include <GeomAPI_PointsToBSpline.hxx>
++#include <Geom_BSplineCurve.hxx>
++#include <TColgp_Array1OfPnt.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Compound.hxx>
++#include <TopoDS_Edge.hxx>
++#include <TopoDS_Shape.hxx>
++#include <TopoDS_Vertex.hxx>
++#include <gp_Ax1.hxx>
++#include <gp_Ax2.hxx>
++#include <gp_Circ.hxx>
++#include <gp_Dir.hxx>
++#include <gp_Elips.hxx>
++#include <gp_Pnt.hxx>
++#include <gp_Vec.hxx>
++
++#include <regex>
++
++#include <App/Link.h>
++
++#include <Gui/Application.h>
++#include <Gui/ViewProvider.h>
++#include <Gui/ViewProviderDocumentObject.h>
++#include <Gui/ViewProviderLink.h>
++#include <Mod/Part/Gui/ViewProvider.h>
++
++#include "ImpExpDxfGui.h"
++
++using namespace ImportGui;
++
++ImpExpDxfReadGui::ImpExpDxfReadGui(const std::string& filepath, App::Document* pcDoc)
++    : ImpExpDxfRead(filepath, pcDoc)
++    , GuiDocument(Gui::Application::Instance->getDocument(pcDoc))
++{}
++
++void ImpExpDxfReadGui::ApplyGuiStyles(Part::Feature* object) const
++{
++    // kept too: a layer painting its objects its colour overwrote this (importDXF gives it back)
++    RecordColor(object);
++    auto view = static_cast<PartGui::ViewProviderPart*>(GuiDocument->getViewProvider(object));
++    Base::Color color = ObjectColor(m_entityAttributes.m_Color);
++    view->LineColor.setValue(color);
++    view->PointColor.setValue(color);
++    view->ShapeAppearance.setDiffuseColor(color);
++    view->DrawStyle.setValue(GetDrawStyle());
++    view->Transparency.setValue(0);
++}
++
++void ImpExpDxfReadGui::ApplyGuiStyles(App::Link* object) const
++{
++    RecordColor(object);
++    auto view = GuiDocument->getViewProvider(object);
++
++    // The ViewProvider for an App::Link is a ViewProviderLink
++    auto* vpLink = dynamic_cast<Gui::ViewProviderLink*>(view);
++    if (!vpLink) {
++        return;
++    }
++
++    if (m_preserveColors) {
++        // The user wants to see colors from the DXF file.
++        // We style the link by setting its ViewProvider's properties directly,
++        // which is the same mechanism used for standard Part::Features.
++        Base::Color color = ObjectColor(m_entityAttributes.m_Color);
++
++        // The ViewProviderLink does not have LineColor/PointColor properties itself,
++        // but setting them on the base ViewProvider seems to be respected by the renderer.
++        // If this does not work, the properties would need to be added to ViewProviderLink.
++        if (auto* prop = view->getPropertyByName("LineColor")) {
++            static_cast<App::PropertyColor*>(prop)->setValue(color);
++        }
++        if (auto* prop = view->getPropertyByName("PointColor")) {
++            static_cast<App::PropertyColor*>(prop)->setValue(color);
++        }
++        if (auto* prop = view->getPropertyByName("ShapeColor")) {
++            static_cast<App::PropertyColor*>(prop)->setValue(color);
++        }
++        if (auto* prop = view->getPropertyByName("DrawStyle")) {
++            static_cast<App::PropertyEnumeration*>(prop)->setValue(GetDrawStyle());
++        }
++        if (auto* prop = view->getPropertyByName("Transparency")) {
++            static_cast<App::PropertyInteger*>(prop)->setValue(0);
++        }
++    }
++}
++
++void ImpExpDxfReadGui::ApplyGuiStyles(App::FeaturePython* object) const
++{
++    RecordColor(object);
++    static Base::Type PropertyColorType = App::PropertyColor::getClassTypeId();
++
++    auto view = static_cast<Gui::ViewProviderDocumentObject*>(GuiDocument->getViewProvider(object));
++    Base::Color color = ObjectColor(m_entityAttributes.m_Color);
++
++    // The properties on this object depend on which Python object is wrapped around it.
++    // For now we look for the two colors we expect in text and dimensions, and check that they
++    // exist and have the correct type before setting them.
++    // A more general choice would be to iterate over all the properties and set all the ones of
++    // this type, or perhaps only if their name ends in "Color"
++    auto prop = view->getPropertyByName("TextColor");
++    if (prop != nullptr && prop->getTypeId() == PropertyColorType) {
++        static_cast<App::PropertyColor*>(prop)->setValue(color);
++    }
++    prop = view->getPropertyByName("LineColor");
++    if (prop != nullptr && prop->getTypeId() == PropertyColorType) {
++        static_cast<App::PropertyColor*>(prop)->setValue(color);
++    }
++    prop = view->getPropertyByName("DrawStyle");
++    if (prop != nullptr && prop->getTypeId() == PropertyColorType) {
++        static_cast<App::PropertyColor*>(prop)->setValue(GetDrawStyle());
++    }
++}
++
++int ImpExpDxfReadGui::GetDrawStyle() const
++{
++    // The DXF line type can be quite complex, including both patterns, in-line text (for instance,
++    // so a line can mark itself as "Gas Main"), and shapes from a .SHX file (so a line can have,
++    // say, diamond shapes along it). The coin package we use to render objects into the screen has
++    // no facility for doing the in-line text or shapes, and has limited control over line/space
++    // patterns. The line pattern is divided into 16 pieces which can be either drawn or not. There
++    // is also support for line pattern scaling (to match the LTSCALE DXF property). Unfortunately
++    // neither of these is exposed at the FreeCAD level; line types are dumbed down to four choices:
++    // 0  "Solid"   0xffff i.e. solid
++    // 1  "Dashed"  0xf00f i.e. coarse dashes
++    // 2  "Dotted"  0x0f0f i.e. fine (half-size) dashes
++    // 3  "DashDot" 0xff88 i.e. long dash/dot (like a center line)
++    // Right now we infer these from the DXF LINETYPE name. In the long run we should look at the
++    // actual pattern, but the CDxfRead class does nothing with the LTYPE table. In the longer run,
++    // FreeCAD should expose the line pattern (the 16-bit number) for more versatility.
++
++    // Make an array of patterns whose index is the "draw style" enum value for the pattern.
++    static std::array<std::regex, 4> matchers {
++        // Starts with "cont" (i.e. continuous) : return solid
++        // I can't find anything that actually says what happens if you have a top-level (i.e. not
++        // in a BLOCK) object whose line type is BYBLOCK. We treat this as Continuous.
++        std::basic_regex("^cont|^byblock$", std::regex::icase),
++        // starts with hidden, border, dash : return dashed
++        std::basic_regex("^hidden|^border|^dash", std::regex::icase),
++        // starts with dot : return dotted
++        std::basic_regex("^dot", std::regex::icase),
++        // dash & dot or center/centre/divide/phantom : return DashDot
++        std::basic_regex("dot.*dash|dash.*dot|^cent(er|re)|^divide|^phantom", std::regex::icase)
++    };
++    // Some line type names can match several patterns, in particular dotdash can also match ^dot
++    // and dashdot can match ^dash Rather than code the latter patterns to forbid subsequent "dash"
++    // or "dot" so they are mutually exclusive, we just match the more specific pattern, which is
++    // the last one, first.
++    for (int i = matchers.size(); --i >= 0;) {
++        if (regex_search(m_entityAttributes.m_LineType, matchers.at(i))) {
++            return i;
++        }
++    }
++    // If we don't understand it, return solid
++    return 0;
++}
+diff --git a/src/Mod/Import/TestImportGui.py b/src/Mod/Import/TestImportGui.py
+index f1359aff9..79d166d4e 100644
+--- a/src/Mod/Import/TestImportGui.py
++++ b/src/Mod/Import/TestImportGui.py
+@@ -168,3 +168,36 @@ class StepPlacementTest(unittest.TestCase):
+             with self.subTest(keepPlacement=keep):
+                 bounds = self.roundTrip([self.part, self.other], keepPlacement=keep)
+                 self.assertSameBounds(bounds, expected)
++
++
++class DxfColoursTest(unittest.TestCase):
++    """Lines of colour 4 (cyan) on a layer of colour 7 opened in the colour of the layer: the
++    layer painted its objects (a Jw_cad drawing opened grey; survey 2026-12)"""
++
++    def setUp(self):
++        self.folder = tempfile.mkdtemp()
++        self.doc = App.newDocument("DxfColours")
++
++    def tearDown(self):
++        import shutil
++
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.folder, ignore_errors=True)
++
++    def testEntityColoursOverTheLayer(self):
++        import importDXF
++
++        path = os.path.join(self.folder, "c.dxf")
++        with open(path, "w", encoding="utf-8") as f:
++            f.write("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n"
++                    "0\nLAYER\n2\nL1\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n"
++                    "0\nSECTION\n2\nENTITIES\n"
++                    "0\nLINE\n8\nL1\n62\n4\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n"
++                    "0\nLINE\n8\nL1\n10\n0\n20\n5\n30\n0\n11\n10\n21\n5\n31\n0\n"
++                    "0\nENDSEC\n0\nEOF\n")  # fmt: skip
++        importDXF.insert(path, self.doc.Name)
++        lines = [o for o in self.doc.Objects if hasattr(o, "Shape") and o.Shape.Edges and o.ViewObject]
++        self.assertEqual(len(lines), 2)
++        colours = sorted(tuple(round(x, 2) for x in o.ViewObject.LineColor[:3]) for o in lines)
++        self.assertIn((0.0, 1.0, 1.0), colours)  # the cyan line: its own colour
++        self.assertEqual(len(set(colours)), 2)  # the other: its layer's
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 685e5d35c..4ba4d4ce0 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -380,6 +380,15 @@ def _join_shells(shapes):
+     faces = [f for s in shapes for f in s.Faces]
+     joined = Part.Compound(faces)
+     joined.sewShape()
++    # an IGES of FreeCAD's own (faces mode) did not close at the default 1e-6: the edges of its
++    # surfaces of revolution are B-splines 1e-5 off. Looser, only when it does not close
++    for tol in (1e-4, 1e-3):
++        if joined.Shells and all(sh.isClosed() for sh in joined.Shells):
++            break
++        loose = Part.Compound(faces)
++        loose.sewShape(tol)
++        if loose.Shells and all(sh.isClosed() for sh in loose.Shells):
++            joined = loose
+     closed = False
+     shells = joined.Shells
+     if shells and all(sh.isClosed() for sh in shells):
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 28ec292b8..824663ae2 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -608,6 +608,12 @@ def _drawing_pdf(doc, path):
+         if not os.path.isfile(path) or os.path.getsize(path) == 0:
+             said = proc.stdout.decode("utf-8", "replace").strip().splitlines()
+             raise RuntimeError("the PDF of the drawing was not written: " + " / ".join(said[-4:]))
++        try:
++            fixed = fix_pdf_text_layer(path, svg_strings(svg))
++            if fixed:
++                App.Console.PrintLog("%s: %d characters given to the text layer\n" % (os.path.basename(path), fixed))
++        except Exception as e:  # noqa: BLE001  (the text layer only: the drawing is written)
++            App.Console.PrintLog("%s: text layer not completed: %s\n" % (os.path.basename(path), e))
+     finally:
+         shutil.rmtree(folder, ignore_errors=True)
+     if ratio == 1:
+@@ -620,6 +626,143 @@ def _drawing_pdf(doc, path):
+     return path
+ 
+ 
++def svg_strings(svg):
++    """The lines of the texts of an SVG in the order they are drawn, their spaces as an SVG
++    renderer lays them out (runs of white space one space, none at the ends)"""
++    import xml.etree.ElementTree as ET
++
++    out = []
++
++    def norm(t):
++        return re.sub(r"\s+", " ", t or "").strip()
++
++    for el in ET.parse(svg).getroot().iter():
++        if el.tag.rsplit("}", 1)[-1] != "text":
++            continue
++        head = norm(el.text)
++        if head:
++            out.append(head)
++        for sub in el:
++            if sub.tag.rsplit("}", 1)[-1] == "tspan":
++                line = norm("".join(sub.itertext()))
++                if line:
++                    out.append(line)
++    return out
++
++
++def fix_pdf_text_layer(path, strings):
++    """Qt's PDF writer leaves out of a font's ToUnicode map the characters beyond U+FFFF (𠮷 of a
++    Japanese name: drawn, but not found by search or copy; survey 2026-12) and maps some kanji to
++    the Kangxi radicals of the same glyph (日 as ⽇). The glyphs drawn (one per character, in the
++    order of the texts) are matched with the characters of `strings`; the maps are completed by an
++    incremental update of the PDF. Nothing is changed unless every glyph has its character.
++    Returns the number of glyphs given a character"""
++    import unicodedata
++    import zlib
++
++    with open(path, "rb") as f:
++        data = f.read()
++    objs = {int(m.group(1)): m for m in re.finditer(rb"(\d+) 0 obj\s*(.*?)endobj", data, re.S)}
++
++    def stream(num):
++        body = objs[num].group(2)
++        head, _, rest = body.partition(b"stream")
++        rest = rest.lstrip(b"\r\n")
++        raw = rest[:rest.rfind(b"endstream")]
++        return zlib.decompress(raw) if b"FlateDecode" in head else raw
++
++    glyphs = []
++    for num, m in objs.items():
++        if b"stream" not in m.group(2):
++            continue
++        try:
++            text = stream(num)
++        except Exception:  # noqa: BLE001  (images, fonts)
++            continue
++        if b" Tf" not in text or b"BT" not in text:
++            continue
++        font = None
++        for tok in re.finditer(rb"/F(\d+) [\d.]+ Tf|<([0-9A-Fa-f]+)> Tj|\[([^\]]*)\] TJ", text):
++            if tok.group(1):
++                font = int(tok.group(1))
++            else:
++                hexes = [tok.group(2)] if tok.group(2) else re.findall(rb"<([0-9A-Fa-f]+)>", tok.group(3))
++                for h in hexes:
++                    glyphs += [(font, int(h[i:i + 4], 16)) for i in range(0, len(h), 4)]
++    chars = [c for line in strings for c in line]
++    if not glyphs or len(glyphs) != len(chars):
++        return 0
++    maps = {}  # font object -> (ToUnicode object, {cid: text})
++    for font in {f for f, _ in glyphs}:
++        m = objs.get(font)
++        tu = re.search(rb"/ToUnicode (\d+) 0 R", m.group(2)) if m else None
++        if not tu:
++            return 0
++        cmap = stream(int(tu.group(1))).decode("latin-1")
++        known = {}
++        for a, b, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(\[[^\]]*\]|<[0-9A-Fa-f]+>)", cmap):
++            lo, hi = int(a, 16), int(b, 16)
++            if dst.startswith("["):
++                for k, v in enumerate(re.findall(r"<([0-9A-Fa-f]+)>", dst)):
++                    known[lo + k] = bytes.fromhex(v).decode("utf-16-be", "replace")
++            else:
++                base = int(dst[1:-1], 16)
++                for k in range(hi - lo + 1):
++                    known[lo + k] = chr(base + k) if base + k < 0xD800 else ""
++        for block in re.findall(r"beginbfchar(.*?)endbfchar", cmap, re.S):
++            for a, v in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
++                known[int(a, 16)] = bytes.fromhex(v).decode("utf-16-be", "replace")
++        maps[font] = (int(tu.group(1)), known)
++    wanted = {}
++    for (font, cid), ch in zip(glyphs, chars):
++        if wanted.get((font, cid), ch) != ch:
++            return 0  # one glyph for two characters: not one glyph a character
++        wanted[(font, cid)] = ch
++    changed = 0
++    for (font, cid), ch in wanted.items():
++        have = maps[font][1].get(cid)
++        if have == ch or ch.isspace():
++            continue
++        kangxi = have and len(have) == 1 and (0x2E80 <= ord(have) <= 0x2FDF)
++        if have and not (kangxi and unicodedata.normalize("NFKC", have) == unicodedata.normalize("NFKC", ch)):
++            continue  # a mapping of another kind: left as Qt wrote it
++        maps[font][1][cid] = ch
++        changed += 1
++    if not changed:
++        return 0
++    # the incremental update: the ToUnicode streams written again, a new cross-reference section
++    size = int(re.findall(rb"/Size (\d+)", data)[-1])
++    root = re.findall(rb"/Root (\d+ 0 R)", data)[-1]
++    info = re.findall(rb"/Info (\d+ 0 R)", data)
++    prev = int(re.findall(rb"startxref\s+(\d+)", data)[-1])
++    out = bytearray(data if data.endswith(b"\n") else data + b"\n")
++    offsets = {}
++    for font, (num, known) in sorted(maps.items()):
++        entries = sorted((cid, text) for cid, text in known.items() if text)
++        lines = ["/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
++                 "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
++                 "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def",
++                 "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange"]  # fmt: skip
++        for i in range(0, len(entries), 100):
++            chunk = entries[i:i + 100]
++            lines.append("%d beginbfchar" % len(chunk))
++            lines += ["<%04X> <%s>" % (cid, text.encode("utf-16-be").hex().upper()) for cid, text in chunk]
++            lines.append("endbfchar")
++        lines += ["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"]
++        body = ("\n".join(lines) + "\n").encode("ascii")
++        offsets[num] = len(out)
++        out += b"%d 0 obj\n<< /Length %d >>\nstream\n" % (num, len(body)) + body + b"endstream\nendobj\n"
++    xref = len(out)
++    out += b"xref\n"
++    for num in sorted(offsets):
++        out += b"%d 1\n%010d 00000 n \n" % (num, offsets[num])
++    out += b"trailer\n<< /Size %d /Root %s%s /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (
++        size, root, (b" /Info " + info[-1]) if info else b"", prev, xref)
++    with open(path, "wb") as f:
++        f.write(bytes(out))
++    return changed
++
++
+ # PDF readers show pages up to 200 inches (14 400 points) a side.
+ PDF_PAGE_LIMIT = 5080
+ 
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 7a3fb1c38..f01ab9a2b 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1615,3 +1615,77 @@ class DxfDimensionsAndFillsTest(unittest.TestCase):
+             literals = [x for x in f.read().splitlines() if "IFCTEXTLITERAL" in x]
+         self.assertTrue(any("'first line'" in x for x in literals), literals)
+         self.assertTrue(any("'second line'" in x for x in literals), literals)
++
++
++class ConversionDetailsTest(unittest.TestCase):
++    """The colours of an SVG (read with the default style: black), a character beyond U+FFFF in
++    the text layer of a PDF (Qt left it out), an IGES part to IFC (triangulated: surfaces of
++    revolution) and the colour of a face with a hole in IFC (taken from a neighbour); survey 2026-12"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def test_svg_colours_kept(self):
++        src = os.path.join(self.tmp, "c.svg")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">'
++                    '<path d="M 10 10 L 90 10" stroke="#ff0000" fill="none"/>'
++                    '<path d="M 10 50 L 90 50" stroke="#0000ff" fill="none"/></svg>')  # fmt: skip
++        out = os.path.join(self.tmp, "c.dxf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        colours = [v for c, v in dxf_entities(out) if c == "62"]
++        self.assertIn("1", colours, log)  # red
++        self.assertIn("5", colours, log)  # blue
++
++    def test_pdf_text_layer_beyond_bmp(self):
++        src = os.path.join(self.tmp, "t.svg")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="40mm" viewBox="0 0 100 40">'
++                    '<path d="M 0 0 L 100 40" stroke="#000000" fill="none"/>'
++                    '<text x="5" y="20" font-size="6">\U00020bb7野家</text></svg>')  # fmt: skip
++        out = os.path.join(self.tmp, "t.pdf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, "rb") as f:
++            data = f.read()
++        self.assertIn(b"<D842DFB7>", data.upper())  # 𠮷 in a ToUnicode map
++
++    def test_iges_part_to_ifc_not_triangulated(self):
++        src = os.path.join(self.tmp, "p.iges")
++        # a plate with a hole in the faces mode: the hole a surface of revolution, which the IFC
++        # serializer has no entity for, and edges that close only at 1e-4
++        Part.makeBox(20, 20, 5).cut(Part.makeCylinder(3, 5, V(10, 10, 0))).exportIges(src)
++        out = os.path.join(self.tmp, "p.ifc")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8") as f:
++            text = f.read().upper()
++        self.assertIn("IFCADVANCEDBREP", text, log)
++        self.assertNotIn("IFCFACETEDBREP", text)
++
++    def test_colour_of_a_face_with_a_hole_to_ifc(self):
++        import Import
++
++        doc = App.newDocument("CliExportHoleFace")
++        try:
++            plate = doc.addObject("Part::Feature", "Plate")
++            plate.Shape = Part.makeBox(40, 40, 5).cut(Part.makeCylinder(5, 5, V(20, 20, 0)))
++            top = [i for i, f in enumerate(plate.Shape.Faces)
++                   if abs(f.CenterOfMass.z - 5) < 1e-6 and f.Surface.__class__.__name__ == "Plane"]  # fmt: skip
++            self.assertEqual(len(top), 1)
++            cols = [(0.6, 0.6, 0.6)] * len(plate.Shape.Faces)
++            cols[top[0]] = (1.0, 0.0, 0.0)
++            src = os.path.join(self.tmp, "h.step")
++            Import.export([plate], src, colors=[(plate, cols)])
++        finally:
++            App.closeDocument(doc.Name)
++        out = os.path.join(self.tmp, "h.ifc")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8") as f:
++            rgb = re.findall(r"IFCCOLOURRGB\(\$,([0-9.]+),([0-9.]+),([0-9.]+)\)", f.read())
++        self.assertIn((1.0, 0.0, 0.0), {tuple(round(float(x), 2) for x in c) for c in rgb})
+-- 
+2.43.0
+

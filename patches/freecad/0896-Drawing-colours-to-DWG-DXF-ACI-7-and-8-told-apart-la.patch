@@ -1,0 +1,122 @@
+From 1de6b4ef6258e190206c44ee382a9dc5e5268a0b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 06:03:38 +0900
+Subject: [PATCH 896/897] Drawing colours to DWG/DXF: ACI 7 and 8 told apart,
+ layer "0" keeps its colour
+
+ACI 7 was read as the grey of 8, so white lines went out as 8; DWG entities
+took their colour from the kept view data only, losing the colours read
+without the GUI; layer "0" was always written with colour 7.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/dxf/dxf.cpp   | 11 +++++++++--
+ src/Mod/Unified/DwgPlan.py       | 17 +++++++++++++++++
+ src/Mod/Unified/TestCliExport.py | 27 +++++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index 1d5389fa5..ffe54bb94 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -263,7 +263,12 @@ void CDxfWrite::makeLayerTable()
+     (*m_ssLayer) << " 70" << endl;
+     (*m_ssLayer) << "   0" << endl;
+     (*m_ssLayer) << " 62" << endl;
+-    (*m_ssLayer) << "   7" << endl;
++    {
++        // layer "0" has a colour too: a drawing of red lines on a red layer "0" went out white
++        // (survey 2026-12)
++        auto color0 = m_layerColors.find("0");
++        (*m_ssLayer) << "    " << (color0 != m_layerColors.end() ? color0->second : 7) << endl;
++    }
+     (*m_ssLayer) << "  6" << endl;
+     (*m_ssLayer) << "CONTINUOUS" << endl;
+ 
+@@ -3599,7 +3604,9 @@ Base::Color CDxfRead::ObjectColor(ColorIndex_t index)
+         // DXF color 7 is "black/white" and should adapt to the background.
+         // Since we cannot easily query the background theme from here, we will use a
+         // neutral mid-gray, which is visible on both light and dark themes.
+-        result = Base::Color(0.5f, 0.5f, 0.5f);
++        // 125/255, not 0.5: that is colour 8 too, so a drawing written again had its black and
++        // white lines grey (colour 8; survey 2026-12). The writers take this grey back as 7.
++        result = Base::Color(125.0F / 255.0F, 125.0F / 255.0F, 125.0F / 255.0F);
+     }
+     else if (index == 8) {
+         result = Base::Color(0.5, 0.5, 0.5);
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index 0f6c1815e..90f5355ab 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -188,6 +188,8 @@ def aci(rgb):
+     r, g, b = (max(0.0, min(1.0, float(c))) * 255.0 for c in rgb[:3])
+     if max(r, g, b) < 40 or min(r, g, b) > 235:
+         return 7
++    if all(abs(x - 125.0) < 0.6 for x in (r, g, b)):
++        return 7  # the grey the DXF reader gives colour 7 (black/white), not colour 8
+     best, dist = 7, 1e18
+     for i in range(1, 256):
+         if i == 7:
+@@ -229,6 +231,21 @@ class _Colors:
+             except Exception:  # noqa: BLE001
+                 return None
+             return None
++        # read without the GUI (a conversion): the colours the importer read, before the kept
++        # view data (a drawing of red and blue lines went to DWG and JWW all colour 7: survey 2026-12)
++        try:
++            import CliExport
++
++            read_lines = CliExport.line_colors(obj.Document)
++            read_faces = {o.Name: cols for o, cols in CliExport.colors(obj.Document)}
++        except Exception:  # noqa: BLE001
++            read_lines, read_faces = {}, {}
++        if line and obj.Name in read_lines:
++            return tuple(read_lines[obj.Name][:3])
++        if not line and read_faces.get(obj.Name):
++            return tuple(read_faces[obj.Name][0][:3])
++        if obj.Name in read_lines:
++            return tuple(read_lines[obj.Name][:3])
+         info = self.kept.get(obj.Name, {})
+         order = ("LineColor", "ShapeColor", "PointColor", "TextColor") if line else (
+             "ShapeColor", "LineColor", "PointColor", "TextColor")  # fmt: skip
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 73bc4298c..9cd27983e 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1641,6 +1641,33 @@ class ConversionDetailsTest(unittest.TestCase):
+         self.assertIn("1", colours, log)  # red
+         self.assertIn("5", colours, log)  # blue
+ 
++    def test_colour_of_layer_0_kept(self):
++        # red lines BYLAYER on a red layer "0": the writer gave "0" colour 7 (white)
++        src = os.path.join(self.tmp, "l0.dxf")
++        pairs = ["0", "SECTION", "2", "TABLES", "0", "TABLE", "2", "LAYER", "70", "1",
++                 "0", "LAYER", "2", "0", "70", "0", "62", "1", "6", "CONTINUOUS", "0", "ENDTAB",
++                 "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES",
++                 "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "50", "21", "0", "31", "0",
++                 "0", "ENDSEC", "0", "EOF"]  # fmt: skip
++        with open(src, "w", encoding="ascii") as f:
++            f.write("\n".join(pairs) + "\n")
++        out = os.path.join(self.tmp, "l0_out.dxf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8", errors="replace") as f:
++            lines = [x.strip() for x in f.read().splitlines()]
++        found = None
++        for i in range(0, len(lines) - 1, 2):
++            if lines[i] == "0" and lines[i + 1] == "LAYER":
++                rec, k = {}, i + 2
++                while k + 1 < len(lines) and lines[k] != "0":
++                    rec.setdefault(lines[k], lines[k + 1])
++                    k += 2
++                if rec.get("2") == "0":
++                    found = rec.get("62")
++                    break
++        self.assertEqual(found, "1", log)
++
+     def test_pdf_text_layer_beyond_bmp(self):
+         src = os.path.join(self.tmp, "t.svg")
+         with open(src, "w", encoding="utf-8") as f:
+-- 
+2.43.0
+

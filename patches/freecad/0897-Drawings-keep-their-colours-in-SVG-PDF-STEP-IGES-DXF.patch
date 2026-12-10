@@ -1,0 +1,644 @@
+From 7f027cd0d335f1f7b273840315fc66308c691218 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 07:18:11 +0900
+Subject: [PATCH 897/897] Drawings keep their colours in SVG/PDF/STEP/IGES, DXF
+ attributes, tables, tolerances and multileaders read, IFC faceted B-reps as
+ solids
+
+- SVG (and the PDF drawn from it) without the GUI: the colour read from the
+  drawing or kept from the .FCStd, not black; dimensions drawn as lines in
+  their colour.
+- STEP/IGES: lines of a drawing (no faces) carry their colour as the curve
+  colour.
+- DXF: visible ATTRIB values, ATTDEF tags outside blocks, TOLERANCE frames
+  (GDT letters as symbols), ACAD_TABLE (its *T block inserted), MULTILEADER
+  text and leader lines.
+- NativeIFC: a faceted B-rep whose faces close is a solid (80 loose faces).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/nativeifc/ifc_generator.py |  27 +++
+ src/Mod/Draft/draftfunctions/svg.py    |  29 +++
+ src/Mod/Import/App/AppImportPy.cpp     |  10 +-
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp   |   4 +-
+ src/Mod/Import/App/dxf/dxf.cpp         | 276 +++++++++++++++++++++++++
+ src/Mod/Import/App/dxf/dxf.h           |   9 +
+ src/Mod/Unified/CliExport.py           |  21 +-
+ src/Mod/Unified/CliWriters.py          |  13 ++
+ src/Mod/Unified/TestCliExport.py       |  66 ++++++
+ 9 files changed, 451 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/BIM/nativeifc/ifc_generator.py b/src/Mod/BIM/nativeifc/ifc_generator.py
+index 7c1069ce4..0cb838737 100644
+--- a/src/Mod/BIM/nativeifc/ifc_generator.py
++++ b/src/Mod/BIM/nativeifc/ifc_generator.py
+@@ -169,6 +169,7 @@ def generate_shape(ifcfile, elements, cached=False):
+             brep = item.geometry.brep_data
+             shape = Part.Shape()
+             shape.importBrepFromString(brep, False)
++            shape = _closed_faces_as_solid(shape)
+             if hasattr(item.transformation.matrix, "data"):
+                 # IfcOpenShell 0.7
+                 mat = ifc_tools.get_freecad_matrix(item.transformation.matrix.data)
+@@ -391,6 +392,32 @@ def get_decomposed_elements(element, obj=None):
+     return result
+ 
+ 
++def _closed_faces_as_solid(shape):
++    """The faces of a faceted B-rep (IfcFacetedBrep: a closed shell) as a solid: IfcOpenShell 0.8
++    has no setting to sew them, and the part read was 80 loose faces with no volume (audit
++    2026-12). The shape as it was when the faces do not close"""
++    try:
++        faces = shape.Faces
++        if shape.Solids or not faces or len(faces) > 20000:
++            return shape
++        sewn = shape.copy()
++        sewn.sewShape()
++        shells = sewn.Shells
++        if not shells or sum(len(sh.Faces) for sh in shells) != len(faces):
++            return shape
++        if not all(sh.isClosed() for sh in shells):
++            return shape
++        solids = []
++        for sh in shells:
++            solid = Part.Solid(sh)
++            if solid.Volume < 0:
++                solid.reverse()
++            solids.append(solid)
++        return solids[0] if len(solids) == 1 else Part.Compound(solids)
++    except Exception:  # noqa: BLE001  (the faces as read)
++        return shape
++
++
+ def get_geom_iterator(ifcfile, elements, brep_mode):
+     """Prepares and returns an ifcopenshell iterator instance
+     from the given ifcfile and elements list. brep_mode indicates
+diff --git a/src/Mod/Draft/draftfunctions/svg.py b/src/Mod/Draft/draftfunctions/svg.py
+index f98699725..90fb70841 100644
+--- a/src/Mod/Draft/draftfunctions/svg.py
++++ b/src/Mod/Draft/draftfunctions/svg.py
+@@ -385,6 +385,28 @@ def _svg_dimension(
+     return svg
+ 
+ 
++def _line_color_without_gui(obj):
++    """(r, g, b) of the lines (or the text) of an object without the GUI, or None"""
++    try:
++        import CliExport
++
++        col = CliExport.line_colors(obj.Document).get(obj.Name)
++        if col:
++            return tuple(col[:3])
++    except Exception:  # noqa: BLE001  (not the unified build: no colours kept)
++        pass
++    try:
++        import KeepGuiData
++
++        kept = KeepGuiData.view_colors(obj.Document).get(obj.Name, {})
++        col = kept.get("LineColor") or kept.get("TextColor")
++        if col:
++            return tuple(col[:3])
++    except Exception:  # noqa: BLE001
++        pass
++    return None
++
++
+ def get_svg(
+     obj,
+     scale=1,
+@@ -600,6 +622,13 @@ def get_svg(
+                 stroke = utils.get_rgb(vobj.TextColor)
+             if hasattr(vobj, "TextColor"):
+                 tstroke = utils.get_rgb(vobj.TextColor)
++    elif obj is not None:
++        # without the GUI: the colour read from the drawing, or kept from the .FCStd (every line
++        # went out black: a drawing of red and blue lines converted to SVG and PDF lost its
++        # colours; survey 2026-12)
++        col = _line_color_without_gui(obj)
++        if col:
++            stroke = tstroke = utils.get_rgb(col)
+ 
+     lstyle = "none"
+     if override:
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index 60484e2c1..206d0ce9d 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -449,8 +449,16 @@ private:
+ 
+             auto getShapeColors = [partColor](App::DocumentObject* obj, const char* subname) {
+                 std::map<std::string, Base::Color> cols;
+-                auto it = partColor.find(dynamic_cast<Part::Feature*>(obj));
++                auto feature = dynamic_cast<Part::Feature*>(obj);
++                auto it = partColor.find(feature);
+                 if (it != partColor.end() && it->second.size() == 1
++                    && boost::starts_with(subname, "Edge") && feature
++                    && feature->Shape.getShape().countSubShapes(TopAbs_FACE) == 0) {
++                    // the lines of a drawing (no faces): their colour as the curve colour; the
++                    // red lines of a drawing went out without a colour (audit 2026-12)
++                    cols["Edge"] = it->second.front();
++                }
++                else if (it != partColor.end() && it->second.size() == 1
+                     && boost::starts_with(subname, "Face")) {
+                     cols["Face"] = it->second.front();  // one colour: the whole shape
+                 }
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index 0d90a76b0..6fe3501d7 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -926,7 +926,9 @@ bool ImpExpDxfRead::OnReadBlock(const std::string& name, int flags)
+             m_stats.systemBlockCounts["Other System Blocks"]++;
+         }
+ 
+-        if (!m_importHiddenBlocks) {
++        // a table's block (*T...) is what the table draws (its ACAD_TABLE inserts it)
++        const bool isTable = name.size() > 1 && std::toupper(name[1]) == 'T';
++        if (!m_importHiddenBlocks && !isTable) {
+             return SkipBlockContents();
+         }
+     }
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index ffe54bb94..3ce362774 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -7,6 +7,8 @@
+ 
+ 
+ #include <cmath>
++#include <map>
++#include <vector>
+ #include <fstream>
+ #include <iomanip>
+ #include <iostream>
+@@ -2441,6 +2443,246 @@ bool CDxfRead::ReadText()
+     return true;
+ }
+ 
++bool CDxfRead::ReadAttribute(bool isDefinition)
++{
++    Base::Vector3d insertionPoint;
++    // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)
++    double height = 0.03082;
++    double rotation = 0;
++    int flags = 0;
++    std::string value;
++    std::string tag;
++    Setup3DVectorAttribute(ePrimaryPoint, insertionPoint);
++    SetupScaledDoubleAttribute(eFloat1, height);
++    SetupValueAttribute(eAngleDegrees1, rotation);
++    SetupValueAttribute(eInteger1, flags);
++    SetupStringAttribute(ePrimaryText, value);
++    SetupStringAttribute(eName, tag);
++    ProcessAllEntityAttributes();
++    // an invisible attribute is not drawn, nor the definition of one inside a block (its
++    // INSERTs draw their ATTRIBs)
++    if ((flags & 1) != 0 || (isDefinition && m_inBlockContents)) {
++        return true;
++    }
++    std::string text = isDefinition ? tag : value;
++    if (text.empty()) {
++        return true;
++    }
++    if ((this->*stringToUTF8)(text)) {
++        decodeUnicodeEscapes(text);
++        OnReadText(insertionPoint, height, text, rotation);
++    }
++    return true;
++}
++
++namespace
++{
++// the texts of a TOLERANCE: frames split by %%v, lines by ^J, the GDT font's letters as symbols
++std::string toleranceText(const std::string& raw)
++{
++    static const std::map<char, const char*> gdt = {
++        {'a', "\\U+2220"}, {'b', "\\U+22A5"}, {'c', "\\U+23E5"}, {'d', "\\U+2313"}, {'e', "\\U+25CB"},
++        {'f', "\\U+2225"}, {'g', "\\U+232D"}, {'h', "\\U+2197"}, {'i', "\\U+232F"}, {'j', "\\U+2316"},
++        {'k', "\\U+2312"}, {'l', "\\U+24C1"}, {'m', "\\U+24C2"}, {'n', "\\U+2300"}, {'p', "\\U+24C5"},
++        {'r', "\\U+25CE"}, {'s', "\\U+24C8"}, {'t', "\\U+2330"}, {'u', "\\U+23E4"}};
++    std::string flat;
++    for (size_t i = 0; i < raw.size();) {
++        if (raw.compare(i, 7, "{\\Fgdt;") == 0) {
++            size_t end = raw.find('}', i);
++            if (end == std::string::npos) {
++                break;
++            }
++            for (size_t k = i + 7; k < end; ++k) {
++                auto found = gdt.find(raw[k]);
++                if (found != gdt.end()) {
++                    flat += found->second;
++                }
++            }
++            i = end + 1;
++        }
++        else if (raw.compare(i, 3, "%%v") == 0 || raw.compare(i, 3, "%%V") == 0) {
++            flat += '\x01';
++            i += 3;
++        }
++        else if (raw.compare(i, 2, "^J") == 0) {
++            flat += '\n';
++            i += 2;
++        }
++        else {
++            flat += raw[i++];
++        }
++    }
++    std::string out;
++    std::string line;
++    auto endLine = [&]() {
++        std::string joined;
++        size_t start = 0;
++        while (start <= line.size()) {
++            size_t end = line.find('\x01', start);
++            std::string cell = line.substr(start, end == std::string::npos ? std::string::npos : end - start);
++            if (cell.find_first_not_of(' ') != std::string::npos) {
++                joined += (joined.empty() ? "" : " | ") + cell;
++            }
++            if (end == std::string::npos) {
++                break;
++            }
++            start = end + 1;
++        }
++        if (!joined.empty()) {
++            out += (out.empty() ? "" : "\n") + joined;
++        }
++        line.clear();
++    };
++    for (char ch : flat) {
++        if (ch == '\n') {
++            endLine();
++        }
++        else {
++            line += ch;
++        }
++    }
++    endLine();
++    return out;
++}
++}  // namespace
++
++bool CDxfRead::ReadTolerance()
++{
++    Base::Vector3d insertionPoint;
++    std::string raw;
++    Setup3DVectorAttribute(ePrimaryPoint, insertionPoint);
++    SetupStringAttribute(ePrimaryText, raw);
++    ProcessAllEntityAttributes();
++    std::string text = toleranceText(raw);
++    if (text.empty()) {
++        return true;
++    }
++    if ((this->*stringToUTF8)(text)) {
++        decodeUnicodeEscapes(text);  // the symbols, written as \\U+XXXX above
++        // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)
++        OnReadText(insertionPoint, 2.5 * m_unitScalingFactor, text, 0.0);
++    }
++    return true;
++}
++
++bool CDxfRead::ReadTable()
++{
++    Base::Vector3d insertionPoint;
++    Base::Vector3d direction(1, 0, 0);
++    std::string blockName;
++    Setup3DVectorAttribute(ePrimaryPoint, insertionPoint);
++    Setup3DVectorAttribute(ePoint2, direction);
++    SetupStringAttribute(eName, blockName);
++    ProcessAllEntityAttributes();
++    if (blockName.empty()) {
++        return true;
++    }
++    OnReadInsert(insertionPoint, Base::Vector3d(1, 1, 1), blockName, std::atan2(direction.y, direction.x));
++    return true;
++}
++
++bool CDxfRead::ReadMultiLeader()
++{
++    // the context data (300 CONTEXT_DATA{ ... 301 }) holds the text (304), its location (12) and
++    // height (41), and the leaders (302 LEADER{ ... 303 }): the point the lines end at (10) and
++    // the lines (304 LEADER_LINE{ ... 305 }) of vertices (10)
++    bool inContext = false;
++    bool inLeader = false;
++    bool inLine = false;
++    std::string text;
++    Base::Vector3d textPos;
++    // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)
++    double height = 2.5;
++    std::vector<std::vector<Base::Vector3d>> lines;
++    std::vector<Base::Vector3d> ends;
++    auto value = [this]() {
++        double v = 0.0;
++        ParseValue<double>(this, &v);
++        return v * m_unitScalingFactor;
++    };
++    while (get_next_record() && m_record_type != eObjectType) {
++        const int code = m_record_type;
++        const std::string& data = m_record_data;
++        if (!inContext) {
++            if (code == 300 && data.rfind("CONTEXT_DATA{", 0) == 0) {
++                inContext = true;
++            }
++            else {
++                ProcessAttribute();
++            }
++            continue;
++        }
++        if (code == 301) {
++            inContext = false;
++        }
++        else if (code == 302 && data.rfind("LEADER{", 0) == 0) {
++            inLeader = true;
++        }
++        else if (code == 303) {
++            inLeader = false;
++        }
++        else if (code == 304 && data.rfind("LEADER_LINE{", 0) == 0) {
++            inLine = true;
++            lines.emplace_back();
++        }
++        else if (code == 305) {
++            inLine = false;
++        }
++        else if (!inLeader && code == 304 && text.empty()) {
++            text = data;
++        }
++        else if (!inLeader && code == 12) {
++            textPos.x = value();
++        }
++        else if (!inLeader && code == 22) {
++            textPos.y = value();
++        }
++        else if (!inLeader && code == 32) {
++            textPos.z = value();
++        }
++        else if (!inLeader && code == 41) {
++            height = value();
++        }
++        else if (inLine && (code == 10 || code == 20 || code == 30)) {
++            if (code == 10) {
++                lines.back().emplace_back();
++            }
++            if (!lines.back().empty()) {
++                (code == 10 ? lines.back().back().x
++                            : (code == 20 ? lines.back().back().y : lines.back().back().z))
++                    = value();
++            }
++        }
++        else if (inLeader && !inLine && (code == 10 || code == 20 || code == 30)) {
++            if (code == 10) {
++                ends.emplace_back();
++            }
++            if (!ends.empty()) {
++                (code == 10 ? ends.back().x : (code == 20 ? ends.back().y : ends.back().z)) = value();
++            }
++        }
++    }
++    ResolveEntityAttributes();
++    repeat_last_record();
++    const Base::Vector3d* end = ends.empty() ? nullptr : &ends.front();
++    for (auto& line : lines) {
++        if (end != nullptr) {
++            line.push_back(*end);
++        }
++        for (size_t i = 1; i < line.size(); ++i) {
++            if ((line[i] - line[i - 1]).Length() > 1e-9) {
++                OnReadLine(line[i - 1], line[i], false);
++            }
++        }
++    }
++    if (!text.empty() && (this->*stringToUTF8)(text)) {
++        decodeUnicodeEscapes(text);
++        text = plainMText(text);
++        OnReadText(textPos, height, text, 0.0);
++    }
++    return true;
++}
++
+ bool CDxfRead::ReadSolid()
+ {
+     Base::Vector3d first;
+@@ -2672,6 +2914,23 @@ bool CDxfRead::ReadBlockInfo()
+ }
+ bool CDxfRead::ReadBlockContents()
+ {
++    struct InBlock
++    {
++        bool& flag;
++        bool was;
++        explicit InBlock(bool& f)
++            : flag(f)
++            , was(f)
++        {
++            flag = true;
++        }
++        ~InBlock()
++        {
++            flag = was;
++        }
++        InBlock(const InBlock&) = delete;
++        InBlock& operator=(const InBlock&) = delete;
++    } inBlock(m_inBlockContents);
+     while (get_next_record() && m_record_type == eObjectType && !IsObjectName("ENDBLK")) {
+         if (IgnoreErrors()) {
+             try {
+@@ -3289,6 +3548,23 @@ bool CDxfRead::ReadEntity()
+     if (IsObjectName("ARC_DIMENSION")) {
+         return ReadArcDimension();
+     }
++    // the texts of blocks (attributes), geometric tolerances and tables were left out: a drawing
++    // lost the values of its blocks' attributes and its tables (audit 2026-12)
++    if (IsObjectName("ATTRIB")) {
++        return ReadAttribute(false);
++    }
++    if (IsObjectName("ATTDEF")) {
++        return ReadAttribute(true);
++    }
++    if (IsObjectName("TOLERANCE")) {
++        return ReadTolerance();
++    }
++    if (IsObjectName("ACAD_TABLE")) {
++        return ReadTable();
++    }
++    if (IsObjectName("MULTILEADER")) {
++        return ReadMultiLeader();
++    }
+     return ReadUnknownEntity();
+ }
+ 
+diff --git a/src/Mod/Import/App/dxf/dxf.h b/src/Mod/Import/App/dxf/dxf.h
+index 3b61977cd..efc2f7432 100644
+--- a/src/Mod/Import/App/dxf/dxf.h
++++ b/src/Mod/Import/App/dxf/dxf.h
+@@ -712,6 +712,15 @@ private:
+     bool ReadInsert();
+     bool ReadDimension();
+     bool ReadArcDimension();
++    // the value of an ATTRIB, the tag of an ATTDEF outside a block (what AutoCAD draws)
++    bool ReadAttribute(bool isDefinition);
++    // the frames' texts of a geometric tolerance, without the GDT font codes
++    bool ReadTolerance();
++    // a table: its anonymous block (*T...) inserted where the table is
++    bool ReadTable();
++    // a multileader: its text and its leader lines
++    bool ReadMultiLeader();
++    bool m_inBlockContents = false;
+     bool ReadUnknownEntity();
+ 
+     // Helper for reading common attributes for entities
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 4ba4d4ce0..14adfbfae 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -850,6 +850,23 @@ def colors(doc):
+     return out
+ 
+ 
++def colors_with_lines(doc):
++    """colors(doc), and the colour of each object made of lines only (no faces) read from a
++    drawing: the STEP and IGES writers give it to the curves (the red lines of a drawing went out
++    without a colour; audit 2026-12)"""
++    if doc is None:
++        return None
++    out = colors(doc)
++    have = {o.Name for o, _ in out}
++    for name, col in line_colors(doc).items():
++        o = doc.getObject(name)
++        if name in have or o is None or not o.isDerivedFrom("Part::Feature") or o.Shape.isNull():
++            continue
++        if o.Shape.Edges and not o.Shape.Faces:
++            out.append((o, [tuple(col[:3])]))
++    return out
++
++
+ def draft_layers(doc):
+     """{object name: the label of its Draft layer} of doc (None when it has no layers): the
+     layers of a drawing for the STEP and IGES writers"""
+@@ -904,7 +921,7 @@ def export(module, path):
+         return m.export(selected, path, colors=cols or None, preferences=prefs)
+     if module == "Import" and ext in ("iges", "igs"):
+         doc = App.ActiveDocument
+-        return m.export(selected, path, keepPlacement=True, colors=colors(doc) if doc is not None else None,
++        return m.export(selected, path, keepPlacement=True, colors=colors_with_lines(doc),
+                         igesSolids=True, layers=draft_layers(doc))  # fmt: skip
+     if module == "Import" and ext in ("glb", "gltf"):
+         doc = App.ActiveDocument
+@@ -913,7 +930,7 @@ def export(module, path):
+         # where the objects are in the model: an App::Part exported alone is a root of the STEP
+         # file, and its placement was dropped without keepPlacement (the parts 100 mm off)
+         doc = App.ActiveDocument
+-        return m.export(selected, path, keepPlacement=True, colors=colors(doc) if doc is not None else None,
++        return m.export(selected, path, keepPlacement=True, colors=colors_with_lines(doc),
+                         layers=draft_layers(doc))  # fmt: skip
+     return m.export(selected, path)
+ 
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 824663ae2..fbc914295 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -259,6 +259,9 @@ def _drawing_svg(doc, path, label=None):
+         for o in left:
+             parts = _dimension_parts(doc, o)
+             if parts:
++                col = _line_color_of(o)
++                if col is not None:  # the lines and the value in the colour of the dimension
++                    CliExport.line_colored(doc, {p.Name: col for p in parts})
+                 made += parts
+                 drawn.append(o)
+         objs += made
+@@ -287,6 +290,16 @@ def _drawing_svg(doc, path, label=None):
+     return path
+ 
+ 
++def _line_color_of(o):
++    """(r, g, b) of an object read without the GUI or kept from the .FCStd, or None"""
++    try:
++        from draftfunctions import svg as draft_svg
++
++        return draft_svg._line_color_without_gui(o)
++    except Exception:  # noqa: BLE001
++        return None
++
++
+ def _dimension_parts(doc, o):
+     """A Draft linear dimension without the GUI as a feature of its lines (the extension lines,
+     the dimension line, a tick at each end) and a text of its value above the line: [objects
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 9cd27983e..019dd7019 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1668,6 +1668,72 @@ class ConversionDetailsTest(unittest.TestCase):
+                     break
+         self.assertEqual(found, "1", log)
+ 
++    def _colour_dxf(self):
++        src = os.path.join(self.tmp, "rb.dxf")
++        pairs = ["0", "SECTION", "2", "ENTITIES",
++                 "0", "LINE", "8", "0", "62", "1", "10", "0", "20", "0", "30", "0", "11", "50", "21", "0", "31", "0",
++                 "0", "LINE", "8", "0", "62", "5", "10", "0", "20", "20", "30", "0", "11", "50", "21", "20", "31", "0",
++                 "0", "ENDSEC", "0", "EOF"]  # fmt: skip
++        with open(src, "w", encoding="ascii") as f:
++            f.write("\n".join(pairs) + "\n")
++        return src
++
++    def test_drawing_colours_to_svg(self):
++        # every line went out black without the GUI (audit 2026-12)
++        out = os.path.join(self.tmp, "rb.svg")
++        code, log = convert(self._colour_dxf(), out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8") as f:
++            svg = f.read().lower()
++        self.assertIn("#ff0000", svg, log)
++        self.assertIn("#0000ff", svg, log)
++
++    def test_drawing_line_colours_to_step(self):
++        # the lines of a drawing went out without a colour (curve colours)
++        out = os.path.join(self.tmp, "rb.step")
++        code, log = convert(self._colour_dxf(), out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="latin-1") as f:
++            step = f.read()
++        rgb = re.findall(r"COLOUR_RGB\s*\(\s*'[^']*'\s*,\s*([-0-9.Ee]+)\s*,\s*([-0-9.Ee]+)\s*,\s*([-0-9.Ee]+)", step)
++        named = re.findall(r"DRAUGHTING_PRE_DEFINED_COLOUR\s*\(\s*'([^']*)'", step)
++        reds = [c for c in rgb if float(c[0]) > 0.9 and float(c[1]) < 0.1 and float(c[2]) < 0.1] + \
++            [n for n in named if n == "red"]
++        self.assertTrue(reds, log)
++
++    def test_attributes_tables_tolerances_read(self):
++        # the values of blocks' attributes, the cells of a table, the texts of a tolerance and of
++        # a multileader were left out (audit 2026-12)
++        src = os.path.join(self.tmp, "att.dxf")
++        pairs = ["0", "SECTION", "2", "BLOCKS",
++                 "0", "BLOCK", "8", "0", "2", "*T1", "70", "1", "10", "0", "20", "0", "30", "0", "3", "*T1",
++                 "0", "MTEXT", "8", "0", "10", "1", "20", "-5", "30", "0", "40", "2.5", "1", "Cellvalue",
++                 "0", "ENDBLK", "8", "0",
++                 "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES",
++                 "0", "LINE", "8", "0", "10", "0", "20", "0", "30", "0", "11", "50", "21", "0", "31", "0",
++                 "0", "ATTRIB", "8", "0", "10", "5", "20", "5", "30", "0", "40", "2.5", "1", "Attvalue",
++                 "2", "TAG", "70", "0",
++                 "0", "ATTRIB", "8", "0", "10", "5", "20", "9", "30", "0", "40", "2.5", "1", "Hiddenvalue",
++                 "2", "TAG2", "70", "1",
++                 "0", "TOLERANCE", "8", "0", "3", "STANDARD", "10", "20", "20", "20", "30", "0",
++                 "1", "{\\Fgdt;r}%%v0.05%%vA",
++                 "0", "ACAD_TABLE", "8", "0", "2", "*T1", "10", "30", "20", "30", "30", "0",
++                 "0", "MULTILEADER", "8", "0", "300", "CONTEXT_DATA{", "40", "1.0", "41", "2.5",
++                 "304", "Leadertext", "12", "40", "22", "40", "32", "0",
++                 "302", "LEADER{", "10", "38", "20", "40", "30", "0",
++                 "304", "LEADER_LINE{", "10", "30", "20", "35", "30", "0", "305", "}", "303", "}", "301", "}",
++                 "0", "ENDSEC", "0", "EOF"]  # fmt: skip
++        with open(src, "w", encoding="ascii") as f:
++            f.write("\n".join(pairs) + "\n")
++        out = os.path.join(self.tmp, "att_out.dxf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8", errors="replace") as f:
++            text = f.read()
++        for word in ("Attvalue", "Cellvalue", "0.05", "Leadertext"):
++            self.assertIn(word, text, log)
++        self.assertNotIn("Hiddenvalue", text, log)
++
+     def test_pdf_text_layer_beyond_bmp(self):
+         src = os.path.join(self.tmp, "t.svg")
+         with open(src, "w", encoding="utf-8") as f:
+-- 
+2.43.0
+

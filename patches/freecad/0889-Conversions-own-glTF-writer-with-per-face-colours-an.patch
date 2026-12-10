@@ -1,0 +1,390 @@
+From c0bf19eae945c1f23a01de377d58e6058f0555ce Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 01:00:40 +0900
+Subject: [PATCH 889/897] Conversions: own glTF writer with per-face colours
+ and part hierarchy, UTF-8 texts in DXF declared as ANSI, solids on the part's
+ layer, headless dimensions in SVG/PDF
+
+- dxf.cpp: texts that are valid UTF-8 are kept as UTF-8 even when $DWGCODEPAGE says ANSI_1252
+  (they were dropped on the first byte cp1252 cannot decode)
+- AcisSat.read_dxf: decode by the declared code page, then fall back
+- CliMeshWriters: glb/gltf written here (metres, +Y up, linear colours, a node per part, App::Part
+  groups as nodes); OCC's writer lost the face colours of PartDesign bodies
+- DwgPlan: a 3DSOLID on layer 0 goes to a layer named after its part
+- CliWriters: dimensions drawn in the SVG/PDF of a drawing without the GUI
+- svg.py: line spacing of multi-line texts without a view provider
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Draft/draftfunctions/svg.py |   5 +-
+ src/Mod/Import/App/dxf/dxf.cpp      |  25 +++++++
+ src/Mod/Part/AcisSat.py             |  18 ++++-
+ src/Mod/Unified/CliMeshWriters.py   | 105 ++++++++++++++++++++++++++--
+ src/Mod/Unified/CliWriters.py       |  65 ++++++++++++++++-
+ src/Mod/Unified/DwgPlan.py          |   5 ++
+ 6 files changed, 212 insertions(+), 11 deletions(-)
+
+diff --git a/src/Mod/Draft/draftfunctions/svg.py b/src/Mod/Draft/draftfunctions/svg.py
+index 6bdef7d9a..f98699725 100644
+--- a/src/Mod/Draft/draftfunctions/svg.py
++++ b/src/Mod/Draft/draftfunctions/svg.py
+@@ -869,7 +869,10 @@ def get_svg(
+             r = obj.Placement.Rotation
+             t = obj.Text
+ 
+-        svg += svgtext.get_text(plane, techdraw, tstroke, fontsize, n, r, p, t, linespacing, j)
++        # the lines 1.5 font sizes apart without the GUI (0.5 was given: the second line of a
++        # text was drawn over the first)
++        ls = linespacing if vobj is not None else fontsize * 1.5
++        svg += svgtext.get_text(plane, techdraw, tstroke, fontsize, n, r, p, t, ls, j)
+ 
+     elif utils.get_type(obj) == "Axis" or linked_axis_obj is not None:
+         # returns the SVG representation of an Arch Axis system
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index 8bb3954bd..45d281b30 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -2995,9 +2995,34 @@ void CDxfRead::decodeUnicodeEscapes(std::string& text)
+ bool CDxfRead::GeneralToUTF8(std::string& encoded) const
+ {
+     Base::PyGILStateLocker lock;
++    // UTF-8 in a DXF that declares another code page (FreeCAD's own writer did so, ANSI_1252 with
++    // UTF-8 texts): text with characters of more than one byte that is valid UTF-8 is UTF-8, a
++    // text in cp1252 or cp932 hardly ever is. Decoded as cp1252 it failed (0x81, 0x8D are not in
++    // it) and the texts were dropped without a word (survey 2026-12)
++    bool multibyte = false;
++    for (unsigned char ch : encoded) {
++        if (ch >= 0x80) {
++            multibyte = true;
++            break;
++        }
++    }
++    if (multibyte) {
++        PyObject* asUtf8 = PyUnicode_DecodeUTF8(encoded.c_str(), (Py_ssize_t)encoded.length(), "strict");
++        if (asUtf8 != nullptr) {
++            Py_DECREF(asUtf8);
++            return true;  // already UTF-8
++        }
++        PyErr_Clear();
++    }
+     PyObject* decoded
+         = PyUnicode_Decode(encoded.c_str(), (Py_ssize_t)encoded.length(), m_encoding.c_str(), "strict");
+     if (decoded == nullptr) {
++        // a byte the code page does not have: the text kept, that character replaced
++        PyErr_Clear();
++        decoded = PyUnicode_Decode(encoded.c_str(), (Py_ssize_t)encoded.length(), m_encoding.c_str(), "replace");
++    }
++    if (decoded == nullptr) {
++        PyErr_Clear();
+         return false;
+     }
+     const char* converted = PyUnicode_AsUTF8(decoded);
+diff --git a/src/Mod/Part/AcisSat.py b/src/Mod/Part/AcisSat.py
+index a9ff66083..c44d9aa63 100644
+--- a/src/Mod/Part/AcisSat.py
++++ b/src/Mod/Part/AcisSat.py
+@@ -1421,12 +1421,26 @@ def read_dxf(filename, types=("3DSOLID", "REGION", "BODY")):
+     out = []
+     with open(filename, "rb") as fh:
+         data = fh.read()
+-    for enc in ("utf-8", "cp1252"):
++    # the code page the header declares (ANSI_932: Japanese layer names in Shift JIS; there it
++    # was decoded as cp1252, which has no 0x81, and nothing was read), UTF-8 first: R2007+ and
++    # FreeCAD's older files are UTF-8 whatever they declare
++    encodings = ["utf-8"]
++    m = re.search(rb"\$DWGCODEPAGE\s*\r?\n\s*3\s*\r?\n\s*([A-Za-z0-9_\-]+)", data[:20000])
++    if m:
++        cp = m.group(1).decode("ascii").lower()
++        if cp.startswith("ansi_") and not cp.startswith("ansi_x3"):
++            cp = "cp" + cp[5:]
++        encodings.append(cp)
++    encodings.append("cp1252")
++    text = None
++    for enc in encodings:
+         try:
+             text = data.decode(enc)
+             break
+-        except UnicodeDecodeError:
++        except (UnicodeDecodeError, LookupError):
+             continue
++    if text is None:
++        text = data.decode(encodings[1] if len(encodings) > 2 else "cp1252", errors="replace")
+     # not splitlines(): it also breaks at characters such as U+0085 in texts
+     lines = text.split("\n") if "\n" in text else text.splitlines()
+     section = None
+diff --git a/src/Mod/Unified/CliMeshWriters.py b/src/Mod/Unified/CliMeshWriters.py
+index 3abf1eee2..44f22a72f 100644
+--- a/src/Mod/Unified/CliMeshWriters.py
++++ b/src/Mod/Unified/CliMeshWriters.py
+@@ -25,7 +25,7 @@ from xml.sax.saxutils import escape, quoteattr
+ 
+ import FreeCAD as App
+ 
+-FORMATS = {"obj", "ply", "3mf", "amf", "wrl", "vrml", "dae"}
++FORMATS = {"obj", "ply", "3mf", "amf", "wrl", "vrml", "dae", "glb", "gltf"}
+ GREY = (0.8, 0.8, 0.8, 1.0)
+ 
+ 
+@@ -39,8 +39,9 @@ def tolerance():
+ class Part_:
+     """A part to write: name, points [(x, y, z)], triangles [(i, j, k)], colour per triangle"""
+ 
+-    def __init__(self, name):
++    def __init__(self, name, path=()):
+         self.name = name
++        self.path = tuple(path)  # the labels of the App::Parts / groups it is in
+         self.points = []
+         self.triangles = []
+         self.colours = []
+@@ -63,7 +64,7 @@ def _known_colours(doc):
+     return out
+ 
+ 
+-def _leaves(objs):
++def _leaves(objs, path=(), paths=None):
+     import CliExport
+ 
+     out = []
+@@ -71,9 +72,11 @@ def _leaves(objs):
+         lo = o.getLinkedObject(True) if CliExport._is_link(o) else o
+         if CliExport._is_container(lo):
+             kids = [c for c in getattr(lo, "Group", []) or [] if not CliExport._is_datum(c)]
+-            out += _leaves(kids)
++            out += _leaves(kids, path + (o.Label,), paths)
+         elif lo.isDerivedFrom("Mesh::Feature") or CliExport._shape(o) is not None:
+             out.append(o)
++            if paths is not None:
++                paths[o.Name] = path
+     return out
+ 
+ 
+@@ -85,8 +88,9 @@ def parts(doc, objs, tol=None):
+     tol = tol or tolerance()
+     known = _known_colours(doc)
+     out = []
+-    for o in _leaves(objs):
+-        p = Part_(o.Label)
++    paths = {}
++    for o in _leaves(objs, (), paths):
++        p = Part_(o.Label, paths.get(o.Name, ()))
+         cols = known.get(o.Name) or []
+         if o.isDerivedFrom("Mesh::Feature"):
+             m = o.Mesh.copy()
+@@ -155,7 +159,8 @@ def write(objs, path):
+     doc = App.ActiveDocument
+     ps = parts(doc, objs)
+     ext = os.path.splitext(path)[1].lower().lstrip(".")
+-    {"obj": _obj, "ply": _ply, "3mf": _3mf, "amf": _amf, "wrl": _wrl, "vrml": _wrl, "dae": _dae}[ext](ps, path)
++    {"obj": _obj, "ply": _ply, "3mf": _3mf, "amf": _amf, "wrl": _wrl, "vrml": _wrl, "dae": _dae,
++     "glb": _gltf, "gltf": _gltf}[ext](ps, path)
+     return sum(len(p.triangles) for p in ps)
+ 
+ 
+@@ -374,3 +379,89 @@ def _dae(ps, path):
+     out.append(' </visual_scene></library_visual_scenes>\n <scene><instance_visual_scene url="#scene"/></scene>\n</COLLADA>\n')
+     with open(path, "w", encoding="utf-8") as f:
+         f.write("\n".join(out))
++
++
++# ------------------------------------------------------------------ glTF 2.0
++def _linear(c):
++    """sRGB to the linear colour glTF keeps (baseColorFactor)"""
++    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
++
++
++def _gltf(ps, path):
++    """glTF 2.0 (.glb binary, .gltf with the data inside): a node a part with its name, one
++    primitive a colour (the colours of the faces kept: OCCT's writer lost them for the faces of
++    a PartDesign body, a red and blue part was grey; survey 2026-12), nodes for the App::Parts it
++    is in. Metres and +Y up as glTF says"""
++    import base64
++    import json
++    import struct
++
++    pal = _palette(ps)
++    blob = bytearray()
++    views, accessors, meshes, nodes = [], [], [], []
++
++    def view(data, target):
++        while len(blob) % 4:
++            blob.append(0)
++        views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(data), "target": target})
++        blob.extend(data)
++        return len(views) - 1
++
++    for p in ps:
++        pts = [(x / 1000.0, z / 1000.0, -y / 1000.0) for x, y, z in p.points]
++        if not pts:
++            continue
++        lo = [min(v[k] for v in pts) for k in range(3)]
++        hi = [max(v[k] for v in pts) for k in range(3)]
++        pv = view(struct.pack("<%df" % (3 * len(pts)), *[c for v in pts for c in v]), 34962)
++        accessors.append({"bufferView": pv, "componentType": 5126, "count": len(pts), "type": "VEC3",
++                          "min": lo, "max": hi})
++        pacc = len(accessors) - 1
++        prims = []
++        for c in _palette([p]):
++            idx = [i for t, tc in zip(p.triangles, p.colours) if tc == c for i in t]
++            iv = view(struct.pack("<%dI" % len(idx), *idx), 34963)
++            accessors.append({"bufferView": iv, "componentType": 5125, "count": len(idx), "type": "SCALAR"})
++            prims.append({"attributes": {"POSITION": pacc}, "indices": len(accessors) - 1, "material": pal.index(c)})
++        meshes.append({"name": p.name, "primitives": prims})
++        nodes.append({"name": p.name, "mesh": len(meshes) - 1, "_path": p.path})
++    # the App::Parts / groups as nodes, the parts their children
++    roots, groups = [], {}
++    for k in range(len(nodes)):
++        where = nodes[k].pop("_path")
++        parent = None
++        for depth in range(len(where)):
++            key = where[:depth + 1]
++            if key not in groups:
++                nodes.append({"name": key[-1], "children": []})
++                groups[key] = len(nodes) - 1
++                if parent is None:
++                    roots.append(groups[key])
++                else:
++                    nodes[parent]["children"].append(groups[key])
++            parent = groups[key]
++        if parent is None:
++            roots.append(k)
++        else:
++            nodes[parent]["children"].append(k)
++    materials = [{"name": "colour%d" % i, "doubleSided": True,
++                  "pbrMetallicRoughness": {"baseColorFactor": [_linear(c[0]), _linear(c[1]), _linear(c[2]), c[3]],
++                                           "metallicFactor": 0.0, "roughnessFactor": 0.6}}
++                 for i, c in enumerate(pal)]  # fmt: skip
++    while len(blob) % 4:
++        blob.append(0)
++    gl = {"asset": {"version": "2.0", "generator": "FreeCAD (freecad-plus)"}, "scene": 0,
++          "scenes": [{"nodes": roots}], "nodes": nodes, "meshes": meshes, "materials": materials,
++          "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(blob)}]}
++    if path.lower().endswith(".gltf"):
++        gl["buffers"][0]["uri"] = "data:application/octet-stream;base64," + base64.b64encode(bytes(blob)).decode("ascii")
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump(gl, f, ensure_ascii=False)
++        return
++    js = json.dumps(gl, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
++    js += b" " * ((4 - len(js) % 4) % 4)
++    total = 12 + 8 + len(js) + 8 + len(blob)
++    with open(path, "wb") as f:
++        f.write(struct.pack("<4sII", b"glTF", 2, total))
++        f.write(struct.pack("<I4s", len(js), b"JSON") + js)
++        f.write(struct.pack("<I4s", len(blob), b"BIN\x00") + bytes(blob))
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index c33c3c9ac..f76722602 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -17,6 +17,7 @@ Each one says what the format could not take (texts of a drawing without the GUI
+ the first) in one line; nothing is left out without a word.
+ """
+ 
++import math
+ import os
+ import re
+ import shutil
+@@ -249,9 +250,19 @@ def _drawing_svg(doc, path, label=None):
+     if not objs:
+         raise RuntimeError("nothing to draw: the drawing has no lines")
+     left = [o for o in objs if _is_dimension(o)] if not App.GuiUp else []
++    made = []
+     if left:
+-        # Draft draws dimensions only with the GUI (their arrows and texts are in the view)
++        # Draft draws dimensions only with the GUI (their arrows and texts are in the view): here
++        # their lines, ticks and values as lines and texts of their own (they were left out)
+         objs = [o for o in objs if o not in left]
++        drawn = []
++        for o in left:
++            parts = _dimension_parts(doc, o)
++            if parts:
++                made += parts
++                drawn.append(o)
++        objs += made
++        left = [o for o in left if o not in drawn]
+     if not objs:
+         raise RuntimeError("nothing to draw: the drawing has dimensions only, and they are drawn only with "
+                            "the GUI")  # fmt: skip
+@@ -264,6 +275,11 @@ def _drawing_svg(doc, path, label=None):
+         importSVG.export(objs, path)
+     finally:
+         gui_utils.get_bbox = get_bbox
++        for o in made:
++            try:
++                doc.removeObject(o.Name)
++            except Exception:  # noqa: BLE001
++                pass
+     if left:
+         App.Console.PrintWarning(
+             "%s: %d dimension%s not written: Draft draws dimensions only with the GUI (the lines and "
+@@ -271,6 +287,53 @@ def _drawing_svg(doc, path, label=None):
+     return path
+ 
+ 
++def _dimension_parts(doc, o):
++    """A Draft linear dimension without the GUI as a feature of its lines (the extension lines,
++    the dimension line, a tick at each end) and a text of its value above the line: [objects
++    made], [] when it is not a linear dimension"""
++    import Part
++
++    V = App.Vector
++    if not all(hasattr(o, p) for p in ("Start", "End", "Dimline")):
++        return []
++    p1, p2, dl = V(o.Start), V(o.End), V(o.Dimline)
++    d = V(getattr(o, "Direction", V()))
++    if d.Length < 1e-9:
++        d = p2 - p1
++    if d.Length < 1e-9:
++        return []
++    d.normalize()
++    a = dl + d * ((p1 - dl).dot(d))
++    b = dl + d * ((p2 - dl).dot(d))
++    if (b - a).Length < 1e-9:
++        return []
++    n = V(-d.y, d.x, 0)
++    t = (d + n) * (1.5 / (d + n).Length)  # a tick, 45 degrees, as Draft's default
++    edges = [Part.makeLine(p1, a), Part.makeLine(a, b), Part.makeLine(p2, b),
++             Part.makeLine(a - t, a + t), Part.makeLine(b - t, b + t)]  # fmt: skip
++    lines = doc.addObject("Part::Feature", "DimLines")
++    lines.Shape = Part.Compound(edges)
++    lines.Label = o.Label
++    value = (b - a).Length
++    text = ("%.2f" % value).rstrip("0").rstrip(".")
++    angle = math.degrees(math.atan2(d.y, d.x))
++    if angle > 90.001 or angle < -89.999:
++        angle -= 180 if angle > 0 else -180
++        d = d * -1
++    up = V(-d.y, d.x, 0)  # above the line as it reads (the line turned to read left to right)
++    width = len(text) * 3.0
++    mid = (a + b) * 0.5 + up * 1.0 - d * (width / 2)
++    note = doc.addObject("App::Annotation", "DimText")
++    note.LabelText = [text]
++    note.Position = mid
++    try:
++        note.addProperty("App::PropertyAngle", "Angle", "Base")
++        note.Angle = angle
++    except Exception:  # noqa: BLE001
++        pass
++    return [lines, note]
++
++
+ # ---------------------------------------------------------------------------------------- PDF
+ def write_pdf(doc, path):
+     pages = [o for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawPage")]
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index f264e5f1a..f27e790c6 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -1261,6 +1261,11 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+                 rest.append(o)
+                 shape = getattr(o, "Shape", None)
+                 faces = bool(shape is not None and not shape.isNull() and shape.Faces)
++                if layer == "0" and faces and shape.Solids and not str(dwg_path or "").lower().endswith((".jww", ".jws")):
++                    # a part (written as a 3DSOLID) outside any group or layer: on a layer of its
++                    # name, as the DXF export puts it; on "0" the names of the parts were lost
++                    # (conversion survey 2026-12)
++                    layer = layer_name(o.Label)
+                 remap[o.Name] = (layer, colors.aci(o, line=not faces))
+             else:
+                 dropped(o, "no geometry the DXF writer knows (%s)" % o.TypeId)
+-- 
+2.43.0
+

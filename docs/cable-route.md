@@ -54,6 +54,8 @@ freecadcmd-plus model.FCStd --cables cables.json -o wired.FCStd --report route.j
 | `max_cells` | 格子の数の上限。既定 400000。超えるときは格子を粗くする |
 | `wall_bonus`, `along_bonus` | 壁ぎわ・沿わせる部品の近くを安くする割合（既定 0.15、0.35。0 で無し） |
 | `max_seconds` | 1 本の探索の時間の上限（秒）。既定 60 |
+| `time_limit` | 1 本にかける時間の上限（秒、格子づくりと探索の合計）。既定 900。過ぎたら、どこまで進んだか（格子に置いた部品の数、探索でいちばん近づいた所）を言って止まる |
+| `region` | `[x0, y0, z0, x1, y1, z1]`（mm）: この箱に掛かる部品だけを障害物にする。部品の多いモデル向け。コマンドラインの `--cable-region x0,y0,z0,x1,y1,z1` は、region の無いケーブル全部に効く |
 
 ### 端
 

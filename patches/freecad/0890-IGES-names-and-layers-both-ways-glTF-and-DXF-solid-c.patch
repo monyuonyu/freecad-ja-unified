@@ -1,0 +1,887 @@
+From 690331562ecc4ae3c81da47b08e3a18c26d20792 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 01:52:10 +0900
+Subject: [PATCH 890/897] IGES names and layers both ways, glTF and DXF solid
+ colours read back, DAE colours without the GUI
+
+- WriterIges: layers as levels with a level to layer map (406 form 24), names outside ASCII as
+  \U+XXXX, names and colours on the entities OCC did not find (a compound in a group, a
+  cylinder the writer changed)
+- ReaderIges: the names and levels of the pieces of a group, level names from the map,
+  \U+XXXX decoded
+- ImportOCAF: the named pieces of a compound as objects with those names
+- ReaderGltf: the material of a mesh of one primitive
+- importDXF: a 3DSOLID's colours after its layer (the layer overrode them)
+- importDAE/CliExport: a mesh's colour kept without the GUI
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/importDAE.py |  12 +-
+ src/Mod/Draft/importDXF.py         |   8 +-
+ src/Mod/Import/App/ImportOCAF.cpp  |  93 +++++++++
+ src/Mod/Import/App/ImportOCAF.h    |   6 +
+ src/Mod/Import/App/ReaderGltf.cpp  |  11 ++
+ src/Mod/Import/App/ReaderIges.cpp  | 173 ++++++++++++++++
+ src/Mod/Import/App/WriterIges.cpp  | 308 +++++++++++++++++++++++++++++
+ src/Mod/Import/App/WriterIges.h    |  12 ++
+ src/Mod/Unified/CliExport.py       |   4 +
+ src/Mod/Unified/TestCliExport.py   |  53 +++++
+ 10 files changed, 676 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/importDAE.py b/src/Mod/BIM/importers/importDAE.py
+index e6433cd0a..52c4e3ab0 100644
+--- a/src/Mod/BIM/importers/importDAE.py
++++ b/src/Mod/BIM/importers/importDAE.py
+@@ -553,7 +553,17 @@ def _add_meshes_to_doc(
+         if not triangle_set.material:
+             continue
+         if not FreeCAD.GuiUp:
+-            # Unfortunately, material can only be treated in GUI mode.
++            # without the GUI: the diffuse colour kept for the writers of the command line, which
++            # give it to the file written (a DAE to FCStd lost its colour; conversion survey 2026-12)
++            try:
++                diffuse = triangle_set.material.effect.diffuse
++                if isinstance(diffuse, (tuple, list)) and len(diffuse) >= 3:
++                    import CliExport
++
++                    rgba = tuple(float(c) for c in diffuse[:3]) + (1.0,)
++                    CliExport._imported_colors[(doc.Name, obj.Name)] = [rgba]
++            except Exception:  # noqa: BLE001 (no CliExport, a texture instead of a colour)
++                pass
+             continue
+         fc_mat = FreeCAD.Material()
+         # We do not import transparency because it is often set
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index 854a00576..3b55d6001 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -2872,9 +2872,6 @@ def _import_acis_entities(doc, filename, done=None):
+             obj = doc.addObject("Part::Feature", names.get(ent["type"], "Solid"))
+             obj.Shape = shape
+             obj.Label = "%s_%s" % (names.get(ent["type"], "Solid"), ent["handle"])
+-            face_aci = (ent.get("face_colours") or [])
+-            _acis_colours(obj, ent.get("color"), face_aci[k] if k < len(face_aci) else [],
+-                          layers.get(ent.get("layer")))
+             if problems:
+                 FreeCAD.Console.PrintLog(
+                     "DXF: %s %s: %s\n" % (ent["type"], ent["handle"], "; ".join(problems))
+@@ -2888,6 +2885,11 @@ def _import_acis_entities(doc, filename, done=None):
+                         layer.addObject(obj)
+                 except Exception:
+                     pass
++            # after the layer: a layer gives its children its colour when they are added (the
++            # solids of an assembly read back grey, the colours of their faces lost; survey 2026-12)
++            face_aci = (ent.get("face_colours") or [])
++            _acis_colours(obj, ent.get("color"), face_aci[k] if k < len(face_aci) else [],
++                          layer)
+             made += 1
+             if done is not None:
+                 done.add(str(ent["handle"]).upper())
+diff --git a/src/Mod/Import/App/ImportOCAF.cpp b/src/Mod/Import/App/ImportOCAF.cpp
+index 067983703..dec5c84c3 100644
+--- a/src/Mod/Import/App/ImportOCAF.cpp
++++ b/src/Mod/Import/App/ImportOCAF.cpp
+@@ -42,6 +42,8 @@
+ #include <TopoDS_Iterator.hxx>
+ #include <XCAFDoc_DocumentTool.hxx>
+ #include <XCAFDoc_Location.hxx>
++#include <XCAFDoc_ShapeTool.hxx>
++#include <map>
+ #include <gp_Pln.hxx>  // for Precision::Confusion()
+ #include <gp_Trsf.hxx>
+ 
+@@ -293,6 +295,9 @@ void ImportOCAF::createShape(
+     task_group g;
+ #endif
+ 
++    if (!aShape.IsNull() && aShape.ShapeType() == TopAbs_COMPOUND && createNamedPieces(label, loc, name, lValue)) {
++        return;
++    }
+     if (!aShape.IsNull() && aShape.ShapeType() == TopAbs_COMPOUND) {
+         TopExp_Explorer xp;
+         int ctSolids = 0, ctShells = 0, ctVertices = 0, ctEdges = 0;
+@@ -408,6 +413,94 @@ void ImportOCAF::createShape(
+     }
+ }
+ 
++bool ImportOCAF::createNamedPieces(
++    const TDF_Label& label,
++    const TopLoc_Location& loc,
++    const std::string& name,
++    std::vector<App::DocumentObject*>& lValue
++)
++{
++    // the pieces of a compound that have names of their own (the entities of an IGES group: the
++    // texts of a drawing, the solids of an assembly) as objects with those names; they were
++    // named after the compound (conversion survey 2026-12)
++    const TopoDS_Shape& aShape = aShapeTool->GetShape(label);
++    TDF_LabelSequence subs;
++    if (!XCAFDoc_ShapeTool::GetSubShapes(label, subs)) {
++        return false;
++    }
++    std::vector<std::pair<TopoDS_Shape, std::string>> named;
++    for (int i = 1; i <= subs.Length(); ++i) {
++        Handle(TDataStd_Name) attr;
++        TopoDS_Shape sub = aShapeTool->GetShape(subs.Value(i));
++        if (sub.IsNull() || !subs.Value(i).FindAttribute(TDataStd_Name::GetID(), attr)) {
++            continue;
++        }
++        bool child = false;
++        for (TopoDS_Iterator it(aShape); it.More() && !child; it.Next()) {
++            child = it.Value().IsSame(sub);
++        }
++        TCollection_ExtendedString extstr = attr->Get();
++        std::vector<char> buf(extstr.LengthOfCString() + 1, '\0');
++        Standard_PCharacter cstr = buf.data();
++        extstr.ToUTF8CString(cstr);
++        std::string str(buf.data());
++        if (child && str.find_first_not_of(' ') != std::string::npos) {
++            named.emplace_back(sub, str);
++        }
++    }
++    if (named.empty()) {
++        return false;
++    }
++    std::vector<App::DocumentObject*> localValue;
++    // the pieces of one name together (the letters of a text, each named after it)
++    std::vector<std::string> order;
++    std::map<std::string, std::vector<TopoDS_Shape>> byName;
++    for (const auto& [sub, subName] : named) {
++        if (byName.find(subName) == byName.end()) {
++            order.push_back(subName);
++        }
++        byName[subName].push_back(sub);
++    }
++    for (const auto& subName : order) {
++        const auto& shapes = byName[subName];
++        labelLayers.clear();
++        if (shapes.size() == 1) {
++            createShape(shapes.front(), loc, subName, localValue);
++            continue;
++        }
++        BRep_Builder together;
++        TopoDS_Compound comp;
++        together.MakeCompound(comp);
++        for (const auto& sh : shapes) {
++            together.Add(comp, sh);
++        }
++        createShape(comp, loc, subName, localValue);
++    }
++    BRep_Builder builder;
++    TopoDS_Compound rest;
++    builder.MakeCompound(rest);
++    int others = 0;
++    for (TopoDS_Iterator it(aShape); it.More(); it.Next()) {
++        bool taken = false;
++        for (const auto& entry : named) {
++            taken = taken || entry.first.IsSame(it.Value());
++        }
++        if (!taken) {
++            builder.Add(rest, it.Value());
++            ++others;
++        }
++    }
++    if (others > 0) {
++        labelLayers = Tools::layerNames(pDoc, label, aShape, false);
++        createShape(rest, loc, name, localValue);
++    }
++    App::Part* pcPart = doc->addObject<App::Part>(name.c_str());
++    pcPart->Label.setValue(name);
++    pcPart->addObjects(localValue);
++    lValue.push_back(pcPart);
++    return true;
++}
++
+ void ImportOCAF::createShape(
+     const TopoDS_Shape& aShape,
+     const TopLoc_Location& loc,
+diff --git a/src/Mod/Import/App/ImportOCAF.h b/src/Mod/Import/App/ImportOCAF.h
+index ab2148fea..25e97b6fe 100644
+--- a/src/Mod/Import/App/ImportOCAF.h
++++ b/src/Mod/Import/App/ImportOCAF.h
+@@ -73,6 +73,12 @@ private:
+         bool isRef,
+         std::vector<App::DocumentObject*>&
+     );
++    bool createNamedPieces(
++        const TDF_Label& label,
++        const TopLoc_Location& loc,
++        const std::string& name,
++        std::vector<App::DocumentObject*>& lValue
++    );
+     void createShape(
+         const TDF_Label& label,
+         const TopLoc_Location&,
+diff --git a/src/Mod/Import/App/ReaderGltf.cpp b/src/Mod/Import/App/ReaderGltf.cpp
+index 010284438..60ef385b8 100644
+--- a/src/Mod/Import/App/ReaderGltf.cpp
++++ b/src/Mod/Import/App/ReaderGltf.cpp
+@@ -86,6 +86,17 @@ void ReaderGltf::processDocument(Handle(TDocStd_Document) hDoc)
+             }
+             else {
+                 aShapeTool->SetShape(topLevelshape, fixShape(shape));
++                // a mesh of one primitive: its material is on the shape itself, and was lost
++                // (the parts of an assembly of one colour each read back grey; survey 2026-12)
++                Handle(XCAFDoc_VisMaterialTool) visTool = XCAFDoc_DocumentTool::VisMaterialTool(
++                    hDoc->Main()
++                );
++                Handle(XCAFDoc_VisMaterial) visMat = visTool->GetShapeMaterial(topLevelshape);
++                Quantity_ColorRGBA existing;
++                Handle(XCAFDoc_ColorTool) colorTool = XCAFDoc_DocumentTool::ColorTool(hDoc->Main());
++                if (!visMat.IsNull() && !colorTool->GetColor(topLevelshape, XCAFDoc_ColorSurf, existing)) {
++                    colorTool->SetColor(topLevelshape, visMat->BaseColor(), XCAFDoc_ColorSurf);
++                }
+             }
+         }
+     }
+diff --git a/src/Mod/Import/App/ReaderIges.cpp b/src/Mod/Import/App/ReaderIges.cpp
+index 047856361..046f3e185 100644
+--- a/src/Mod/Import/App/ReaderIges.cpp
++++ b/src/Mod/Import/App/ReaderIges.cpp
+@@ -27,6 +27,20 @@
+ #include <IGESData_GlobalSection.hxx>
+ #include <IGESData_IGESModel.hxx>
+ #include <IGESToBRep_Actor.hxx>
++#include <IGESAppli_LevelToPWBLayerMap.hxx>
++#include <TCollection_HAsciiString.hxx>
++#include <TDF_ChildIterator.hxx>
++#include <IGESData_IGESEntity.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <TransferBRep.hxx>
++#include <Transfer_Binder.hxx>
++#include <XCAFDoc_ShapeTool.hxx>
++#include <TDF_LabelSequence.hxx>
++#include <TDataStd_Name.hxx>
++#include <XCAFDoc_DocumentTool.hxx>
++#include <XCAFDoc_LayerTool.hxx>
++#include <map>
++#include <string>
+ #include <Standard_Version.hxx>
+ #include <Transfer_TransientProcess.hxx>
+ #include <XSControl_TransferReader.hxx>
+@@ -40,6 +54,115 @@
+ 
+ using namespace Import;
+ 
++namespace
++{
++
++// "\U+90E8" back to the character: IGES strings are ASCII, WriterIges writes the others so
++bool unescape(const TCollection_ExtendedString& in, TCollection_ExtendedString& out)
++{
++    bool changed = false;
++    out.Clear();
++    const int n = in.Length();
++    for (int i = 1; i <= n; ++i) {
++        if (in.Value(i) == '\\' && i + 6 <= n && (in.Value(i + 1) == 'U' || in.Value(i + 1) == 'u')
++            && in.Value(i + 2) == '+') {
++            unsigned code = 0;
++            bool hex = true;
++            for (int k = i + 3; k <= i + 6; ++k) {
++                const auto c = static_cast<unsigned>(in.Value(k));
++                code <<= 4;
++                if (c >= '0' && c <= '9') {
++                    code |= c - '0';
++                }
++                else if (c >= 'A' && c <= 'F') {
++                    code |= c - 'A' + 10;
++                }
++                else if (c >= 'a' && c <= 'f') {
++                    code |= c - 'a' + 10;
++                }
++                else {
++                    hex = false;
++                    break;
++                }
++            }
++            if (hex) {
++                out.AssignCat(TCollection_ExtendedString(static_cast<Standard_ExtCharacter>(code)));
++                i += 6;
++                changed = true;
++                continue;
++            }
++        }
++        out.AssignCat(TCollection_ExtendedString(in.Value(i)));
++    }
++    return changed;
++}
++
++
++void namePieces(IGESCAFControl_Reader& aReader, const Handle(TDocStd_Document)& hDoc)
++{
++    Handle(Interface_InterfaceModel) model = aReader.WS()->Model();
++    Handle(Transfer_TransientProcess) tp = aReader.WS()->TransferReader()->TransientProcess();
++    if (model.IsNull() || tp.IsNull()) {
++        return;
++    }
++    Handle(XCAFDoc_ShapeTool) shapeTool = XCAFDoc_DocumentTool::ShapeTool(hDoc->Main());
++    Handle(XCAFDoc_LayerTool) layerTool = XCAFDoc_DocumentTool::LayerTool(hDoc->Main());
++    TDF_LabelSequence free;
++    shapeTool->GetFreeShapes(free);
++    for (int i = 1; i <= model->NbEntities(); ++i) {
++        Handle(IGESData_IGESEntity) ent = Handle(IGESData_IGESEntity)::DownCast(model->Value(i));
++        if (ent.IsNull()) {
++            continue;
++        }
++        const bool hasName = ent->HasName() && !ent->NameValue().IsNull();
++        const int level = ent->DefLevel() == IGESData_DefOne ? ent->Level() : 0;
++        if (!hasName && level <= 0) {
++            continue;
++        }
++        Handle(Transfer_Binder) binder = tp->Find(ent);
++        if (binder.IsNull()) {
++            continue;
++        }
++        TopoDS_Shape shape = TransferBRep::ShapeResult(binder);
++        if (shape.IsNull()) {
++            continue;
++        }
++        TDF_Label label;
++        if (!shapeTool->Search(shape, label, Standard_True, Standard_True, Standard_True)) {
++            for (int f = 1; f <= free.Length() && label.IsNull(); ++f) {
++                TopoDS_Shape root = XCAFDoc_ShapeTool::GetShape(free.Value(f));
++                if (root.IsNull() || root.ShapeType() != TopAbs_COMPOUND) {
++                    continue;
++                }
++                for (TopoDS_Iterator it(root); it.More(); it.Next()) {
++                    if (it.Value().IsPartner(shape)) {
++                        label = shapeTool->AddSubShape(free.Value(f), it.Value());
++                        break;
++                    }
++                }
++            }
++        }
++        if (label.IsNull()) {
++            continue;
++        }
++        Handle(TDataStd_Name) existing;
++        if (hasName && !label.FindAttribute(TDataStd_Name::GetID(), existing)) {
++            TCollection_AsciiString text = ent->NameValue()->String();
++            text.LeftAdjust();
++            text.RightAdjust();
++            if (!text.IsEmpty()) {
++                TDataStd_Name::Set(label, TCollection_ExtendedString(text.ToCString()));
++            }
++        }
++        if (level > 0 && !layerTool.IsNull() && !layerTool->IsSet(label, TCollection_ExtendedString(level))) {
++            layerTool->SetLayer(label, TCollection_ExtendedString(level));
++        }
++    }
++}
++
++}  // namespace
++
++
+ ReaderIges::ReaderIges(const Base::FileInfo& file)  // NOLINT
+     : file {file}
+ {}
+@@ -68,6 +191,56 @@ void ReaderIges::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+ 
+     aReader.Transfer(hDoc, theProgress);
+ 
++    // the names and levels of the pieces of a group: OCC set them only on shapes it had a label
++    // for, none for the entities of a group read as one compound (the solids of an assembly, the
++    // texts of a drawing lost their names and layers; conversion survey 2026-12)
++    namePieces(aReader, hDoc);
++
++    // the names of the levels (406 form 24, as WriterIges writes them): OCC named the layers by
++    // the level numbers only
++    std::map<std::string, TCollection_ExtendedString> levelNames;
++    Handle(Interface_InterfaceModel) model = aReader.WS()->Model();
++    for (int i = 1; !model.IsNull() && i <= model->NbEntities(); ++i) {
++        Handle(IGESAppli_LevelToPWBLayerMap) map = Handle(IGESAppli_LevelToPWBLayerMap)::DownCast(
++            model->Value(i)
++        );
++        if (map.IsNull()) {
++            continue;
++        }
++        for (int k = 1; k <= map->NbLevelToLayerDefs(); ++k) {
++            Handle(TCollection_HAsciiString) native = map->NativeLevel(k);
++            if (native.IsNull() || native->IsEmpty()) {
++                native = map->ExchangeFileLevelIdent(k);
++            }
++            if (!native.IsNull() && !native->IsEmpty()) {
++                levelNames[std::to_string(map->ExchangeFileLevelNumber(k))]
++                    = TCollection_ExtendedString(native->ToCString());
++            }
++        }
++    }
++    if (!levelNames.empty()) {
++        Handle(XCAFDoc_LayerTool) layerTool = XCAFDoc_DocumentTool::LayerTool(hDoc->Main());
++        TDF_LabelSequence layers;
++        layerTool->GetLayerLabels(layers);
++        for (int i = 1; i <= layers.Length(); ++i) {
++            TCollection_ExtendedString name;
++            if (!layerTool->GetLayer(layers.Value(i), name)) {
++                continue;
++            }
++            auto it = levelNames.find(TCollection_AsciiString(name, '?').ToCString());
++            if (it != levelNames.end()) {
++                TDataStd_Name::Set(layers.Value(i), it->second);
++            }
++        }
++    }
++    for (TDF_ChildIterator it(hDoc->Main(), Standard_True); it.More(); it.Next()) {
++        Handle(TDataStd_Name) name;
++        TCollection_ExtendedString plain;
++        if (it.Value().FindAttribute(TDataStd_Name::GetID(), name) && unescape(name->Get(), plain)) {
++            name->Set(plain);
++        }
++    }
++
+     // http://opencascade.blogspot.de/2009/03/unnoticeable-memory-leaks-part-2.html
+     Handle(IGESToBRep_Actor)::DownCast(aReader.WS()->TransferReader()->Actor())
+         ->SetModel(new IGESData_IGESModel);
+diff --git a/src/Mod/Import/App/WriterIges.cpp b/src/Mod/Import/App/WriterIges.cpp
+index 1e34b3815..26d0691a5 100644
+--- a/src/Mod/Import/App/WriterIges.cpp
++++ b/src/Mod/Import/App/WriterIges.cpp
+@@ -27,6 +27,33 @@
+ #include <IGESData_GlobalSection.hxx>
+ #include <IGESData_IGESModel.hxx>
+ #include <IGESToBRep_Actor.hxx>
++#include <IGESAppli_LevelToPWBLayerMap.hxx>
++#include <IGESBasic_Name.hxx>
++#include <IGESGraph_Color.hxx>
++#include <BRepBndLib.hxx>
++#include <BRepGProp.hxx>
++#include <Bnd_Box.hxx>
++#include <GProp_GProps.hxx>
++#include <Quantity_Color.hxx>
++#include <XCAFDoc_ColorTool.hxx>
++#include <IGESData_IGESEntity.hxx>
++#include <IGESData_LevelListEntity.hxx>
++#include <TDF_LabelSequence.hxx>
++#include <NCollection_HArray1.hxx>
++#include <TCollection_HAsciiString.hxx>
++#include <TDF_ChildIterator.hxx>
++#include <TDataStd_Name.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <TransferBRep.hxx>
++#include <TransferBRep_ShapeMapper.hxx>
++#include <Transfer_FinderProcess.hxx>
++#include <XCAFDoc_DocumentTool.hxx>
++#include <XCAFDoc_LayerTool.hxx>
++#include <XCAFDoc_ShapeTool.hxx>
++#include <algorithm>
++#include <cmath>
++#include <map>
++#include <vector>
+ 
+ 
+ #include "WriterIges.h"
+@@ -37,6 +64,251 @@
+ 
+ using namespace Import;
+ 
++namespace
++{
++
++std::string escaped(const TCollection_ExtendedString& name)
++{
++    std::string out;
++    for (int i = 1; i <= name.Length(); ++i) {
++        const auto c = static_cast<unsigned>(name.Value(i));
++        if (c >= 0x20 && c < 0x7f) {
++            out += static_cast<char>(c);
++        }
++        else {
++            char buf[16];
++            snprintf(buf, sizeof(buf), "\\U+%04X", c);
++            out += buf;
++        }
++    }
++    return out;
++}
++
++bool isAscii(const TCollection_ExtendedString& name)
++{
++    for (int i = 1; i <= name.Length(); ++i) {
++        const auto c = static_cast<unsigned>(name.Value(i));
++        if (c < 0x20 || c >= 0x7f) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void escapeNames(const Handle(TDocStd_Document)& hDoc)
++{
++    for (TDF_ChildIterator it(hDoc->Main(), Standard_True); it.More(); it.Next()) {
++        Handle(TDataStd_Name) name;
++        if (it.Value().FindAttribute(TDataStd_Name::GetID(), name) && !isAscii(name->Get())) {
++            name->Set(TCollection_ExtendedString(escaped(name->Get()).c_str()));
++        }
++    }
++}
++
++// the layers of the document: (name, the shapes on it)
++std::vector<std::pair<std::string, std::vector<TopoDS_Shape>>> layerShapes(const Handle(TDocStd_Document)& hDoc)
++{
++    std::vector<std::pair<std::string, std::vector<TopoDS_Shape>>> out;
++    Handle(XCAFDoc_LayerTool) layerTool = XCAFDoc_DocumentTool::LayerTool(hDoc->Main());
++    TDF_LabelSequence layerLabels;
++    layerTool->GetLayerLabels(layerLabels);
++    for (int i = 1; i <= layerLabels.Length(); ++i) {
++        TCollection_ExtendedString name;
++        if (!layerTool->GetLayer(layerLabels.Value(i), name)) {
++            continue;
++        }
++        TDF_LabelSequence shapeLabels;
++        layerTool->GetShapesOfLayer(layerLabels.Value(i), shapeLabels);
++        std::vector<TopoDS_Shape> shapes;
++        for (int j = 1; j <= shapeLabels.Length(); ++j) {
++            TopoDS_Shape shape;
++            if (XCAFDoc_ShapeTool::GetShape(shapeLabels.Value(j), shape) && !shape.IsNull()) {
++                shapes.push_back(shape);
++            }
++        }
++        if (!shapes.empty()) {
++            out.emplace_back(escaped(name), shapes);
++        }
++    }
++    return out;
++}
++
++// the entity a shape was written as. A solid the writer changed (the periodic face of a
++// cylinder split) is not found by its shape: then the solid written with the same box and volume
++// (the cylinder of an assembly had no name, colour or layer; conversion survey 2026-12)
++Handle(IGESData_IGESEntity) entityOf(const Handle(Transfer_FinderProcess)& fp, const TopoDS_Shape& shape)
++{
++    Handle(IGESData_IGESEntity) entity;
++    Handle(TransferBRep_ShapeMapper) mapper = TransferBRep::ShapeMapper(fp, shape);
++    if (fp->FindTypedTransient(mapper, STANDARD_TYPE(IGESData_IGESEntity), entity)) {
++        return entity;
++    }
++    if (shape.ShapeType() != TopAbs_SOLID) {
++        return {};
++    }
++    auto measure = [](const TopoDS_Shape& sh, Bnd_Box& box, double& volume) {
++        BRepBndLib::AddOptimal(sh, box, Standard_False, Standard_False);
++        GProp_GProps props;
++        BRepGProp::VolumeProperties(sh, props);
++        volume = props.Mass();
++    };
++    Bnd_Box box;
++    double volume = 0;
++    measure(shape, box, volume);
++    if (box.IsVoid()) {
++        return {};
++    }
++    const double tol = 1e-6 * std::max(1.0, std::sqrt(box.SquareExtent()));
++    for (int i = 1; i <= fp->NbMapped(); ++i) {
++        Handle(TransferBRep_ShapeMapper) other = Handle(TransferBRep_ShapeMapper)::DownCast(fp->Mapped(i));
++        if (other.IsNull() || other->Value().ShapeType() != TopAbs_SOLID || other->Value().IsPartner(shape)) {
++            continue;
++        }
++        Handle(IGESData_IGESEntity) candidate;
++        if (!fp->FindTypedTransient(other, STANDARD_TYPE(IGESData_IGESEntity), candidate)) {
++            continue;
++        }
++        Bnd_Box otherBox;
++        double otherVolume = 0;
++        measure(other->Value(), otherBox, otherVolume);
++        if (otherBox.IsVoid() || std::fabs(otherVolume - volume) > 1e-6 * std::max(1.0, std::fabs(volume))) {
++            continue;
++        }
++        double a[6], b[6];
++        box.Get(a[0], a[1], a[2], a[3], a[4], a[5]);
++        otherBox.Get(b[0], b[1], b[2], b[3], b[4], b[5]);
++        bool same = true;
++        for (int k = 0; k < 6; ++k) {
++            same = same && std::fabs(a[k] - b[k]) <= tol;
++        }
++        if (same) {
++            return candidate;
++        }
++    }
++    return {};
++}
++
++// the level of the entities a shape and its sub-shapes were written as
++void setLevel(const Handle(Transfer_FinderProcess)& fp, const TopoDS_Shape& shape, int level)
++{
++    Handle(IGESData_IGESEntity) entity = entityOf(fp, shape);
++    if (!entity.IsNull()) {
++        entity->InitLevel(nullptr, level);
++    }
++    if (shape.ShapeType() == TopAbs_VERTEX) {
++        return;
++    }
++    for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
++        setLevel(fp, it.Value(), level);
++    }
++}
++
++// the shapes written (where they are in the assembly) found by the shapes of the layers, which
++// have no location: a part of an assembly is a located instance of its shape
++void findLevels(
++    const Handle(Transfer_FinderProcess)& fp,
++    const TopoDS_Shape& shape,
++    const std::map<const void*, int>& levelOf
++)
++{
++    auto it = levelOf.find(shape.TShape().get());
++    if (it != levelOf.end()) {
++        setLevel(fp, shape, it->second);
++        return;
++    }
++    if (shape.ShapeType() == TopAbs_COMPOUND || shape.ShapeType() == TopAbs_COMPSOLID) {
++        for (TopoDS_Iterator sub(shape); sub.More(); sub.Next()) {
++            findLevels(fp, sub.Value(), levelOf);
++        }
++    }
++}
++
++// the names of shapes written without an entity of their own (a compound in a group: the
++// letters of a text): each of its entities gets the name; OCC named only shapes it had an
++// entity for (the texts of a drawing had no name; conversion survey 2026-12)
++void nameEntities(
++    IGESCAFControl_Writer& writer,
++    const TopoDS_Shape& shape,
++    const std::map<const void*, std::string>& nameOf,
++    const std::map<const void*, Quantity_Color>& colourOf,
++    const std::string& inherited
++)
++{
++    const Handle(Transfer_FinderProcess)& fp = writer.TransferProcess();
++    auto it = nameOf.find(shape.TShape().get());
++    const std::string name = it != nameOf.end() ? it->second : inherited;
++    Handle(IGESData_IGESEntity) entity = entityOf(fp, shape);
++    if (!entity.IsNull()) {
++        if (!entity->HasName() && !name.empty()) {
++            Handle(IGESBasic_Name) nameEntity = new IGESBasic_Name;
++            nameEntity->Init(1, new TCollection_HAsciiString(name.c_str()));
++            entity->AddProperty(nameEntity);
++            writer.AddEntity(nameEntity);
++        }
++        auto col = colourOf.find(shape.TShape().get());
++        if (col != colourOf.end() && entity->DefColor() == IGESData_DefVoid) {
++            double r = 0, g = 0, b = 0;
++            col->second.Values(r, g, b, Quantity_TOC_sRGB);
++            Handle(IGESGraph_Color) colour = new IGESGraph_Color;
++            colour->Init(r * 100., g * 100., b * 100., new TCollection_HAsciiString(""));
++            writer.AddEntity(colour);
++            entity->InitColor(colour);
++        }
++        if (shape.ShapeType() == TopAbs_COMPOUND) {
++            for (TopoDS_Iterator sub(shape); sub.More(); sub.Next()) {
++                nameEntities(writer, sub.Value(), nameOf, colourOf, std::string());
++            }
++        }
++        return;
++    }
++    if (shape.ShapeType() == TopAbs_VERTEX) {
++        return;
++    }
++    for (TopoDS_Iterator sub(shape); sub.More(); sub.Next()) {
++        nameEntities(writer, sub.Value(), nameOf, colourOf, name);
++    }
++}
++
++}  // namespace
++
++void WriterIges::writeLevels(
++    IGESCAFControl_Writer& writer,
++    const std::vector<std::pair<std::string, std::vector<TopoDS_Shape>>>& layers,
++    const std::vector<TopoDS_Shape>& roots
++)
++{
++    if (layers.empty()) {
++        return;
++    }
++    const Handle(Transfer_FinderProcess)& fp = writer.TransferProcess();
++    const int n = static_cast<int>(layers.size());
++    Handle(NCollection_HArray1<int>) levels = new NCollection_HArray1<int>(1, n);
++    Handle(NCollection_HArray1<int>) physical = new NCollection_HArray1<int>(1, n);
++    Handle(NCollection_HArray1<Handle(TCollection_HAsciiString)>) native
++        = new NCollection_HArray1<Handle(TCollection_HAsciiString)>(1, n);
++    Handle(NCollection_HArray1<Handle(TCollection_HAsciiString)>) ident
++        = new NCollection_HArray1<Handle(TCollection_HAsciiString)>(1, n);
++    std::map<const void*, int> levelOf;
++    for (int i = 1; i <= n; ++i) {
++        for (const auto& shape : layers[i - 1].second) {
++            levelOf.emplace(shape.TShape().get(), i);
++        }
++    }
++    for (const auto& root : roots) {
++        findLevels(fp, root, levelOf);
++    }
++    for (int i = 1; i <= n; ++i) {
++        const auto& layer = layers[i - 1];
++        levels->SetValue(i, i);
++        physical->SetValue(i, i);
++        native->SetValue(i, new TCollection_HAsciiString(layer.first.c_str()));
++        ident->SetValue(i, new TCollection_HAsciiString(layer.first.c_str()));
++    }
++    Handle(IGESAppli_LevelToPWBLayerMap) map = new IGESAppli_LevelToPWBLayerMap;
++    map->Init(4 * n + 1, levels, native, physical, ident);
++    writer.AddEntity(map);
++}
++
+ WriterIges::WriterIges(const Base::FileInfo& file)  // NOLINT
+     : file {file}
+ {}
+@@ -54,7 +326,43 @@ void WriterIges::write(Handle(TDocStd_Document) hDoc) const  // NOLINT
+     header.SetCompanyName(new TCollection_HAsciiString(Part::Interface::writeIgesHeaderCompany()));
+     header.SetSendName(new TCollection_HAsciiString(Part::Interface::writeIgesHeaderProduct()));
+     writer.Model()->SetGlobalSection(header);
++    // the strings of IGES are ASCII: a name in Japanese was written as "______"; the characters
++    // outside ASCII as \U+XXXX, as DXF writes them (ReaderIges reads them back)
++    escapeNames(hDoc);
++    std::vector<std::pair<std::string, std::vector<TopoDS_Shape>>> layers = layerShapes(hDoc);
+     writer.Transfer(hDoc);
++    // the layers as levels, named by a level to layer map (406 form 24): OCC numbered only the
++    // layers named by a number and found no entity of a solid written as a solid (MSBO), so no
++    // layer was written (conversion survey 2026-12)
++    std::vector<TopoDS_Shape> roots;
++    TDF_LabelSequence free;
++    XCAFDoc_DocumentTool::ShapeTool(hDoc->Main())->GetFreeShapes(free);
++    for (int i = 1; i <= free.Length(); ++i) {
++        roots.push_back(XCAFDoc_ShapeTool::GetShape(free.Value(i)));
++    }
++    writeLevels(writer, layers, roots);
++    std::map<const void*, std::string> nameOf;
++    std::map<const void*, Quantity_Color> colourOf;
++    Handle(XCAFDoc_ColorTool) colorTool = XCAFDoc_DocumentTool::ColorTool(hDoc->Main());
++    for (TDF_ChildIterator it(hDoc->Main(), Standard_True); it.More(); it.Next()) {
++        Handle(TDataStd_Name) name;
++        TopoDS_Shape shape;
++        if (!XCAFDoc_ShapeTool::GetShape(it.Value(), shape) || shape.IsNull()) {
++            continue;
++        }
++        if (it.Value().FindAttribute(TDataStd_Name::GetID(), name)) {
++            nameOf.emplace(shape.TShape().get(), escaped(name->Get()));
++        }
++        Quantity_Color colour;
++        if (!colorTool.IsNull() && shape.ShapeType() == TopAbs_SOLID
++            && (colorTool->GetColor(it.Value(), XCAFDoc_ColorSurf, colour)
++                || colorTool->GetColor(it.Value(), XCAFDoc_ColorGen, colour))) {
++            colourOf.emplace(shape.TShape().get(), colour);
++        }
++    }
++    for (const auto& root : roots) {
++        nameEntities(writer, root, nameOf, colourOf, std::string());
++    }
+     Standard_Boolean ret = writer.Write(name8bit.c_str());
+     if (!ret) {
+         throw Base::FileException("Cannot open file: ", file);
+diff --git a/src/Mod/Import/App/WriterIges.h b/src/Mod/Import/App/WriterIges.h
+index 984d2978b..cde93012d 100644
+--- a/src/Mod/Import/App/WriterIges.h
++++ b/src/Mod/Import/App/WriterIges.h
+@@ -26,6 +26,12 @@
+ #include <Mod/Import/ImportGlobal.h>
+ #include <Base/FileInfo.h>
+ #include <TDocStd_Document.hxx>
++#include <TopoDS_Shape.hxx>
++#include <string>
++#include <utility>
++#include <vector>
++
++class IGESCAFControl_Writer;
+ 
+ namespace Import
+ {
+@@ -38,6 +44,12 @@ public:
+     void write(Handle(TDocStd_Document) hDoc) const;
+ 
+ private:
++    static void writeLevels(
++        IGESCAFControl_Writer& writer,
++        const std::vector<std::pair<std::string, std::vector<TopoDS_Shape>>>& layers,
++        const std::vector<TopoDS_Shape>& roots
++    );
++
+     Base::FileInfo file;
+ };
+ }  // namespace Import
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 670a32ef1..3097f654c 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -797,6 +797,10 @@ def colors(doc):
+     out = []
+     for name, cols in known.items():
+         o = doc.getObject(name)
++        if o is not None and o.isDerivedFrom("Mesh::Feature") and cols:
++            # one colour for a mesh (a DAE read without the GUI)
++            out.append((o, [tuple(cols[0][:3])]))
++            continue
+         if o is None or not o.isDerivedFrom("Part::Feature") or not cols:
+             continue
+         faces = len(o.Shape.Faces) if not o.Shape.isNull() else 0
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 2335c3ba7..f1ecf414c 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -415,6 +415,31 @@ class ColorTest(unittest.TestCase):
+         self.assertEqual(code, 0, log)
+         self.assertEqual(step_colors(out), {"Red": faces})
+ 
++    def test_parts_of_one_colour_through_gltf(self):
++        # a part of one colour is a glTF mesh of one primitive, its material on the shape itself:
++        # read back grey (the parts of an assembly lost their colours)
++        import Import
++
++        doc = App.newDocument("CliExportColGltf")
++        try:
++            red = doc.addObject("Part::Box", "Red")
++            blue = doc.addObject("Part::Box", "Blue")
++            blue.Placement.Base = V(20, 0, 0)
++            doc.recompute()
++            src = os.path.join(self.tmp, "in.step")
++            Import.export([red, blue], src, colors=[(red, [(1.0, 0.0, 0.0)]), (blue, [(0.0, 0.0, 1.0)])])
++        finally:
++            App.closeDocument(doc.Name)
++        glb = os.path.join(self.tmp, "mid.glb")
++        code, log = convert(src, glb)
++        self.assertEqual(code, 0, log)
++        out = os.path.join(self.tmp, "out.step")
++        code, log = convert(glb, out)
++        self.assertEqual(code, 0, log)
++        cols = {tuple(round(x, 2) for x in c) for cs in step_colors(out).values() for c in cs}
++        self.assertIn((1.0, 0.0, 0.0), cols)
++        self.assertIn((0.0, 0.0, 1.0), cols)
++
+     def test_fcstd_view_data_to_step(self):
+         # an FCStd saved by the GUI: the colours are in GuiDocument.xml (one colour for the box)
+         import struct
+@@ -1118,6 +1143,34 @@ class SolidsAndViewsTest(unittest.TestCase):
+         self.assertIn("外形線", raw)
+         self.assertIn("寸法", raw)
+ 
++    def test_drawing_layers_and_names_to_iges(self):
++        # IGES strings are ASCII: the names written as \U+XXXX, the layers as levels named by a
++        # level to layer map (406 form 24); none of them were written, Japanese became "______"
++        src = self.drawing_with_layers()
++        out = os.path.join(self.tmp, "d.iges")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="ascii") as f:
++            iges = f.read()
++        self.assertIn("\\U+5916\\U+5F62\\U+7DDA", iges)  # 外形線
++        self.assertIn("\\U+90E8\\U+54C1\\U+56F3", iges)  # 部品図
++        levels = {line[32:40].strip() for line in iges.splitlines()[::1]
++                  if len(line) > 72 and line[72] == "D" and line[:8].strip() in ("110", "100", "126")}
++        self.assertTrue(levels - {"0"}, levels)
++        # read back: the pieces with their names and layers
++        import Import
++
++        doc = App.newDocument("CliExportIgesBack")
++        try:
++            Import.insert(out, doc.Name)
++            labels = {o.Label for o in doc.Objects}
++            layers = {lay for o in doc.Objects for lay in (getattr(o, "Layers", None) or [])}
++        finally:
++            App.closeDocument(doc.Name)
++        self.assertTrue(any(lab.startswith("部品図") for lab in labels), labels)
++        self.assertIn("外形線", layers)
++        self.assertIn("寸法", layers)
++
+     def test_drawing_to_ifc(self):
+         src = self.drawing_with_layers()
+         out = os.path.join(self.tmp, "d.ifc")
+-- 
+2.43.0
+

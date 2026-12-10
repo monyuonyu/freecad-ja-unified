@@ -1,0 +1,868 @@
+From d4ecd282f501b738fd30f9b6750ea2e79690c46a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 00:16:19 +0900
+Subject: [PATCH 887/897] Design check: --sweep-video-only, --size and progress
+ for the sweep video, captions on WSL, floats from the start not counted; the
+ duplicate rule in interference; --cables progress, region and time limit
+
+Requests from trials with the release 0.10.6:
+- --sweep-video-only: the video without measuring the overlaps (a model of 200 parts took 4
+  minutes for 24 pictures); --size is used for the video (always 800x600); a line a step.
+- The parts touching nothing where they are in the model (no floor in it) are said once
+  (floating_before), not at every position.
+- Captions: a font without Latin letters (DroidSansFallback, the only one on WSL) wrote the
+  position as boxes: the Latin letters with a Latin font; fc-list and the Windows fonts of WSL.
+- The duplicate rule runs with the interference check; --cables says its progress, takes a
+  region and a time limit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp            |   6 ++
+ src/App/ProgramHelp.cpp            |   4 +
+ src/Mod/Unified/CableRoute.py      | 110 +++++++++++++++++++++---
+ src/Mod/Unified/DesignCheck.py     | 133 ++++++++++++++++++++++++++---
+ src/Mod/Unified/RenderFrames.py    | 119 +++++++++++++++++++++++---
+ src/Mod/Unified/TestCableRoute.py  |  28 ++++++
+ src/Mod/Unified/TestDesignCheck.py |  50 +++++++++++
+ src/Mod/Unified/cable-route.md     |   2 +
+ src/Mod/Unified/design-check.md    |   1 +
+ 9 files changed, 412 insertions(+), 41 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 1c4adac55..005de9661 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2635,10 +2635,12 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("frames-per-step", boost::program_options::value<std::string>(), "With --assembly-sequence: frames a step in the video (default 12)")
+     ("cables", boost::program_options::value<std::string>(), "Route cables around the parts (a JSON or YAML file: {\"cables\": [{\"name\", \"from\": {\"part\", \"direction\"}, \"to\", \"diameter\", \"min_bend_radius\", \"clearance\", \"via\", \"along\"}]}): the length of each, the bend radius it got, the room to plug and unplug at each connector; the cables added as tubes Cable_<name> in the group 配線 (-o out.FCStd saves them; --design-check sees them); exit code 1 when there is no route, a cable cuts into a part or a plug is blocked")
+     ("report", boost::program_options::value<std::string>(), "With --cables: the JSON of the routes to this file")
++    ("cable-region", boost::program_options::value<std::string>(), "With --cables: only the parts in this box x0,y0,z0,x1,y1,z1 (mm) are in the way (for a large model; each cable's own \"region\" wins)")
+     ("compare", boost::program_options::value<std::string>(), "With --design-check: the JSON of an earlier run; says which overlaps were fixed, which are new and which are still there (\"compare\" in the JSON)")
+     ("sweep", boost::program_options::value<std::string>(), "Turn parts and check their overlaps at each step (implies --design-check sweep): a JSON file {\"moving\": [\"Bar*\"], \"axis\": [px, py, pz, dx, dy, dz], \"from\": 0, \"to\": 80, \"step\": 5}; \"carry\": {\"from\": [\"Bolts\"], \"margin\": 3} also turns the solids of those parts whose centre is in the moving parts' box; {\"joint\": \"Revolute\", \"from\": 0, \"to\": 360, \"step\": 10} turns an assembly's revolute joint instead, the parts moving as the joints and formulas say")
+     ("sweep-linear", boost::program_options::value<std::string>(), "Move parts along a direction and check them at each step (implies --design-check sweep): \"Idler:+X:0:4[:steps]\" (the parts: labels or names, * and ?, several with commas; the direction +X, -Y, Z or dx,dy,dz; from and to in mm; 20 steps by default, and both ends). At each position the overlaps of the moving parts and what touches nothing; the clean ranges are said (\"sweep\" of the JSON: at, clean). The same in a --sweep file: {\"moving\": [\"Idler\"], \"direction\": [1, 0, 0], \"from\": 0, \"to\": 4, \"steps\": 20}")
+     ("sweep-video", boost::program_options::value<std::string>(), "With --sweep or --sweep-linear: draw the motion, one picture a step, the overlaps red as --highlight-interference: out.mp4 (ffmpeg; a GIF when there is none), out.gif, or a folder for the PNG frames")
++    ("sweep-video-only", "With --sweep-video: the video only, quickly (a model of 200 parts took 4 minutes for 24 pictures): no overlap measured, nothing red, no clean ranges; the JSON says the positions only. --size and --view set the picture")
+     ("no-check-on-save", "Do not check the overlaps of the parts when a document is saved (on by default: one line a pair on stderr)")
+     ("interference", "Report overlapping solids of the visible objects (the solids only; --design-check interference is the check of the parts: their names, where they overlap, the pairs kept in the file, the parts not checked)")
+     ("interference-report", boost::program_options::value<std::string>(), "Like --interference and also write the pairs as JSON to this file");
+@@ -2965,6 +2967,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"frames-per-step", "AssemblyFramesPerStep"},
+         {"cables", "CableSpec"},
+         {"report", "CableReport"},
++        {"cable-region", "CableRegion"},
+         {"board", "BoardMech"},
+         {"board-placement", "BoardPlacement"},
+         {"board-shapes", "BoardShapes"},
+@@ -2998,6 +3001,9 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if ((vm.contains("ground") || vm.contains("contact-tolerance")) && !vm.contains("design-check")) {
+         mConfig["DesignCheck"] = "contact";  // options of the contact check: they ask for it
+     }
++    if (vm.contains("sweep-video-only")) {
++        mConfig["DesignCheckSweepVideoOnly"] = "1";
++    }
+     if (vm.contains("strict")) {
+         mConfig["DesignCheckStrict"] = "1";
+     }
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 053ec3438..d27ebbf12 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -376,6 +376,9 @@ const OptionText optionTexts[] = {
+     {"sweep-video", "design-check",
+      "--sweep か --sweep-linear で、動きを 1 刻み 1 枚で描く（重なりは --highlight-interference と"
+      "同じく赤）: out.mp4（ffmpeg。無ければ GIF）、out.gif、またはフォルダ（PNG のコマ）"},
++    {"sweep-video-only", "design-check",
++     "--sweep-video で、動画だけを速く作る（重なりを測らず赤も付けない。きれいな範囲も出さない。"
++     "JSON は位置だけ）。絵の大きさと向きは --size と --view"},
+     {"no-check-on-save", "design-check",
+      "文書を保存するときに部品の重なりを調べない（既定では調べ、1 組 1 行を標準エラーに）"},
+     {"interference", "design-check",
+@@ -424,6 +427,7 @@ const OptionText optionTexts[] = {
+      "Cable_<名前> としてグループ「配線」に入る（-o out.FCStd で保存、--design-check も見る）。"
+      "経路が無い・部品に食い込む・抜き差しが当たるときは終了コード 1"},
+     {"report", "cables", "--cables で、経路の JSON をこのファイルに書く"},
++    {"cable-region", "cables", "--cables で、この箱 x0,y0,z0,x1,y1,z1（mm）の中の部品だけを障害物にする（大きなモデル向け。ケーブルごとの \"region\" が優先）"},
+     // a maker's parts, placing
+     {"step-info", "step",
+      "STEP（IGES・BREP も）の外形・主軸・円筒面（軸・半径・長さ）・向きごとの平面・取付面の候補を"
+diff --git a/src/Mod/Unified/CableRoute.py b/src/Mod/Unified/CableRoute.py
+index 38f719274..cb847d1df 100644
+--- a/src/Mod/Unified/CableRoute.py
++++ b/src/Mod/Unified/CableRoute.py
+@@ -85,6 +85,8 @@ DEFAULTS = {
+     "insert": None,          # mm the cable goes into the connector part (default its diameter)
+     "lead": None,            # mm straight out of the connector (default the bend radius + R)
+     "max_seconds": 60.0,     # search time of one cable at most
++    "time_limit": 900.0,     # s: the whole of one cable at most (grid, search); then it stops and says where
++    "region": None,          # [x0, y0, z0, x1, y1, z1]: only the parts in this box are obstacles
+ }
+ ERROR, WARNING, INFO = "error", "warning", "info"
+ SEVERITY_JA = {ERROR: "エラー", WARNING: "警告", INFO: "情報"}
+@@ -201,7 +203,11 @@ def cable_options(spec, c, index):
+            "wall_bonus": float(opt("wall_bonus", default=DEFAULTS["wall_bonus"])),
+            "along_bonus": float(opt("along_bonus", default=DEFAULTS["along_bonus"])),
+            "insert": opt("insert"), "lead": opt("lead"),
+-           "max_seconds": float(opt("max_seconds", default=DEFAULTS["max_seconds"]))}  # fmt: skip
++           "max_seconds": float(opt("max_seconds", default=DEFAULTS["max_seconds"])),
++           "time_limit": float(opt("time_limit", default=DEFAULTS["time_limit"])),
++           "region": opt("region", default=DEFAULTS["region"])}  # fmt: skip
++    if out["region"] is not None:
++        out["region"] = region_box(out["region"], name)
+     if out["resolution"] is not None:
+         out["resolution"] = _num(out["resolution"], "resolution", name)
+     for k in ("wall_bonus", "along_bonus"):
+@@ -224,6 +230,21 @@ def cable_options(spec, c, index):
+     return out
+ 
+ 
++def region_box(value, name="--cable-region"):
++    """[x0, y0, z0, x1, y1, z1] (or "x0,y0,z0,x1,y1,z1") as a BoundBox"""
++    if isinstance(value, str):
++        value = [v for v in value.replace(";", ",").split(",") if v.strip()]
++    try:
++        v = [float(x) for x in value]
++    except (TypeError, ValueError):
++        v = []
++    if len(v) != 6:
++        raise ValueError("--cables: %s の region は [x0, y0, z0, x1, y1, z1]（mm）で" % name)
++    lo = [min(v[i], v[i + 3]) for i in range(3)]
++    hi = [max(v[i], v[i + 3]) for i in range(3)]
++    return App.BoundBox(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2])
++
++
+ def _find_part(doc, pattern, shapes, where):
+     exact = [n for n in shapes if doc.getObject(n).Label == pattern or n == pattern]
+     if exact:
+@@ -507,7 +528,7 @@ def _moves(n, h):
+     return out
+ 
+ 
+-def astar(grid, start, goal, factor, deadline, relaxed=None, penalty=40.0):
++def astar(grid, start, goal, factor, deadline, relaxed=None, penalty=40.0, progress=None, closest=None):
+     """Cubes (flat) from start to goal, or None. factor: cost a cube (list). relaxed: the depth of
+     each cube in the blocked band (bytes, 1 at its edge .. 4 at a part's face): blocked cubes may be
+     crossed at (1 + penalty x depth²) times the cost. ("timeout", explored) when out of time"""
+@@ -545,8 +566,15 @@ def astar(grid, start, goal, factor, deadline, relaxed=None, penalty=40.0):
+             return path, pops
+         closed[cur] = 1
+         pops += 1
+-        if pops % 20000 == 0 and time.monotonic() > deadline:
+-            return "timeout", pops
++        if pops % 20000 == 0:
++            if closest is not None:
++                # the cube nearest the goal reached so far (said when the search runs out of time)
++                if not closest or heur(cur) < closest[1]:
++                    closest[:] = [cur, heur(cur)]
++            if progress is not None:
++                progress(pops)
++            if time.monotonic() > deadline:
++                return "timeout", pops
+         for off, ln, subs in moves:
+             nb = cur + off
+             s = state[nb]
+@@ -1052,10 +1080,22 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+     a = resolve_end(doc, co["from"], "%s の from" % name, shapes, co["pull"])
+     b = resolve_end(doc, co["to"], "%s の to" % name, shapes, co["pull"])
+     obstacles = {n: s for n, s in shapes.items() if n not in cable_names}
+-    # the grid's box: the parts, the ends and the vias
++    limit = t0 + co["time_limit"]
++    region = co.get("region")
++    if region is not None:
++        # only the parts in the box: a large model (1,234 parts) took longer than the run's limit
++        # without a word of where it was (trial report 2026-12)
++        keep = {e.obj.Name for e in (a, b) if e.obj is not None}
++        obstacles = {n: s for n, s in obstacles.items() if n in keep or s.BoundBox.intersect(region)}
++        rep["region"] = [_r(x) for x in (region.XMin, region.YMin, region.ZMin, region.XMax, region.YMax, region.ZMax)]
++    rep["obstacles"] = len(obstacles)
++    # the grid's box: the parts (or the region), the ends and the vias
+     box = App.BoundBox()
+-    for s in obstacles.values():
+-        box.add(s.BoundBox)
++    if region is not None:
++        box.add(region)
++    else:
++        for s in obstacles.values():
++            box.add(s.BoundBox)
+     for e in (a, b):
+         sh = obstacles.get(e.obj.Name) if e.obj is not None else None
+         if e.face is not None:
+@@ -1080,7 +1120,20 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+         grid = Grid(box, h)
+         samples = {}
+         s = min(h, R) * 0.5
+-        for n, sh in obstacles.items():
++        said = time.monotonic()
++        total = len(obstacles)
++        if progress:
++            progress("配線 %s: 格子 %d×%d×%d（%.1f mm 角）に部品 %d 個を置く …" % ((name,) + grid.n + (h, total)))
++        for k, (n, sh) in enumerate(obstacles.items()):
++            now = time.monotonic()
++            if progress and now - said > 5.0:
++                said = now
++                progress("配線 %s: 格子に部品を置いています %d/%d（%.0f 秒）" % (name, k, total, now - t0))
++            if now > limit:
++                issues.append(_issue(ERROR, "timeout", "時間切れ（%.0f 秒）: 格子に部品を置く途中（%d/%d 個）。region で範囲を絞るか、"
++                                     "time_limit を延ばすか、resolution を粗く" % (co["time_limit"], k, total)))  # fmt: skip
++                rep["seconds"] = _r(time.monotonic() - t0)
++                return rep, None
+             pts = surface_points(sh, s)
+             if len(pts) > MAX_SAMPLES:
+                 pts = surface_points(sh, s * math.sqrt(len(pts) / float(MAX_SAMPLES)))
+@@ -1156,19 +1209,37 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+                                  % (k + 1, p.x, p.y, p.z)))  # fmt: skip
+             rep["seconds"] = _r(time.monotonic() - t0)
+             return rep, None
+-    deadline = time.monotonic() + co["max_seconds"]
++    deadline = min(time.monotonic() + co["max_seconds"], limit)
+     ta = time.monotonic()
++    free = int(grid.N - grid.blocked.sum() - grid.border.sum())
++    said = [time.monotonic()]
++
++    def searched(pops):
++        now = time.monotonic()
++        if progress and now - said[0] > 5.0:
++            said[0] = now
++            progress("配線 %s: 経路を探しています 空きの格子 %d 個のうち %d 個（%.0f%%、%.0f 秒）"
++                     % (name, free, pops, 100.0 * pops / max(1, free), now - t0))
+     legs = []
+     explored = 0
+     for k in range(len(stops) - 1):
+         ci, cj = grid.cell(stops[k]), grid.cell(stops[k + 1])
+         si, gj = grid.flat(ci), grid.flat(cj)
+-        path, n = astar(grid, si, gj, fac_list, deadline)
++        closest = []
++        path, n = astar(grid, si, gj, fac_list, deadline, progress=searched, closest=closest)
+         explored += n
+         if path == "timeout":
+-            issues.append(_issue(ERROR, "timeout", "時間切れ（%.0f 秒）: 経路を探しきれませんでした。max_seconds を延ばすか、"
+-                                 "resolution を粗く" % co["max_seconds"]))  # fmt: skip
++            text = "時間切れ（探索 %.0f 秒・全体 %.0f 秒まで）: 経路を探しきれませんでした（空きの格子 %d 個のうち %d 個を探した）" % (
++                co["max_seconds"], co["time_limit"], free, explored)
++            if closest:
++                at = grid.center(grid.unflat(closest[0]))
++                text += "。いちばん近づいた所 (%.0f, %.0f, %.0f)、行き先まで直線で %.0f mm" % (
++                    at.x, at.y, at.z, (at - stops[k + 1]).Length)
++                rep["closest"] = [_r(at.x), _r(at.y), _r(at.z)]
++            text += "。max_seconds を延ばすか、region で範囲を絞るか、resolution を粗く"
++            issues.append(_issue(ERROR, "timeout", text))
+             rep["seconds"] = _r(time.monotonic() - t0)
++            rep["search"] = {"explored": explored, "free": free, "seconds": _r(time.monotonic() - ta, 2)}
+             return rep, None
+         if path is None:
+             where = _bottleneck(doc, grid, si, gj, fac_list, obstacles, R, Rg, deadline)
+@@ -1519,8 +1590,16 @@ def route(doc=None, spec=None, progress=None, add=True, plugs=True):
+             cable_names.add(o.Name)
+         if plugs and "_ends" in rep:
+             rep["plug"] = []
++            if progress:
++                progress("配線 %s: 抜き差しの確認 …" % co["name"])
+             for e, which in zip(rep["_ends"], ("from", "to")):
+-                pc = plug_check(doc, e, which, shapes, cable_names)
++                near = shapes
++                if co.get("region") is not None:
++                    reach = App.BoundBox(co["region"])
++                    reach.enlarge(e.pull + 100.0)
++                    near = {n: sh for n, sh in shapes.items() if sh.BoundBox.intersect(reach)
++                            or (e.obj is not None and n == e.obj.Name)}  # fmt: skip
++                pc = plug_check(doc, e, which, near, cable_names)
+                 rep["plug"].append(pc)
+                 if pc.get("clear") is False:
+                     what = "、".join("%s（%.1f mm 動いた所）" % (h["label"], h["travel"]) if h["travel"] is not None
+@@ -1612,7 +1691,10 @@ def cli_main():
+     if doc is None:
+         raise RuntimeError("--cables: 文書が開かれていません（.FCStd を渡してください）")
+     doc.recompute()
+-    result = route(doc, _cfg("CableSpec"), progress=_progress)
++    spec = load_spec(_cfg("CableSpec"))
++    if _cfg("CableRegion"):
++        spec["region"] = _cfg("CableRegion")  # --cable-region: for every cable without its own
++    result = route(doc, spec, progress=_progress)
+     report = result.report
+     out = _cfg("CableReport")
+     if out:
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 22d16daad..9b5c52ad7 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -93,6 +93,7 @@ RULES = {
+     "contact_floating": QT_TRANSLATE_NOOP("DesignCheck", "Part touches nothing"),
+     "contact_island": QT_TRANSLATE_NOOP("DesignCheck", "Parts not joined to the ground"),
+     "thread_missing": QT_TRANSLATE_NOOP("DesignCheck", "Screw in no thread"),
++    "duplicate": QT_TRANSLATE_NOOP("DesignCheck", "Same part twice in the same place"),
+ }
+ 
+ 
+@@ -106,7 +107,7 @@ CHECK_RULES = {
+     "sketches": ["sketch_conflict", "sketch_redundant", "sketch_malformed", "sketch_free"],
+     "drawings": ["drawing_dim", "drawing_view"],
+     "assemblies": ["joint_broken"],
+-    "interference": ["interference", "interference_unchecked", "thread_fit", "thread_short", "thread_nut",
++    "interference": ["interference", "duplicate", "interference_unchecked", "thread_fit", "thread_short", "thread_nut",
+                      "thread_engagement",
+                      "overlap_allowed", "floating"],
+     "contact": ["contact_floating", "contact_island", "thread_missing"],
+@@ -247,6 +248,43 @@ def parts(doc):
+     return out
+ 
+ 
++def _duplicate_key(s, mm=0.01):
++    """What makes two shapes the same in the same place: the box, the volume, the area, the centre
++    of mass and the number of faces, to mm (a part copied over itself)"""
++    def r(x, step):
++        return round(x / step)
++
++    bb = s.BoundBox
++    try:
++        c = s.CenterOfGravity if hasattr(s, "CenterOfGravity") else s.CenterOfMass
++    except Exception:  # noqa: BLE001
++        c = bb.Center
++    return (tuple(r(v, mm) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax))
++            + (r(s.Volume, mm), r(s.Area, mm), r(c.x, mm), r(c.y, mm), r(c.z, mm), len(s.Faces)))  # fmt: skip
++
++
++def check_duplicates(doc, issues, opt, shapes):
++    """Parts that are the same shape in the same place (copied twice by a script, imported twice):
++    each such group once, as its own rule. They were among the overlaps, where 13 such groups were
++    hard to find in 600 small overlaps (trial report 2026-12)"""
++    groups = {}
++    for n, s in shapes.items():
++        if not s.Solids:
++            continue
++        try:
++            key = _duplicate_key(s)
++        except Exception:  # noqa: BLE001
++            continue
++        groups.setdefault(key, []).append(n)
++    for names in groups.values():
++        if len(names) < 2:
++            continue
++        labels = [doc.getObject(n).Label for n in names]
++        text = translate("DesignCheck", "{0} are the same shape in the same place ({1} parts): one of them "
++                         "is likely there twice").format(", ".join(labels), len(names))  # fmt: skip
++        issues.append(Issue(ERROR, "duplicate", text, names, shapes[names[0]].BoundBox.Center))
++
++
+ # ------------------------------------------------------------------ 規則
+ def _grown(bb, d):
+     bb = App.BoundBox(bb)
+@@ -3621,7 +3659,7 @@ def suggest_region(doc, issue):
+ 
+ 
+ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0, step=5.0, carry=None,
+-          video=None, video_size=(800, 600), view="iso", **options):  # fmt: skip
++          video=None, video_size=(800, 600), view="iso", progress=None, check=True, **options):  # fmt: skip
+     """Turn the parts `moving` (labels or names, * and ?; a group or App::Part takes its parts)
+     about `axis` ((point), (direction)) from `start` to `end` degrees by `step`, and check at each
+     angle whether they overlap the other parts (a bar turning 0-80 deg; asked from a gate's
+@@ -3630,7 +3668,8 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+     compound of all the bolts) whose centre is in the box of the parts `inside` (default: the
+     moving parts), grown by `margin`, move too (the bolts of the hub); the others stay.
+     video: a .mp4 / .gif (or a folder of PNG frames) drawn at each angle, the overlaps red
+-    (RenderFrames, as sweep_linear).
++    (RenderFrames, as sweep_linear). check=False: the video only, no overlap measured.
++    progress(i, n, angle) is called before each angle; returning True stops.
+     Returns {"angles": [...], "moving": [labels], "carried": ["label[k]"], "hits": [{"angle",
+     "a", "b", "volume", "center"}], "first": angle or None, "video": file written or None}"""
+     import fnmatch
+@@ -3702,7 +3741,7 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+     one = {n: one_items(base(n)) for n in shapes}
+     fixed = [n for n in shapes if n not in movers]
+     wanted = {(m, f) for m in movers for f in fixed
+-              if not (one[m] & one[f]) and not allowed(m.split("#")[0], f.split("#")[0])}  # fmt: skip
++              if not (one[m] & one[f]) and not allowed(m.split("#")[0], f.split("#")[0])} if check else set()  # fmt: skip
+     hits = []
+     frames = None
+     if video:
+@@ -3719,7 +3758,9 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+                                      region=RenderFrames.region_of(boxes))  # fmt: skip
+         colors = RenderFrames.colors_of(doc)
+     try:
+-        for angle in angles:
++        for i, angle in enumerate(angles):
++            if progress is not None and progress(i, len(angles), angle):
++                break
+             turn = App.Placement(App.Vector(), App.Rotation(direction, angle), point)
+             now = dict(shapes)
+             for m in movers:
+@@ -3900,7 +3941,7 @@ def clean_ranges(positions, clean, refine=None, precision=0.01):
+ 
+ 
+ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, steps=20, video=None,
+-                 video_size=(800, 600), view="iso", progress=None, **options):  # fmt: skip
++                 video_size=(800, 600), view="iso", progress=None, check=True, **options):  # fmt: skip
+     """Move the parts `moving` (labels or names, * and ?; a group or App::Part takes its parts)
+     along `direction` from `start` to `end` mm (a belt idler's shaft pulled along its slot, a motor
+     plate on slotted holes), at `steps` steps and both ends, and check at each position: the
+@@ -3911,6 +3952,9 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+     The document is not changed.
+     video: a .mp4 / .gif (or a folder for PNG frames) drawn at each step, the overlaps red
+     (RenderFrames). progress(i, n, position) is called before each step; returning True stops.
++    check=False: the video only (nothing measured, no clean ranges): quick.
++    What touches nothing where the parts are in the model (no floor in it: the moving parts in the
++    air) is not counted at the positions ("floating_before").
+     Returns {"direction", "from", "to", "positions", "moving": [labels], "at": [{"position",
+     "overlaps": [{"a", "b", "names", "volume"}], "floating": [labels], "clean"}], "hits": [overlaps
+     with their "position"], "floating_at": [positions], "clean": [[from, to]], "first": position
+@@ -3961,6 +4005,8 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+             at_risk.append(f)
+     label = {n: doc.getObject(n).Label for n in shapes}
+ 
++    before = set()  # floating where the parts are in the model
++
+     def state(t, keep_shapes=False):
+         delta = d * t
+         moved = {}
+@@ -3969,6 +4015,12 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+             s.translate(delta)
+             moved[m] = s
+         overlaps, clash = [], []
++        if not check:
++            out = {"position": round(t, 4) + 0.0, "overlaps": [], "floating": [], "clean": True}
++            if keep_shapes:
++                out["_shapes"] = moved
++                out["_clash"] = []
++            return out
+         for m in movers:
+             for f in near:
+                 if one[m] & one[f] or allowed(m, f) or not moved[m].BoundBox.intersect(shapes[f].BoundBox):
+@@ -4005,9 +4057,9 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+ 
+         floating = []
+         if not touches(movers, near):
+-            floating += [label[m] for m in movers]
++            floating += [label[m] for m in movers if label[m] not in before]
+         for f in at_risk:
+-            if not touches([f], movers):
++            if label[f] not in before and not touches([f], movers):
+                 floating.append(label[f])
+         out = {"position": round(t, 4) + 0.0, "overlaps": overlaps, "floating": sorted(floating),
+                "clean": not overlaps and not floating}  # fmt: skip
+@@ -4016,6 +4068,10 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+             out["_clash"] = clash
+         return out
+ 
++    if check:
++        # a model without a floor: the moving parts touch nothing where they are; said once
++        # (floating_before), not at every position (a report of 8 hits lost among 24 rows)
++        before.update(state(0.0)["floating"])
+     frames = None
+     if video:
+         import RenderFrames
+@@ -4052,13 +4108,13 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+         raise
+     done = positions[:len(rows)]
+     ranges = clean_ranges(done, [r["clean"] for r in rows], refine=lambda t: state(t)["clean"],
+-                          precision=max(1e-3, min(0.01, abs(end - start) / 1000)))  # fmt: skip
++                          precision=max(1e-3, min(0.01, abs(end - start) / 1000))) if check else []  # fmt: skip
+     hits = [dict(o, position=r["position"]) for r in rows for o in r["overlaps"]]
+     result = {"direction": [round(c, 6) + 0.0 for c in d], "from": start, "to": end, "steps": steps,
+               "positions": [round(t, 4) + 0.0 for t in done], "moving": [label[m] for m in movers],
+               "at": rows, "hits": hits, "floating_at": [r["position"] for r in rows if r["floating"]],
+               "clean": ranges, "first": hits[0]["position"] if hits else None, "video": written,
+-              "stopped": stopped}  # fmt: skip
++              "stopped": stopped, "floating_before": sorted(before), "checked": bool(check)}  # fmt: skip
+     result["lines"] = sweep_linear_lines(result)
+     return result
+ 
+@@ -4073,6 +4129,14 @@ def sweep_linear_lines(r):
+     lines = [translate("DesignCheck", "{0} along {1}, {2} to {3} mm in {4} steps").format(
+         ", ".join(r["moving"]), direction_text(App.Vector(*r["direction"])), mm(r["from"]), mm(r["to"]), r["steps"])]
+ 
++    if not r.get("checked", True):
++        lines.append(translate("DesignCheck", "the video only: no overlap measured (--sweep-video-only)"))
++        if r.get("video"):
++            lines.append(translate("DesignCheck", "the motion drawn: {0}").format(r["video"]))
++        return lines
++    if r.get("floating_before"):
++        lines.append(translate("DesignCheck", "touching nothing where they are in the model, not counted at the "
++                                              "positions: {0}").format(", ".join(r["floating_before"])))
+     if r["clean"]:
+         for lo, hi in r["clean"]:
+             lines.append(translate("DesignCheck", "{0} to {1} mm: no overlap, nothing floating").format(mm(lo), mm(hi)))
+@@ -4587,6 +4651,9 @@ def iter_run(doc=None, **options):
+         check(doc, issues, opt)
+         checks.append({"check": name, "rules": CHECK_RULES[name], "seconds": round(time.perf_counter() - start, 3)})
+     start = time.perf_counter()
++    # the same part twice in the same place: its own rule of the interference check, not one
++    # overlap among hundreds
++    check_duplicates(doc, issues, opt, shapes)
+     yield from iter_interference(doc, issues, opt, shapes)
+     rules = [r for r in CHECK_RULES["interference"] if r != "floating" or "floating" not in opt.get("not_checked", {})]
+     checks.append({"check": "interference", "rules": rules, "seconds": round(time.perf_counter() - start, 3)})
+@@ -4819,7 +4886,7 @@ def _read_json(path, option):
+         raise RuntimeError("%s: %s is not valid JSON: %s" % (option, path, e)) from None
+ 
+ 
+-def _run_sweep(doc, spec, options, video=None):
++def _run_sweep(doc, spec, options, video=None, video_kw=None):
+     """The sweep of --sweep's motion (or --sweep-linear's): (the "sweep" of the JSON, the hits that
+     count). A "direction" moves the parts along it ("from", "to" in mm, "steps"); an "axis" turns
+     them; a "joint" turns an assembly's joint. video: --sweep-video"""
+@@ -4834,7 +4901,7 @@ def _run_sweep(doc, spec, options, video=None):
+             d = spec["direction"]
+             d = parse_direction(d) if isinstance(d, str) else App.Vector(*d)
+             result = sweep_linear(doc, moving, (d.x, d.y, d.z), float(spec.get("from", 0)), float(spec.get("to", 4)),
+-                                  int(spec.get("steps", 20)), video=video, **options)  # fmt: skip
++                                  int(spec.get("steps", 20)), video=video, **(video_kw or {}), **options)  # fmt: skip
+         except (ValueError, TypeError) as e:
+             raise RuntimeError("--sweep: %s" % e) from None
+         return result, result["hits"]
+@@ -4856,10 +4923,44 @@ def _run_sweep(doc, spec, options, video=None):
+     if len(axis) != 6:
+         raise RuntimeError("--sweep: axis is [px, py, pz, dx, dy, dz] (a point and a direction)")
+     result = sweep(doc, moving, (axis[:3], axis[3:]), float(spec.get("from", 0)), float(spec.get("to", 90)),
+-                   float(spec.get("step", 5)), carry=spec.get("carry"), video=video, **options)  # fmt: skip
++                   float(spec.get("step", 5)), carry=spec.get("carry"), video=video, **(video_kw or {}),
++                   **options)  # fmt: skip
+     return result, result["hits"]
+ 
+ 
++def _sweep_video_kw(video, progress):
++    """The arguments of the sweep for the command line: --size of the pictures (it was always
++    800x600), --sweep-video-only, --progress a line a step (a video of 24 pictures said nothing for
++    4 minutes)"""
++    import sys
++    import time
++
++    kw = {}
++    size = (App.ConfigGet("RenderSize") or "").lower().replace("*", "x")
++    if video and size:
++        try:
++            w, h = (int(v) for v in size.split("x"))
++            if w < 16 or h < 16:
++                raise ValueError
++        except ValueError:
++            raise RuntimeError("--size: give the picture as WIDTHxHEIGHT, e.g. 960x720 (not '%s')" % size) from None
++        kw["video_size"] = (w, h)
++    if App.ConfigGet("DesignCheckSweepVideoOnly") == "1":
++        if not video:
++            raise RuntimeError("--sweep-video-only: give the video with --sweep-video out.mp4")
++        kw["check"] = False
++    if progress:
++        began = time.monotonic()
++
++        def said(i, n, at):
++            sys.stderr.write("sweep: %d/%d at %g (%.0f s)\n" % (i + 1, n, at, time.monotonic() - began))
++            sys.stderr.flush()
++            return False
++
++        kw["progress"] = said
++    return kw
++
++
+ def cli_main():
+     """FreeCADCmd model.FCStd --design-check [all|interference|sweep|interference,sweep]
+     [--ignore-pairs pairs.txt] [--sweep motion.json] [--design-check-out report.json] [--strict]
+@@ -4984,7 +5085,7 @@ def cli_main():
+     for name in what:
+         start = time.perf_counter()
+         if name == "sweep":
+-            result, hits = _run_sweep(doc, spec, options, video or None)
++            result, hits = _run_sweep(doc, spec, options, video or None, _sweep_video_kw(video, progress))
+             data["sweep"] = result
+             lines.append("%d hits" % len(hits))
+             if "clean" in result:  # along a direction: the clean ranges, what overlaps and floats where
+@@ -5003,6 +5104,10 @@ def cli_main():
+             rep = interference_report(doc, options.get("ignore_pairs"), others=others, no_ignore=no_ignore,
+                                       ignore_regions=options.get("ignore_regions"), suggest_fixes=True)  # fmt: skip
+             fix_left += others.fix_left
++            # the same part twice in the same place: its own rule, not one overlap among hundreds
++            dup = []
++            check_duplicates(doc, dup, {}, parts(doc))
++            others.extend(dup)
+             data["ignored"] = rep["ignored"]
+             grouped += [(ERROR, "interference", [f["a"], f["b"]], -f["volume"], volume_text(f["volume"]) + " mm³")
+                         for f in rep["interferences"] if f["volume"] is not None]  # fmt: skip
+diff --git a/src/Mod/Unified/RenderFrames.py b/src/Mod/Unified/RenderFrames.py
+index 80359f7e8..b32a2364d 100644
+--- a/src/Mod/Unified/RenderFrames.py
++++ b/src/Mod/Unified/RenderFrames.py
+@@ -75,17 +75,72 @@ def scene(doc, shapes, colors=None):
+     return items
+ 
+ 
+-def font(px):
+-    """A Pillow font with kana and kanji (Noto CJK, Droid, Meiryo, MS Gothic, Hiragino), or None"""
++_FONT_FILES = []  # the font files found: [(path, has Latin letters)]
++
++# fonts with kana and kanji, the ones with Latin letters first. DroidSansFallback has none: a
++# caption "+Y 900 mm" came out as boxes on WSL (it was the only one found there; trial 2026-12)
++_CJK_FONTS = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
++              "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
++              "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
++              "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
++              "/usr/share/fonts/opentype/ipaexfont-gothic/ipaexg.ttf",
++              "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
++              "/usr/share/fonts/truetype/takao-gothic/TakaoGothic.ttf",
++              "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf",
++              "C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/YuGothM.ttc", "C:/Windows/Fonts/msgothic.ttc",
++              "/mnt/c/Windows/Fonts/meiryo.ttc", "/mnt/c/Windows/Fonts/YuGothM.ttc",
++              "/mnt/c/Windows/Fonts/msgothic.ttc",
++              "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
++              "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
++              "/usr/share/fonts/truetype/droid/DroidSansFallback.ttf")  # fmt: skip
++_LATIN_FONTS = ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
++                "/usr/share/fonts/dejavu/DejaVuSans.ttf",
++                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
++                "C:/Windows/Fonts/arial.ttf", "/mnt/c/Windows/Fonts/arial.ttf",
++                "/System/Library/Fonts/Helvetica.ttc")  # fmt: skip
++
++
++def _latin_less(path):
++    """Whether the font has no Latin letters (a fallback font for CJK only)"""
++    return "droidsansfallback" in os.path.basename(path).lower()
++
++
++def _fc_list_ja():
++    """The fonts fontconfig knows with Japanese (fc-list :lang=ja), the regular ones first"""
++    import subprocess
++
++    try:
++        out = subprocess.run(["fc-list", ":lang=ja", "file", "style"], capture_output=True, text=True,
++                             timeout=10).stdout  # fmt: skip
++    except (OSError, subprocess.SubprocessError):
++        return []
++    files = []
++    for line in out.splitlines():
++        path, _, style = line.partition(":")
++        path = path.strip()
++        if path.lower().endswith((".ttf", ".ttc", ".otf")):
++            files.append((0 if "regular" in style.lower() or not style.strip() else 1, path))
++    return [p for _, p in sorted(files)]
++
++
++def _font_files():
++    if not _FONT_FILES:
++        seen = set()
++        for path in list(_CJK_FONTS) + _fc_list_ja():
++            if path not in seen and os.path.isfile(path):
++                seen.add(path)
++                _FONT_FILES.append((path, not _latin_less(path)))
++        # those with Latin letters first, in the order above
++        _FONT_FILES.sort(key=lambda e: not e[1])
++    return _FONT_FILES
++
++
++def _truetype(paths, px):
+     try:
+         from PIL import ImageFont
+     except ImportError:
+         return None
+-    for path in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+-                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+-                 "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+-                 "C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/msgothic.ttc",
+-                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"):  # fmt: skip
++    for path in paths:
+         if os.path.isfile(path):
+             try:
+                 return ImageFont.truetype(path, px)
+@@ -94,6 +149,46 @@ def font(px):
+     return None
+ 
+ 
++def font(px):
++    """A Pillow font with kana and kanji (Noto CJK, IPA, Meiryo, Yu Gothic, MS Gothic, Hiragino,
++    any fontconfig has for Japanese), or None"""
++    return _truetype([p for p, _ in _font_files()], px)
++
++
++def latin_font(px):
++    """A Pillow font for the Latin letters (DejaVu, Liberation, Arial), or None"""
++    return _truetype(_LATIN_FONTS, px)
++
++
++def draw_text(draw, xy, text, px, fill=(30, 30, 40)):
++    """text at xy with the fonts found: a font without Latin letters (DroidSansFallback) writes the
++    kana and kanji only, the rest with a Latin font. Returns False when there is no font for it"""
++    files = _font_files()
++    cjk = font(px)
++    if cjk is None and not text.isascii():
++        return False
++    if files and files[0][1]:
++        draw.text(xy, text, fill=fill, font=cjk)
++        return True
++    latin = latin_font(px)
++    if latin is None and cjk is None:
++        return False
++    x, y = xy
++    runs = []
++    for ch in text:
++        kind = ch.isascii()
++        if runs and runs[-1][0] == kind:
++            runs[-1][1].append(ch)
++        else:
++            runs.append((kind, [ch]))
++    for kind, chars in runs:
++        f = (latin or cjk) if kind else (cjk or latin)
++        part = "".join(chars)
++        draw.text((x, y), part, fill=fill, font=f)
++        x += draw.textlength(part, font=f)
++    return True
++
++
+ def caption(path, text, ascii_fallback=False):
+     """`text` written in the top left corner of the picture (Pillow and a font with kana). Without
+     such a font: nothing, or with ascii_fallback Pillow's own font (ASCII only). Returns whether
+@@ -103,15 +198,13 @@ def caption(path, text, ascii_fallback=False):
+     except ImportError:
+         return False
+     img = Image.open(path).convert("RGB")
+-    f = font(max(12, img.height // 24))
+-    if f is None and not (ascii_fallback and text.isascii()):
+-        return False
++    px = max(12, img.height // 24)
+     draw = ImageDraw.Draw(img)
+-    if f is None:
++    if not draw_text(draw, (10, 8), text, px):
++        if not (ascii_fallback and text.isascii()):
++            return False
+         draw.rectangle((0, 0, 8 + 7 * len(text), 20), fill=(255, 255, 255))
+         draw.text((4, 4), text, fill=(30, 30, 40))
+-    else:
+-        draw.text((10, 8), text, fill=(30, 30, 40), font=f)
+     img.save(path)
+     return True
+ 
+diff --git a/src/Mod/Unified/TestCableRoute.py b/src/Mod/Unified/TestCableRoute.py
+index d3e48736f..0b1769d88 100644
+--- a/src/Mod/Unified/TestCableRoute.py
++++ b/src/Mod/Unified/TestCableRoute.py
+@@ -231,6 +231,34 @@ class TestCableRoute(unittest.TestCase):
+             "%s grid %s s search %s s" % (c["name"], c["grid"]["seconds"], c["search"]["seconds"])
+             for c in res.report["cables"])))
+ 
++    def test_region_and_progress(self):
++        # 200 small parts far away: with a region they are not obstacles; the progress says the
++        # grid and what it is doing
++        straight_model(self.doc)
++        for i in range(200):
++            _box(self.doc, "Far%03d" % i, (5, 5, 5), (1000 + 10 * (i % 20), 10 * (i // 20), 0))
++        self.doc.recompute()
++        said = []
++        spec = {"cables": [{"name": "S", "from": {"part": "ConnA", "direction": "+X"},
++                            "to": {"part": "ConnB", "direction": "-X"}, "diameter": 2}],
++                "region": [-10, -10, -10, 170, 70, 40]}  # fmt: skip
++        res = CR.route(self.doc, spec, progress=said.append)
++        c = res.report["cables"][0]
++        self.assertTrue(c["found"], c["issues"])
++        self.assertEqual(c["obstacles"], 3)
++        self.assertTrue(any("格子" in x for x in said), said)
++        with self.assertRaises(ValueError):
++            CR.route(self.doc, dict(spec, region=[0, 0, 0]))
++
++    def test_time_limit_says_where(self):
++        model(self.doc)
++        res = self._route([dict(CABLE, time_limit=0.0)])
++        c = res.report["cables"][0]
++        self.assertFalse(c["found"])
++        self.assertEqual([i["code"] for i in c["issues"] if i["severity"] == "error"], ["timeout"])
++        timeout = [i for i in c["issues"] if i["code"] == "timeout"][0]
++        self.assertIn("region", timeout["message"])
++
+     def test_spec_errors(self):
+         model(self.doc)
+         with self.assertRaises(ValueError):
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 00c68b736..be7cb15d7 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -43,6 +43,19 @@ class DesignCheckOverlapTest(unittest.TestCase):
+         self.assertEqual(len(found), 1)
+         self.assertAlmostEqual(found[0]["volume"], 3 * 2 * 2 * 4, places=3)
+ 
++    def test_the_same_part_twice_in_the_same_place(self):
++        # a bracket copied over itself by a script: its own rule, the two named; a copy moved
++        # by 1 mm and a smaller part in the same place are not duplicates
++        for name in ("Bracket", "Bracket001"):
++            box(self.doc, name, 0, 0, 0, l=10, w=10, h=10)
++        box(self.doc, "Moved", 1, 30, 0, l=10, w=10, h=10)
++        box(self.doc, "Moved001", 0, 30, 0, l=10, w=10, h=10)
++        box(self.doc, "Small", 0, 0, 0, l=5, w=10, h=10)
++        self.doc.recompute()
++        issues = DesignCheck.run(self.doc)
++        dup = [sorted(i.objects) for i in issues if i.rule == "duplicate"]
++        self.assertEqual(dup, [["Bracket", "Bracket001"]])
++
+     def test_screws_in_threaded_holes(self):
+         # drawn M6 screws (6 mm) through nuts with 5 mm holes: the thread's ring, not an overlap;
+         # a 6 mm pin in a 4 mm hole (deeper than a thread) still is one
+@@ -1589,6 +1602,31 @@ class DesignCheckLinearSweepTest(unittest.TestCase):
+         self.assertAlmostEqual(r["clean"][0][1], 30.1, delta=0.011)  # touching: closer than 0.1 mm
+         self.assertTrue(any("Idler touches nothing at 35.0 to 40.0 mm" in l for l in r["lines"]), r["lines"])
+ 
++    def test_floating_where_it_is_not_counted(self):
++        # a model without a floor: the part moved touches nothing where it is; it was said at
++        # every position, the overlaps lost among them (trial report 2026-12)
++        doc = App.newDocument("dcair")
++        try:
++            box(doc, "Wall", 40, 0, 0, l=5, w=40, h=20)
++            box(doc, "Cart", 20, 10, 5)  # in the air, 10 mm from the wall
++            doc.recompute()
++            r = DesignCheck.sweep_linear(doc, ["Cart"], "+X", 0, 14, 7)
++            self.assertEqual(r["floating_before"], ["Cart", "Wall"])  # the wall stands on nothing either
++            self.assertEqual(r["floating_at"], [])
++            self.assertEqual(sorted({h["position"] for h in r["hits"]}), [12, 14])
++            self.assertAlmostEqual(r["clean"][0][1], 10.0, delta=0.011)
++        finally:
++            App.closeDocument(doc.Name)
++
++    def test_the_video_only(self):
++        gif = os.path.join(self.tmp, "only.gif")
++        r = DesignCheck.sweep_linear(self.doc, ["Idler"], "+X", 0, 14, 2, video=gif, video_size=(160, 120),
++                                     check=False)  # fmt: skip
++        self.assertEqual(r["video"], gif)
++        self.assertEqual(r["hits"], [])
++        self.assertEqual(r["clean"], [])
++        self.assertFalse(r["checked"])
++
+     def test_frames_and_a_small_video(self):
+         frames = os.path.join(self.tmp, "frames")
+         r = DesignCheck.sweep_linear(self.doc, ["Idler"], "+X", 0, 14, 2, video=frames, video_size=(160, 120))
+@@ -1616,6 +1654,18 @@ class DesignCheckLinearSweepTest(unittest.TestCase):
+         code, data, log = design_check(self.path, "sweep", "--sweep-linear", "Idler:+X:0:8:2", "--sweep-video", out)
+         self.assertEqual(code, 0, log)
+         self.assertTrue(os.path.getsize(out) > 0, log)
++        # the video only, its size, a line a step (trial report 2026-12: 4 minutes for 24
++        # pictures and nothing said, always 800x600)
++        out = os.path.join(self.tmp, "only.gif")
++        code, data, log = design_check(self.path, "sweep", "--sweep-linear", "Idler:+X:0:14:2", "--sweep-video", out,
++                                       "--sweep-video-only", "--size", "200x150", "--progress")  # fmt: skip
++        self.assertEqual(code, 0, log)  # nothing measured: no hit
++        from PIL import Image
++
++        self.assertEqual(Image.open(out).size, (200, 150))
++        self.assertEqual(data["sweep"]["hits"], [])
++        self.assertFalse(data["sweep"]["checked"])
++        self.assertIn("sweep: 3/3 at 14", log)
+         code, data, log = design_check(self.path, "sweep", "--sweep-linear", "Idler:sideways:0:4")
+         self.assertEqual(code, 1, log)
+         self.assertIn("a direction is +X", log)
+diff --git a/src/Mod/Unified/cable-route.md b/src/Mod/Unified/cable-route.md
+index fe32e1dbe..0b1cb3163 100644
+--- a/src/Mod/Unified/cable-route.md
++++ b/src/Mod/Unified/cable-route.md
+@@ -54,6 +54,8 @@ freecadcmd-plus model.FCStd --cables cables.json -o wired.FCStd --report route.j
+ | `max_cells` | 格子の数の上限。既定 400000。超えるときは格子を粗くする |
+ | `wall_bonus`, `along_bonus` | 壁ぎわ・沿わせる部品の近くを安くする割合（既定 0.15、0.35。0 で無し） |
+ | `max_seconds` | 1 本の探索の時間の上限（秒）。既定 60 |
++| `time_limit` | 1 本にかける時間の上限（秒、格子づくりと探索の合計）。既定 900。過ぎたら、どこまで進んだか（格子に置いた部品の数、探索でいちばん近づいた所）を言って止まる |
++| `region` | `[x0, y0, z0, x1, y1, z1]`（mm）: この箱に掛かる部品だけを障害物にする。部品の多いモデル向け。コマンドラインの `--cable-region x0,y0,z0,x1,y1,z1` は、region の無いケーブル全部に効く |
+ 
+ ### 端
+ 
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index f193677ab..d3bad2cb1 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -6,6 +6,7 @@
+ 
+ - 部品どうしの重なり（干渉）、重なりを測れなかった組
+ - 浮いている部品（ほかの部品にも床にも触れていない）、ねじのかかりが短い
++- 同じ形の部品が同じ位置に二重にある（`duplicate`。スクリプトで同じ部品を2回置いたときなど。重なりの一覧に埋もれないよう別の規則で出す）
+ - ファイルから読めなかった形、失敗した手順、空のボディ・使われない手順
+ - 壊れた形・分かれた形・立体でない形・とても短い辺
+ - スケッチの拘束の矛盾・重複・不正、図面の寸法・ビューが形を見失った、成り立たないジョイント
+-- 
+2.43.0
+

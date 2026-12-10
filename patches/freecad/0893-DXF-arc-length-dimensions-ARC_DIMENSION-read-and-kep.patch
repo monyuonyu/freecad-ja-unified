@@ -1,0 +1,268 @@
+From 6bd0e020b6e915184845db6fbb8e67b6756ce4fc Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 03:24:02 +0900
+Subject: [PATCH 893/897] DXF arc length dimensions (ARC_DIMENSION) read and
+ kept
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An ARC_DIMENSION was an unsupported entity and lost. It is read as a Draft angular dimension of
+its arc with its length (ArcLength); the writers give it as "⌒length" (DXF/DWG: a 2-line angular
+DIMENSION with that text, which the reader takes back as an arc length).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py   |  2 ++
+ src/Mod/Draft/importDXF.py           | 36 ++++++++++++++++++++++++++++
+ src/Mod/Import/App/AppImportPy.cpp   |  6 +++++
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp |  2 ++
+ src/Mod/Import/App/dxf/dxf.cpp       | 26 ++++++++++++++++++++
+ src/Mod/Import/App/dxf/dxf.h         |  5 ++++
+ src/Mod/Unified/CliDrawingMesh.py    |  2 ++
+ src/Mod/Unified/CliWriters.py        |  2 ++
+ src/Mod/Unified/TestCliExport.py     | 18 ++++++++++----
+ 9 files changed, 95 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index 897183625..4c2c10a48 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -2854,6 +2854,8 @@ def _dimension_without_gui(anno, ifcfile, preferences):
+         sh.scale(preferences["SCALE_FACTOR"])
+         reps = [ifcfile.createIfcGeometricCurveSet([createCurve(ifcfile, sh)])]
+         text = ("%.2f" % math.degrees(a2 - a1)).rstrip("0").rstrip(".") + "\u00b0"
++        if getattr(anno, "ArcLength", None):  # an arc length dimension (DXF ARC_DIMENSION)
++            text = "\u2312" + ("%.2f" % float(anno.ArcLength)).rstrip("0").rstrip(".")
+         return reps, pts[n // 2].multiply(preferences["SCALE_FACTOR"]), text
+     if not all(hasattr(anno, p) for p in ("Start", "End", "Dimline")):
+         return [], None, ""
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index fc7981f0e..a3199d193 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -5319,6 +5319,42 @@ class DxfDraftPostProcessor:
+         p10, p13, p14, p15 = placeholder.P10, placeholder.P13, placeholder.P14, placeholder.P15
+         p16 = plc.multVec(placeholder.P16)  # the arc location is in the OCS
+         measured = placeholder.DxfMeasurement
++        text = getattr(placeholder, "DxfText", "") or ""
++        text = re.sub(r"\\U\+([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), text)
++        arc_text = re.match(r"\s*\u2312\s*([-0-9.,]+)", text)
++        if flags == 1000 or (kind == 2 and arc_text):
++            # an arc length: an ARC_DIMENSION (centre 15, ends 13 and 14, through 10), or the
++            # angular dimension "⌒length" the DXF writer makes of it (centre 15, ends 14 and 10,
++            # through 16). An angular dimension of its arc with its length (ArcLength)
++            if flags == 1000:
++                center, e1, e2, through = p15, p13, p14, p10
++            else:
++                center, e1, e2, through = p15, p14, p10, p16
++                measured = float(arc_text.group(1).replace(",", "."))
++            radius = center.distanceToPoint(e1)
++            if radius < 1e-9:
++                return None
++            a1 = math.atan2(e1.y - center.y, e1.x - center.x)
++            a2 = math.atan2(e2.y - center.y, e2.x - center.x)
++            at = math.atan2(through.y - center.y, through.x - center.x)
++            if (at - a1) % (2 * math.pi) > (a2 - a1) % (2 * math.pi):
++                a1, a2 = a2, a1  # the arc goes the other way round
++            sweep = (a2 - a1) % (2 * math.pi)
++            # (the "⌒length" form has its ends on the dimension arc, not on the arc measured)
++            if flags == 1000 and measured and abs(radius * sweep - measured) > 1e-3 * max(1.0, measured):
++                FCC.PrintWarning("DXF: an arc length of %.4f read as %.4f\n" % (measured, radius * sweep))
++            mid = a1 + sweep / 2
++            dim_line = center.add(FreeCAD.Vector(math.cos(mid), math.sin(mid), 0).multiply(center.distanceToPoint(through)))
++            from draftmake.make_dimension import make_angular_dimension
++
++            dim = make_angular_dimension(center, [math.degrees(a1), math.degrees(a1 + sweep)], dim_line)
++            dim.addProperty("App::PropertyFloat", "ArcLength", "Dimension", "The length of the arc (an arc length dimension of a DXF)")
++            dim.ArcLength = measured or radius * sweep
++            if hasattr(dim, "Angle"):
++                dim.Angle = math.degrees(sweep)
++            if FreeCAD.GuiUp and hasattr(getattr(dim, "ViewObject", None), "Override"):
++                dim.ViewObject.Override = "\u2312" + ("%.2f" % dim.ArcLength).rstrip("0").rstrip(".")
++            return dim
+         if kind in (2, 5):
+             if kind == 2:
+                 # two lines: 13-14 and 15-10, the arc through 16
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index 891e915ca..4e161a4cd 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -854,6 +854,12 @@ private:
+         const Base::Vector3d mid = at((a1 + a2) / 2);
+         std::ostringstream text;
+         text << std::setprecision(12) << std::round(Base::toDegrees(a2 - a1) * 100.0) / 100.0 << "%%d";
++        if (auto* arc = dynamic_cast<App::PropertyFloat*>(obj->getPropertyByName("ArcLength"));
++            arc && arc->getValue() > 0) {
++            // an arc length (ARC_DIMENSION read from DXF): "⌒length", which the reader takes back
++            text.str("");
++            text << "\\U+2312" << std::setprecision(12) << std::round(arc->getValue() * 100.0) / 100.0;
++        }
+         std::string dimText = text.str();
+         writer.exportAngularDim(mid, mid, e1, e2, c, dimText.data());
+         return true;
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index 7749eb277..0d90a76b0 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -1605,6 +1605,8 @@ bool ImpExpDxfRead::OnReadOtherDimension(const DimensionPoints& points, int dime
+     }
+     p->addDynamicProperty("App::PropertyFloat", "DxfMeasurement", "Internal", "Measurement (42)");
+     static_cast<App::PropertyFloat*>(p->getPropertyByName("DxfMeasurement"))->setValue(points.measurement);
++    p->addDynamicProperty("App::PropertyString", "DxfText", "Internal", "Text instead of the measurement (1)");
++    static_cast<App::PropertyString*>(p->getPropertyByName("DxfText"))->setValue(points.text);
+     p->addDynamicProperty("App::PropertyPlacement", "Placement", "Base", "Object placement");
+     Base::Placement pl;
+     pl.setRotation(Base::Rotation(OCSOrientationTransform));
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index 035f5e854..df0d8a4d5 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -2583,6 +2583,7 @@ bool CDxfRead::ReadDimension()
+     Setup3DVectorAttribute(ePoint6, other.p15);  // WCS
+     Setup3DVectorAttribute(ePoint7, other.p16);  // OCS
+     SetupValueAttribute(eFloat3, other.measurement);
++    SetupStringAttribute(ePrimaryText, other.text);
+     SetupValueAttribute(eAngleDegrees1, rotation);
+     SetupValueAttribute(eInteger1, dimensionType);
+     ProcessAllEntityAttributes();
+@@ -2607,6 +2608,28 @@ bool CDxfRead::ReadDimension()
+     return true;
+ }
+ 
++bool CDxfRead::ReadArcDimension()
++{
++    // an arc length (AcDbArcDimension): it was an unsupported entity, the dimension lost
++    DimensionPoints other;
++    Base::Vector3d leader1;
++    Base::Vector3d leader2;
++    Base::Vector3d textPosition;
++    Setup3DVectorAttribute(ePrimaryPoint, other.p10);  // WCS
++    Setup3DVectorAttribute(ePoint2, textPosition);
++    Setup3DVectorAttribute(ePoint4, other.p13);
++    Setup3DVectorAttribute(ePoint5, other.p14);
++    Setup3DVectorAttribute(ePoint6, other.p15);
++    Setup3DVectorAttribute(ePoint7, leader1);
++    SetupValueAttribute(eFloat3, other.measurement);
++    SetupStringAttribute(ePrimaryText, other.text);
++    ProcessAllEntityAttributes();
++    if (!OnReadOtherDimension(other, ArcLengthDimension)) {
++        UnsupportedFeature("Entity type '{}'", m_current_entity_name);
++    }
++    return true;
++}
++
+ bool CDxfRead::ReadUnknownEntity()
+ {
+     ProcessAllEntityAttributes();
+@@ -3243,6 +3266,9 @@ bool CDxfRead::ReadEntity()
+     if (IsObjectName("DIMENSION")) {
+         return ReadDimension();
+     }
++    if (IsObjectName("ARC_DIMENSION")) {
++        return ReadArcDimension();
++    }
+     return ReadUnknownEntity();
+ }
+ 
+diff --git a/src/Mod/Import/App/dxf/dxf.h b/src/Mod/Import/App/dxf/dxf.h
+index 4ead6b417..af65d64d3 100644
+--- a/src/Mod/Import/App/dxf/dxf.h
++++ b/src/Mod/Import/App/dxf/dxf.h
+@@ -699,6 +699,7 @@ private:
+     );
+     bool ReadInsert();
+     bool ReadDimension();
++    bool ReadArcDimension();
+     bool ReadUnknownEntity();
+ 
+     // Helper for reading common attributes for entities
+@@ -1026,7 +1027,11 @@ public:
+     {
+         Base::Vector3d p10, p13, p14, p15, p16;
+         double measurement = 0;
++        std::string text;  // group 1: the text written instead of the measurement ("<>" is it)
+     };
++    // the dimension type given for an ARC_DIMENSION (an arc length): p15 the centre, p13 and p14
++    // the ends of the arc, p10 a point of the dimension arc, measurement the length
++    static constexpr int ArcLengthDimension = 1000;
+     virtual bool OnReadOtherDimension(const DimensionPoints& /*points*/, int /*dimensionType*/)
+     {
+         return false;
+diff --git a/src/Mod/Unified/CliDrawingMesh.py b/src/Mod/Unified/CliDrawingMesh.py
+index 513d96892..8fc87f5a0 100644
+--- a/src/Mod/Unified/CliDrawingMesh.py
++++ b/src/Mod/Unified/CliDrawingMesh.py
+@@ -232,6 +232,8 @@ def _dimension(o, width):
+             for e in (at(a1), at(a2)):
+                 faces += ribbon(Part.LineSegment(c, e).toShape(), width, V(0, 0, 1))
+         text = ("%.2f" % math.degrees(a2 - a1)).rstrip("0").rstrip(".") + "\u00b0"
++        if getattr(o, "ArcLength", None):  # an arc length dimension (DXF ARC_DIMENSION)
++            text = "\u2312" + ("%.2f" % float(o.ArcLength)).rstrip("0").rstrip(".")
+         h = _text_height(o)
+         pl = App.Placement()
+         pl.Base = at((a1 + a2) / 2) + V(-0.3 * h * len(text), 0.5 * h, 0)
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 66f568f30..28ec292b8 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -361,6 +361,8 @@ def _angular_dimension_parts(doc, o):
+     lines.Shape = Part.Compound([arc, Part.makeLine(c, at(a1)), Part.makeLine(c, at(a2))])
+     lines.Label = o.Label
+     text = ("%.2f" % math.degrees(a2 - a1)).rstrip("0").rstrip(".") + "\u00b0"
++    if getattr(o, "ArcLength", None):  # an arc length dimension (DXF ARC_DIMENSION)
++        text = "\u2312" + ("%.2f" % float(o.ArcLength)).rstrip("0").rstrip(".")
+     mid = (a1 + a2) / 2
+     width = len(text) * 3.0
+     note = doc.addObject("App::Annotation", "DimText")
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 8634a16f8..7a3fb1c38 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1531,6 +1531,9 @@ class DxfDimensionsAndFillsTest(unittest.TestCase):
+         "0\nDIMENSION\n8\n0\n70\n4\n10\n0\n20\n0\n30\n0\n15\n3\n25\n4\n35\n0\n42\n5\n"
+         # an ordinate dimension of X: the point (5,7), its leader to (5,20)
+         "0\nDIMENSION\n8\n0\n70\n70\n10\n0\n20\n0\n30\n0\n13\n5\n23\n7\n33\n0\n14\n5\n24\n20\n34\n0\n42\n5\n"
++        # an arc length: centre (0,0), the arc from (10,0) to (0,10), its dimension arc through (8.5,8.5)
++        "0\nARC_DIMENSION\n8\n0\n100\nAcDbDimension\n10\n8.485\n20\n8.485\n30\n0\n70\n37\n42\n15.70796\n"
++        "100\nAcDbArcDimension\n13\n10\n23\n0\n33\n0\n14\n0\n24\n10\n34\n0\n15\n0\n25\n0\n35\n0\n70\n0\n"
+         # a filled triangle
+         "0\nSOLID\n8\n0\n10\n30\n20\n0\n30\n0\n11\n40\n21\n0\n31\n0\n12\n30\n22\n10\n32\n0\n13\n30\n23\n10\n33\n0\n"
+     )
+@@ -1550,7 +1553,11 @@ class DxfDimensionsAndFillsTest(unittest.TestCase):
+         self.assertEqual(code, 0, log)
+         doc = App.openDocument(out)
+         try:
+-            angular = [o for o in doc.Objects if hasattr(o, "FirstAngle")]
++            arcs = [o for o in doc.Objects if hasattr(o, "ArcLength")]
++            self.assertEqual(len(arcs), 1, log)
++            self.assertAlmostEqual(arcs[0].ArcLength, 15.70796, places=4)
++            self.assertAlmostEqual(float(arcs[0].Angle), 90.0, places=3)
++            angular = [o for o in doc.Objects if hasattr(o, "FirstAngle") and not hasattr(o, "ArcLength")]
+             self.assertEqual(len(angular), 1, log)
+             self.assertAlmostEqual(float(angular[0].Angle), 45.0, places=3)  # also without the GUI
+             self.assertAlmostEqual((V(angular[0].Center) - V(0, 0, 0)).Length, 0.0, places=6)
+@@ -1566,14 +1573,17 @@ class DxfDimensionsAndFillsTest(unittest.TestCase):
+         pairs = dxf_entities(out)
+         kinds = [v for c, v in pairs if c == "0"]
+         self.assertIn("SOLID", kinds, log)
+-        self.assertEqual(kinds.count("DIMENSION"), 3, log)
++        self.assertEqual(kinds.count("DIMENSION"), 4, log)
+         types = [int(v) & 7 for c, v in pairs if c == "70" and int(v) & 7 == 2]
+-        self.assertEqual(len(types), 1, log)  # the angular one, as two lines
++        self.assertEqual(len(types), 2, log)  # the angular one and the arc length, as two lines
++        self.assertIn(("1", "\\U+231215.71"), pairs)  # the arc length, read back as one
+         svg = os.path.join(self.tmp, "o.svg")
+         code, log = convert(self.src, svg)
+         self.assertEqual(code, 0, log)
+         with open(svg, encoding="utf-8") as f:
+-            self.assertIn("45°", f.read())
++            written = f.read()
++        self.assertIn("45°", written)
++        self.assertIn("\u231215.71", written)
+ 
+     def test_circle_of_svg_as_circle(self):
+         src = os.path.join(self.tmp, "c.svg")
+-- 
+2.43.0
+

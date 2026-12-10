@@ -1,0 +1,973 @@
+From b2a3e0b31280be5224048a5649233af4e5d6fbd5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 02:33:49 +0900
+Subject: [PATCH 891/897] DXF dimensions of every kind read, angular dimensions
+ written, flat fills as SOLID
+
+- the DXF reader reads angular (2 lines, 3 points), radius, diameter and ordinate dimensions
+  (groups 15, 16 and 42 too) into Draft dimensions; an angular one has its Angle without the GUI
+- angular dimensions written to DXF/DWG (2-line DIMENSION), IFC, SVG/PDF and the mesh formats
+- a Draft dimension with a Direction has the length it shows as Distance
+- flat triangles and quadrilaterals go to DXF/DWG as SOLID instead of their outlines
+- a circle drawn as an ellipse of equal radii is written as CIRCLE/ARC
+- text lines in IFC as one IfcTextLiteral each; the layer name in the file kept (NameInFile)
+- a dimension line through its measured point no longer fails the SVG writer
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py      |  47 +++++++--
+ src/Mod/Draft/draftobjects/dimension.py |   5 +
+ src/Mod/Draft/importDXF.py              |  83 +++++++++++++++
+ src/Mod/Import/App/AppImportPy.cpp      |  36 +++++++
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp    | 131 ++++++++++++++++++++++++
+ src/Mod/Import/App/dxf/ImpExpDxf.h      |   1 +
+ src/Mod/Import/App/dxf/dxf.cpp          |  41 +++++++-
+ src/Mod/Import/App/dxf/dxf.h            |  15 +++
+ src/Mod/Unified/CliDrawingMesh.py       |  30 +++++-
+ src/Mod/Unified/CliExport.py            |  12 ++-
+ src/Mod/Unified/CliWriters.py           |  41 +++++++-
+ src/Mod/Unified/DwgPlan.py              |  67 +++++++++++-
+ src/Mod/Unified/TestCliExport.py        |  89 ++++++++++++++++
+ 13 files changed, 583 insertions(+), 15 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index 54df70c49..e677f7ea5 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -2805,9 +2805,48 @@ def writeJson(filename, ifcfile):
+     f.close()
+ 
+ 
++def _text_lines(ifcfile, ifcbin, texts, anno, alignment, preferences):
++    """A text literal per line, each a line lower: the lines were joined with ";" and a line
++    break written as it is, which ISO 10303-21 strings cannot hold (survey 2026-12)"""
++    lines = [line for t in texts for line in str(t).split("\n")]
++    height = getattr(anno, "DxfTextHeight", 0) or 0
++    if not height:
++        try:
++            height = anno.ViewObject.FontSize.Value
++        except Exception:
++            height = 2.5
++    step = height * 1.5 * preferences["SCALE_FACTOR"]
++    reps = []
++    for i, line in enumerate(lines):
++        pos = ifcbin.createIfcCartesianPoint((0.0, -i * step, 0.0))
++        tpl = ifcbin.createIfcAxis2Placement3D(pos, None, None)
++        reps.append(ifcfile.createIfcTextLiteral(line, tpl, alignment))
++    return reps
++
++
+ def _dimension_without_gui(anno, ifcfile, preferences):
+     """(curve sets, the place of the text in metres or None, the text) of a Draft linear dimension
+     from its Start, End and Dimline: the extension lines and the dimension line"""
++    if all(hasattr(anno, p) for p in ("Center", "FirstAngle", "LastAngle", "Dimline")):
++        # an angular dimension: the arc through Dimline and its two rays from the centre
++        import math
++
++        c, dl = FreeCAD.Vector(anno.Center), FreeCAD.Vector(anno.Dimline)
++        r = (dl - c).Length
++        a1 = math.radians(float(anno.FirstAngle))
++        a2 = math.radians(float(anno.LastAngle))
++        while a2 <= a1:
++            a2 += 2 * math.pi
++        if r < 1e-9:
++            return [], None, ""
++        n = max(8, int(math.degrees(a2 - a1) / 5))
++        pts = [c + FreeCAD.Vector(math.cos(a1 + (a2 - a1) * i / n), math.sin(a1 + (a2 - a1) * i / n), 0) * r
++               for i in range(n + 1)]  # fmt: skip
++        sh = Part.makePolygon([c] + pts + [c])
++        sh.scale(preferences["SCALE_FACTOR"])
++        reps = [ifcfile.createIfcGeometricCurveSet([createCurve(ifcfile, sh)])]
++        text = ("%.2f" % math.degrees(a2 - a1)).rstrip("0").rstrip(".") + "\u00b0"
++        return reps, pts[n // 2].multiply(preferences["SCALE_FACTOR"]), text
+     if not all(hasattr(anno, p) for p in ("Start", "End", "Dimline")):
+         return [], None, ""
+     p1, p2, dl = FreeCAD.Vector(anno.Start), FreeCAD.Vector(anno.End), FreeCAD.Vector(anno.Dimline)
+@@ -2917,9 +2956,7 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+         pos = ifcbin.createIfcCartesianPoint((0.0, 0.0, 0.0))
+         tpl = ifcbin.createIfcAxis2Placement3D(pos, None, None)
+         ovc = ifcbin.createIfcCartesianPoint((l.x, l.y, l.z))
+-        s = ";".join(anno.LabelText)
+-        txt = ifcfile.createIfcTextLiteral(s, tpl, "LEFT")
+-        reps = [txt]
++        reps = _text_lines(ifcfile, ifcbin, anno.LabelText, anno, "LEFT", preferences)
+     elif Draft.getType(anno) in ["DraftText", "Text"]:
+         objectType = "TEXT"
+         l = FreeCAD.Vector(anno.Placement.Base).multiply(preferences["SCALE_FACTOR"])
+@@ -2936,9 +2973,7 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+         if FreeCAD.GuiUp and hasattr(anno.ViewObject, "Justification"):
+             if anno.ViewObject.Justification == "Right":
+                 alg = "RIGHT"
+-        s = ";".join(anno.Text)
+-        txt = ifcfile.createIfcTextLiteral(s, tpl, alg)
+-        reps = [txt]
++        reps = _text_lines(ifcfile, ifcbin, anno.Text, anno, alg, preferences)
+     elif Draft.getType(anno) in ["Dimension", "LinearDimension", "AngularDimension"] and not (
+         FreeCAD.GuiUp and getattr(getattr(anno, "ViewObject", None), "Proxy", None) is not None
+         and hasattr(anno.ViewObject.Proxy, "p1")
+diff --git a/src/Mod/Draft/draftobjects/dimension.py b/src/Mod/Draft/draftobjects/dimension.py
+index 419328797..3b3464c65 100644
+--- a/src/Mod/Draft/draftobjects/dimension.py
++++ b/src/Mod/Draft/draftobjects/dimension.py
+@@ -362,6 +362,11 @@ class LinearDimension(DimensionBase):
+         # Update the distance property by comparing the floats
+         # with the precision
+         net_length = (obj.Start.sub(obj.End)).Length
++        direction = getattr(obj, "Direction", None)
++        if direction is not None and direction.Length > 1e-12:
++            # the length the dimension shows: along its Direction (the view provider draws it so;
++            # Distance said the straight distance, an ordinate dimension read from DXF: survey 2026-12)
++            net_length = abs(obj.End.sub(obj.Start).dot(App.Vector(direction).normalize()))
+         rounded_1 = round(obj.Distance.Value, utils.precision())
+         rounded_2 = round(net_length, utils.precision())
+ 
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index 3b55d6001..fc7981f0e 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -5282,6 +5282,9 @@ class DxfDraftPostProcessor:
+                             direction_vector = FreeCAD.Vector(math.cos(angle), math.sin(angle), 0)
+                             dim.Direction = direction_vector
+ 
++                elif placeholder.DxfEntityType == "DIMENSION_OTHER":
++                    new_obj = self._other_dimension(placeholder)
++
+                 elif placeholder.DxfEntityType == "TEXT":
+                     text_obj = make_text.make_text(placeholder.Text)
+                     text_obj.Placement = placeholder.Placement
+@@ -5305,6 +5308,86 @@ class DxfDraftPostProcessor:
+ 
+         self.all_originals_to_delete.update(placeholders)
+ 
++    def _other_dimension(self, placeholder):
++        """The angular, radial, diameter and ordinate dimensions (they were dropped): an angular
++        dimension for the angular ones; a linear dimension of the same value for the others,
++        which Draft has not (radial: centre to the curve, diameter: across, ordinate: from the
++        origin to the feature along its axis). Checked against the measurement in the file"""
++        plc = placeholder.Placement
++        flags = placeholder.DxfDimensionType
++        kind = flags & 0x0F
++        p10, p13, p14, p15 = placeholder.P10, placeholder.P13, placeholder.P14, placeholder.P15
++        p16 = plc.multVec(placeholder.P16)  # the arc location is in the OCS
++        measured = placeholder.DxfMeasurement
++        if kind in (2, 5):
++            if kind == 2:
++                # two lines: 13-14 and 15-10, the arc through 16
++                d1, d2 = p14.sub(p13), p10.sub(p15)
++                cross = d1.x * d2.y - d1.y * d2.x
++                if abs(cross) < 1e-12:
++                    return None
++                t = ((p15.x - p13.x) * d2.y - (p15.y - p13.y) * d2.x) / cross
++                center = p13.add(FreeCAD.Vector(d1).multiply(t))
++                rays = [d1, d2]
++            else:
++                # three points: the vertex 15, the ends 13 and 14, the arc through 10
++                center, rays = p15, [p13.sub(p15), p14.sub(p15)]
++                p16 = p10
++            a16 = math.atan2(p16.y - center.y, p16.x - center.x)
++            best = None
++            for s1 in (1, -1):
++                for s2 in (1, -1):
++                    a1 = math.atan2(rays[0].y * s1, rays[0].x * s1)
++                    a2 = math.atan2(rays[1].y * s2, rays[1].x * s2)
++                    sweep = (a2 - a1) % (2 * math.pi)
++                    first, last = (a1, a2) if sweep <= math.pi else (a2, a1)
++                    sweep = (last - first) % (2 * math.pi)
++                    if (a16 - first) % (2 * math.pi) <= sweep + 1e-9:
++                        if kind == 5 and (s1, s2) != (1, 1):
++                            continue
++                        best = (first, last, sweep)
++            if best is None:
++                return None
++            first, last, sweep = best
++            if measured and abs(sweep - measured) > 1e-4:
++                FCC.PrintWarning("DXF: an angular dimension of %.4f rad read as %.4f rad\n" % (measured, sweep))
++            radius = center.distanceToPoint(p16)
++            dim_line = center.add(FreeCAD.Vector(math.cos((first + last + (2 * math.pi if last < first else 0)) / 2),
++                                                 math.sin((first + last + (2 * math.pi if last < first else 0)) / 2),
++                                                 0).multiply(radius))  # fmt: skip
++            from draftmake.make_dimension import make_angular_dimension
++
++            dim = make_angular_dimension(center, [math.degrees(first), math.degrees(last)], dim_line)
++            if not FreeCAD.GuiUp and hasattr(dim, "Angle"):
++                dim.Angle = math.degrees(sweep)  # the view provider sets it only with the GUI
++            return dim
++        if kind == 4:
++            start, end, direction = p10, p15, None  # the centre, a point of the curve
++        elif kind == 3:
++            start, end, direction = p15, p10, None  # across
++        elif kind == 6:
++            # the origin 10, the feature 13, the end of the leader 14; bit 64: the x of the feature
++            direction = FreeCAD.Vector(1, 0, 0) if flags & 64 else FreeCAD.Vector(0, 1, 0)
++            start, end = p10, p13
++        else:
++            return None
++        dim = self.doc.addObject("App::FeaturePython", "Dimension")
++        dimension.LinearDimension(dim)
++        if FreeCAD.GuiUp:
++            ViewProviderLinearDimension(dim.ViewObject)
++        dim.Start = start  # 10, 13, 14, 15 are in the WCS
++        dim.End = end
++        if direction is not None:
++            dim.Direction = direction
++            dim.Dimline = p14
++            value = abs(end.sub(start).dot(direction))
++        else:
++            dim.Dimline = p16 if p16.Length > 0 else end
++            value = start.distanceToPoint(end)
++        if measured and abs(value - measured) > 1e-6 * max(1.0, abs(measured)):
++            FCC.PrintLog("DXF: a dimension of %g read as %g (units scaled)\n" % (measured, value))
++        return dim
++
+     def _apply_gui_styles(self):
+         """Attaches correct ViewProviders and styles to new Draft objects."""
+         if not FreeCAD.GuiUp:
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index c4fe0afa9..891e915ca 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -55,6 +55,7 @@
+ #include <cmath>
+ #include <iomanip>
+ #include <map>
++#include <numbers>
+ #include <sstream>
+ #include "dxf/ImpExpDxf.h"
+ #include <Base/Interpreter.h>
+@@ -67,6 +68,7 @@
+ #include <App/Link.h>
+ #include <App/DocumentObjectPy.h>
+ #include <Base/Console.h>
++#include <Base/Tools.h>
+ #include <Base/PyWrapParseTupleAndKeywords.h>
+ #include <Mod/Part/App/ImportIges.h>
+ #include <Mod/Part/App/ImportStep.h>
+@@ -826,8 +828,42 @@ private:
+ 
+     // A Draft linear dimension (Start, End, Dimline, Direction) as a DIMENSION: it was left out,
+     // so a drawing written as DXF/DWG lost its dimensions (conversion survey 2026-12)
++    static bool exportDraftAngularDimension(ImpExpDxfWrite& writer, App::DocumentObject* obj)
++    {
++        // a Draft angular dimension (Center, FirstAngle, LastAngle, Dimline) as a two-line angular
++        // DIMENSION: the rays from the centre, the arc through Dimline (survey 2026-12)
++        auto* center = dynamic_cast<App::PropertyVectorDistance*>(obj->getPropertyByName("Center"));
++        auto* first = dynamic_cast<App::PropertyFloat*>(obj->getPropertyByName("FirstAngle"));
++        auto* last = dynamic_cast<App::PropertyFloat*>(obj->getPropertyByName("LastAngle"));
++        auto* dimline = dynamic_cast<App::PropertyVectorDistance*>(obj->getPropertyByName("Dimline"));
++        if (!center || !first || !last || !dimline || obj->isDerivedFrom<Part::Feature>()) {
++            return false;
++        }
++        const Base::Vector3d c = center->getValue();
++        const double radius = std::max((dimline->getValue() - c).Length(), 1e-6);
++        const double a1 = Base::toRadians(first->getValue());
++        double a2 = Base::toRadians(last->getValue());
++        while (a2 <= a1) {
++            a2 += 2 * std::numbers::pi;
++        }
++        auto at = [&](double a) {
++            return c + Base::Vector3d(std::cos(a), std::sin(a), 0) * radius;
++        };
++        const Base::Vector3d e1 = at(a1);
++        const Base::Vector3d e2 = at(a2);
++        const Base::Vector3d mid = at((a1 + a2) / 2);
++        std::ostringstream text;
++        text << std::setprecision(12) << std::round(Base::toDegrees(a2 - a1) * 100.0) / 100.0 << "%%d";
++        std::string dimText = text.str();
++        writer.exportAngularDim(mid, mid, e1, e2, c, dimText.data());
++        return true;
++    }
++
+     static bool exportDraftDimension(ImpExpDxfWrite& writer, App::DocumentObject* obj)
+     {
++        if (exportDraftAngularDimension(writer, obj)) {
++            return true;
++        }
+         auto* start = dynamic_cast<App::PropertyVectorDistance*>(obj->getPropertyByName("Start"));
+         auto* end = dynamic_cast<App::PropertyVectorDistance*>(obj->getPropertyByName("End"));
+         auto* dimline = dynamic_cast<App::PropertyVectorDistance*>(obj->getPropertyByName("Dimline"));
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index eed7211ce..7749eb277 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -37,6 +37,10 @@
+ #include <BRepBuilderAPI_Transform.hxx>
+ #include <BRepBuilderAPI_GTransform.hxx>
+ #include <BRep_Tool.hxx>
++#include <BRepTools_WireExplorer.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
++#include <TopoDS_Face.hxx>
++#include <GeomAbs_CurveType.hxx>
+ #include <BRep_Builder.hxx>
+ #include <GCPnts_AbscissaPoint.hxx>
+ #include <GCPnts_UniformAbscissa.hxx>
+@@ -69,6 +73,7 @@
+ #include <Precision.hxx>
+ #include <gp_Vec.hxx>
+ 
++#include <array>
+ #include <fstream>
+ #include <App/Annotation.h>
+ #include <App/Application.h>
+@@ -1572,6 +1577,42 @@ void ImpExpDxfRead::OnReadDimension(
+     }
+ }
+ 
++bool ImpExpDxfRead::OnReadOtherDimension(const DimensionPoints& points, int dimensionType)
++{
++    if (shouldSkipEntity() || !m_importAnnotations) {
++        return true;
++    }
++    // a placeholder made a Draft dimension by importDXF (angular: an angular dimension; radial,
++    // diameter, ordinate: a linear dimension of the same value)
++    auto* p = static_cast<App::FeaturePython*>(document->addObject("App::FeaturePython", "Dimension"));
++    if (!p) {
++        return false;
++    }
++    p->addDynamicProperty("App::PropertyString", "DxfEntityType", "Internal", "DXF entity type");
++    static_cast<App::PropertyString*>(p->getPropertyByName("DxfEntityType"))->setValue("DIMENSION_OTHER");
++    p->addDynamicProperty("App::PropertyInteger", "DxfDimensionType", "Internal", "Dimension type flags");
++    static_cast<App::PropertyInteger*>(p->getPropertyByName("DxfDimensionType"))->setValue(dimensionType);
++    const std::pair<const char*, const Base::Vector3d*> named[] = {
++        {"P10", &points.p10},
++        {"P13", &points.p13},
++        {"P14", &points.p14},
++        {"P15", &points.p15},
++        {"P16", &points.p16},
++    };
++    for (const auto& [name, value] : named) {
++        p->addDynamicProperty("App::PropertyVector", name, "Internal", "Definition point (group code)");
++        static_cast<App::PropertyVector*>(p->getPropertyByName(name))->setValue(*value);
++    }
++    p->addDynamicProperty("App::PropertyFloat", "DxfMeasurement", "Internal", "Measurement (42)");
++    static_cast<App::PropertyFloat*>(p->getPropertyByName("DxfMeasurement"))->setValue(points.measurement);
++    p->addDynamicProperty("App::PropertyPlacement", "Placement", "Base", "Object placement");
++    Base::Placement pl;
++    pl.setRotation(Base::Rotation(OCSOrientationTransform));
++    static_cast<App::PropertyPlacement*>(p->getPropertyByName("Placement"))->setValue(pl);
++    Collector->AddObject(p, "Dimension");
++    return true;
++}
++
+ void ImpExpDxfRead::OnReadPolyline(std::list<VertexInfo>& vertices, int flags)
+ {
+     if (shouldSkipEntity()) {
+@@ -1760,6 +1801,24 @@ CDxfRead::Layer* ImpExpDxfRead::MakeLayer(const std::string& name, ColorIndex_t
+                 );
+         }
+         if (layer != nullptr && layer != Py_None) {
++            // the name the file gives the layer: a layer Line001 of the file is not a second
++            // Line numbered by FreeCAD (DwgPlan.repeated_labels put it on Line; survey 2026-12)
++            PyObject* added = PyObject_CallMethod(
++                layer,
++                "addProperty",
++                "sss",
++                "App::PropertyString",
++                "NameInFile",
++                "Layer"
++            );
++            Py_XDECREF(added);
++            PyErr_Clear();
++            PyObject* fileName = PyUnicode_FromString(name.c_str());
++            if (fileName != nullptr) {
++                PyObject_SetAttrString(layer, "NameInFile", fileName);
++                Py_DECREF(fileName);
++            }
++            PyErr_Clear();
+             // the colour of the layer, for the saved file without the GUI (see RecordColor)
+             PyObject* layerName = PyObject_GetAttrString(layer, "Name");
+             if (layerName != nullptr && PyUnicode_Check(layerName)) {
+@@ -1931,8 +1990,70 @@ void ImpExpDxfWrite::setOptions()
+     setDataDir(App::Application::getResourceDir() + "Mod/Import/DxfPlate/");
+ }
+ 
++// The corners (DXF order 1-2-4-3) of a shape made only of flat triangles and quadrilaterals with
++// straight sides in a plane parallel to XY, nothing else: the filled regions of a drawing (a DXF
++// SOLID, a Jw_cad ソリッド) read back as faces. Empty when the shape is anything else.
++static std::vector<std::array<Base::Vector3d, 4>> filledPieces(const TopoDS_Shape& shape)
++{
++    std::vector<std::array<Base::Vector3d, 4>> out;
++    if (shape.IsNull() || TopExp_Explorer(shape, TopAbs_SOLID).More()) {
++        return {};
++    }
++    TopTools_IndexedMapOfShape faceEdges;
++    for (TopExp_Explorer fx(shape, TopAbs_FACE); fx.More(); fx.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(fx.Current());
++        TopTools_IndexedMapOfShape wires, edges;
++        TopExp::MapShapes(face, TopAbs_WIRE, wires);
++        TopExp::MapShapes(face, TopAbs_EDGE, edges);
++        if (wires.Extent() != 1 || (edges.Extent() != 3 && edges.Extent() != 4)) {
++            return {};
++        }
++        std::vector<Base::Vector3d> pts;
++        for (BRepTools_WireExplorer wx(TopoDS::Wire(wires(1)), face); wx.More(); wx.Next()) {
++            BRepAdaptor_Curve c(wx.Current());
++            if (c.GetType() != GeomAbs_Line) {
++                return {};
++            }
++            gp_Pnt p = BRep_Tool::Pnt(wx.CurrentVertex());
++            pts.emplace_back(p.X(), p.Y(), p.Z());
++        }
++        if (pts.size() != static_cast<size_t>(edges.Extent())) {
++            return {};
++        }
++        for (const auto& p : pts) {
++            if (std::abs(p.z - pts[0].z) > 1e-9) {
++                return {};
++            }
++        }
++        for (int i = 1; i <= edges.Extent(); ++i) {
++            faceEdges.Add(edges(i));
++        }
++        if (pts.size() == 3) {
++            out.push_back({pts[0], pts[1], pts[2], pts[2]});
++        }
++        else {
++            out.push_back({pts[0], pts[1], pts[3], pts[2]});
++        }
++    }
++    for (TopExp_Explorer ex(shape, TopAbs_EDGE); ex.More(); ex.Next()) {
++        if (!faceEdges.Contains(ex.Current())) {
++            return {};  // lines besides the regions
++        }
++    }
++    return out;
++}
++
+ void ImpExpDxfWrite::exportShape(const TopoDS_Shape input)
+ {
++    // flat filled triangles and quadrilaterals as SOLID: they went out as their outlines and the
++    // fill was lost (survey 2026-12; DwgPlan writes them so for DWG and JWW)
++    auto pieces = filledPieces(input);
++    if (!pieces.empty()) {
++        for (const auto& corners : pieces) {
++            writeSolid(corners.data());
++        }
++        return;
++    }
+     // export Edges
+     TopExp_Explorer edges(input, TopAbs_EDGE);
+     int notWritten = 0;
+@@ -1945,6 +2066,16 @@ void ImpExpDxfWrite::exportShape(const TopoDS_Shape input)
+             continue;
+         }
+         BRepAdaptor_Curve adapt(edge);
++        if (adapt.GetType() == GeomAbs_Ellipse) {
++            // an ellipse of two equal radii (an arc of an SVG path) is a circle: a CIRCLE or an
++            // ARC, as other programs read it (a Jw_cad drawing has it as an arc; survey 2026-12)
++            const gp_Elips el = adapt.Ellipse();
++            if (std::fabs(el.MajorRadius() - el.MinorRadius()) <= 1e-9 * std::max(1.0, el.MajorRadius())) {
++                Handle(Geom_Circle) circle = new Geom_Circle(el.Position(), el.MajorRadius());
++                TopoDS_Edge circular = BRepBuilderAPI_MakeEdge(circle, adapt.FirstParameter(), adapt.LastParameter());
++                adapt.Initialize(circular);
++            }
++        }
+         if (adapt.GetType() == GeomAbs_Circle) {
+             double f = adapt.FirstParameter();
+             double l = adapt.LastParameter();
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.h b/src/Mod/Import/App/dxf/ImpExpDxf.h
+index ab081b6a5..899f56c43 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.h
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.h
+@@ -114,6 +114,7 @@ public:
+         const std::string& name,
+         double rotation
+     ) override;
++    bool OnReadOtherDimension(const DimensionPoints& points, int dimensionType) override;
+     void OnReadDimension(
+         const Base::Vector3d& start,
+         const Base::Vector3d& end,
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index 45d281b30..035f5e854 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -579,6 +579,34 @@ void CDxfWrite::writeLine(const double* start, const double* end)
+     putLine(toVector3d(start), toVector3d(end), m_ssEntity, getEntityHandle(), m_saveModelSpaceHandle);
+ }
+ 
++void CDxfWrite::writeSolid(const Base::Vector3d corners[4])
++{
++    (*m_ssEntity) << "  0" << endl;
++    (*m_ssEntity) << "SOLID" << endl;
++    (*m_ssEntity) << "  5" << endl;
++    (*m_ssEntity) << getEntityHandle() << endl;
++    if (m_version > 12) {
++        (*m_ssEntity) << "330" << endl;
++        (*m_ssEntity) << m_saveModelSpaceHandle << endl;
++        (*m_ssEntity) << "100" << endl;
++        (*m_ssEntity) << "AcDbEntity" << endl;
++    }
++    (*m_ssEntity) << "  8" << endl;
++    (*m_ssEntity) << getLayerName() << endl;
++    if (m_version > 12) {
++        (*m_ssEntity) << "100" << endl;
++        (*m_ssEntity) << "AcDbTrace" << endl;
++    }
++    for (int i = 0; i < 4; ++i) {
++        (*m_ssEntity) << " 1" << i << endl;
++        (*m_ssEntity) << corners[i].x << endl;
++        (*m_ssEntity) << " 2" << i << endl;
++        (*m_ssEntity) << corners[i].y << endl;
++        (*m_ssEntity) << " 3" << i << endl;
++        (*m_ssEntity) << corners[i].z << endl;
++    }
++}
++
+ void CDxfWrite::putLine(
+     const Base::Vector3d& start,
+     const Base::Vector3d& end,
+@@ -2551,10 +2579,15 @@ bool CDxfRead::ReadDimension()
+     Setup3DVectorAttribute(ePoint5, end);                 // WCS
+     Setup3DVectorAttribute(ePrimaryPoint, linePosition);  // WCS
+     Setup3DVectorAttribute(ePoint2, textPosition);        // OCS
++    DimensionPoints other;
++    Setup3DVectorAttribute(ePoint6, other.p15);  // WCS
++    Setup3DVectorAttribute(ePoint7, other.p16);  // OCS
++    SetupValueAttribute(eFloat3, other.measurement);
+     SetupValueAttribute(eAngleDegrees1, rotation);
+     SetupValueAttribute(eInteger1, dimensionType);
+     ProcessAllEntityAttributes();
+ 
++    const int flags = dimensionType;
+     dimensionType &= eTypeMask;  //  Remove flags
+     switch ((eDimensionType_t)dimensionType) {
+         case eLinear:
+@@ -2562,7 +2595,13 @@ bool CDxfRead::ReadDimension()
+             OnReadDimension(start, end, linePosition, dimensionType, Base::toRadians(rotation));
+             break;
+         default:
+-            UnsupportedFeature("Dimension type '{}'", dimensionType);
++            // the others were dropped (the angular and ordinate dimensions of a drawing)
++            other.p10 = linePosition;
++            other.p13 = start;
++            other.p14 = end;
++            if (!OnReadOtherDimension(other, flags)) {
++                UnsupportedFeature("Dimension type '{}'", dimensionType);
++            }
+             break;
+     }
+     return true;
+diff --git a/src/Mod/Import/App/dxf/dxf.h b/src/Mod/Import/App/dxf/dxf.h
+index 75c66a78d..4ead6b417 100644
+--- a/src/Mod/Import/App/dxf/dxf.h
++++ b/src/Mod/Import/App/dxf/dxf.h
+@@ -215,6 +215,8 @@ enum eDXFGroupCode_t
+     ePoint3 = 12,
+     ePoint4 = 13,
+     ePoint5 = 14,
++    ePoint6 = 15,
++    ePoint7 = 16,
+     eFloat1 = 40,
+     eFloat2 = 41,
+     eFloat3 = 42,
+@@ -389,6 +391,8 @@ public:
+     void addBlockName(const std::string& name, const std::string& blkRecordHandle);
+ 
+     void writeLine(const double* start, const double* end);
++    // a flat filled triangle or quadrilateral: corners in DXF order (1-2-4-3; a triangle repeats 3)
++    void writeSolid(const Base::Vector3d corners[4]);
+     void writePoint(const double*);
+     void writeArc(const double* start, const double* end, const double* center, bool dir);
+     void writeEllipse(
+@@ -1016,6 +1020,17 @@ public:
+         double /*rotation*/
+     )
+     {}
++    // the angular, radial, diameter and ordinate dimensions: their definition points by group
++    // code (10, 13, 14, 15, 16) and the measurement (42); false when they are not read
++    struct DimensionPoints
++    {
++        Base::Vector3d p10, p13, p14, p15, p16;
++        double measurement = 0;
++    };
++    virtual bool OnReadOtherDimension(const DimensionPoints& /*points*/, int /*dimensionType*/)
++    {
++        return false;
++    }
+     virtual void OnReadPolyline(std::list<VertexInfo>& /*vertices*/, int /*flags*/)
+     {}
+ 
+diff --git a/src/Mod/Unified/CliDrawingMesh.py b/src/Mod/Unified/CliDrawingMesh.py
+index 24fd510bc..1758b5140 100644
+--- a/src/Mod/Unified/CliDrawingMesh.py
++++ b/src/Mod/Unified/CliDrawingMesh.py
+@@ -210,9 +210,33 @@ def _text_height(o):
+ 
+ 
+ def _dimension(o, width):
+-    """(faces of the lines, faces of the value) of a Draft linear dimension"""
++    """(faces of the lines, faces of the value) of a Draft linear or angular dimension"""
+     import Part
+ 
++    if all(hasattr(o, p) for p in ("Center", "FirstAngle", "LastAngle", "Dimline")):
++        c, dl = V(o.Center), V(o.Dimline)
++        r = (dl - c).Length
++        a1 = math.radians(float(o.FirstAngle))
++        a2 = math.radians(float(o.LastAngle))
++        while a2 <= a1:
++            a2 += 2 * math.pi
++        if r < 1e-9:
++            return [], []
++
++        def at(a):
++            return c + V(math.cos(a), math.sin(a), 0) * r
++
++        faces = []
++        if width > 0:
++            faces += ribbon(Part.Edge(Part.Circle(c, V(0, 0, 1), r), a1, a2), width, V(0, 0, 1))
++            for e in (at(a1), at(a2)):
++                faces += ribbon(Part.LineSegment(c, e).toShape(), width, V(0, 0, 1))
++        text = ("%.2f" % math.degrees(a2 - a1)).rstrip("0").rstrip(".") + "\u00b0"
++        h = _text_height(o)
++        pl = App.Placement()
++        pl.Base = at((a1 + a2) / 2) + V(-0.3 * h * len(text), 0.5 * h, 0)
++        tf, _note = text_faces([text], pl, h)
++        return faces, tf
+     p1, p2, dl = V(o.Start), V(o.End), V(o.Dimline)
+     d = V(getattr(o, "Direction", V(0, 0, 0)))
+     if d.Length < 1e-9:
+@@ -242,7 +266,9 @@ def _dimension(o, width):
+ 
+ 
+ def is_dimension(o):
+-    return all(hasattr(o, p) for p in ("Start", "End", "Dimline")) and not o.isDerivedFrom("Part::Feature")
++    return ((all(hasattr(o, p) for p in ("Start", "End", "Dimline"))
++             or all(hasattr(o, p) for p in ("Center", "FirstAngle", "LastAngle", "Dimline")))
++            and not o.isDerivedFrom("Part::Feature"))  # fmt: skip
+ 
+ 
+ def is_text(o):
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 3097f654c..87c76aa7d 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -171,7 +171,8 @@ def _annotation(o):
+     if o.isDerivedFrom("Part::Feature"):
+         return False
+     # a Draft text, or a Draft linear dimension (the DXF writer writes it as a DIMENSION)
+-    return hasattr(o, "Text") or all(hasattr(o, p) for p in ("Start", "End", "Dimline"))
++    return (hasattr(o, "Text") or all(hasattr(o, p) for p in ("Start", "End", "Dimline"))
++            or all(hasattr(o, p) for p in ("Center", "FirstAngle", "LastAngle", "Dimline")))  # fmt: skip
+ 
+ 
+ def top_level(doc, texts=False):
+@@ -534,6 +535,7 @@ def _elements_as_solids(doc, objs, path):
+     """The elements in objs (the contents of the building's groups), each a temporary Part feature
+     of its shape with the faces sewn into a solid where they close (kept in _temporary)"""
+     out, made = [], 0
++    known = {o.Name: cols for o, cols in colors(doc)}
+     for o in _leaves(objs):
+         shape = _shape(o)
+         if shape.Solids or not shape.Faces:
+@@ -547,6 +549,10 @@ def _elements_as_solids(doc, objs, path):
+         feat.Label = o.Label
+         feat.Shape = joined
+         _temporary.append(feat.Name)
++        cols = known.get(o.Name)
++        if cols:
++            # one colour for the solid (its faces are not the element's faces any more)
++            _imported_colors[(doc.Name, feat.Name)] = [tuple(cols[0][:3]) + (1.0,)]
+         out.append(feat)
+         made += 1
+     if made:
+@@ -701,6 +707,10 @@ def prepare(path):
+         # written without geometry, to DXF without entities; survey 2026-12); the plan of a DWG
+         # or JWW drew a mesh as its outline only (the edges of its faces were in the DXF)
+         selected = _meshes_as_shapes(doc, selected, path, notice=False)
++        if from_ifc():
++            # the elements of faces as solids: a 3DSOLID, the three views of a JWW (a faceted
++            # element was drawn as the lines of its triangles; survey 2026-12)
++            selected = _elements_as_solids(doc, selected, path)
+     if kind(path) == "brep" and from_drawing() and App.ConfigGet("ExportWith2d") != "1":
+         selected, left = solids_only(selected)
+         if left:
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index f76722602..66f568f30 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -220,7 +220,7 @@ def _bbox_without_gui(obj):
+         p = getattr(obj, name, None)
+         if p is not None and hasattr(p, "Base"):
+             b.add(p.Base)
+-    for name in ("Start", "End", "Dimline", "Position"):
++    for name in ("Start", "End", "Dimline", "Position", "Center"):
+         v = getattr(obj, name, None)
+         if isinstance(v, App.Vector):
+             b.add(v)
+@@ -294,6 +294,8 @@ def _dimension_parts(doc, o):
+     import Part
+ 
+     V = App.Vector
++    if all(hasattr(o, p) for p in ("Center", "FirstAngle", "LastAngle", "Dimline")):
++        return _angular_dimension_parts(doc, o)
+     if not all(hasattr(o, p) for p in ("Start", "End", "Dimline")):
+         return []
+     p1, p2, dl = V(o.Start), V(o.End), V(o.Dimline)
+@@ -309,8 +311,10 @@ def _dimension_parts(doc, o):
+         return []
+     n = V(-d.y, d.x, 0)
+     t = (d + n) * (1.5 / (d + n).Length)  # a tick, 45 degrees, as Draft's default
+-    edges = [Part.makeLine(p1, a), Part.makeLine(a, b), Part.makeLine(p2, b),
+-             Part.makeLine(a - t, a + t), Part.makeLine(b - t, b + t)]  # fmt: skip
++    # an extension line of no length (the dimension line through the measured point, as a radius
++    # read from DXF has it) is left out: a line through identical points fails the SVG writer
++    edges = [Part.makeLine(s, e) for s, e in ((p1, a), (a, b), (p2, b), (a - t, a + t), (b - t, b + t))
++             if (e - s).Length > 1e-9]  # fmt: skip
+     lines = doc.addObject("Part::Feature", "DimLines")
+     lines.Shape = Part.Compound(edges)
+     lines.Label = o.Label
+@@ -334,6 +338,37 @@ def _dimension_parts(doc, o):
+     return [lines, note]
+ 
+ 
++def _angular_dimension_parts(doc, o):
++    """A Draft angular dimension without the GUI: its arc through Dimline, the two rays from the
++    centre to the arc, and a text of the angle at the middle of the arc (survey 2026-12)"""
++    import Part
++
++    V = App.Vector
++    c, dl = V(o.Center), V(o.Dimline)
++    r = (dl - c).Length
++    a1 = math.radians(float(o.FirstAngle))
++    a2 = math.radians(float(o.LastAngle))
++    while a2 <= a1:
++        a2 += 2 * math.pi
++    if r < 1e-9:
++        return []
++
++    def at(a):
++        return c + V(math.cos(a), math.sin(a), 0) * r
++
++    arc = Part.Edge(Part.Circle(c, V(0, 0, 1), r), a1, a2)
++    lines = doc.addObject("Part::Feature", "DimLines")
++    lines.Shape = Part.Compound([arc, Part.makeLine(c, at(a1)), Part.makeLine(c, at(a2))])
++    lines.Label = o.Label
++    text = ("%.2f" % math.degrees(a2 - a1)).rstrip("0").rstrip(".") + "\u00b0"
++    mid = (a1 + a2) / 2
++    width = len(text) * 3.0
++    note = doc.addObject("App::Annotation", "DimText")
++    note.LabelText = [text]
++    note.Position = at(mid) + V(math.cos(mid), math.sin(mid), 0) * 1.0 - V(width / 2, 0, 0)
++    return [lines, note]
++
++
+ # ---------------------------------------------------------------------------------------- PDF
+ def write_pdf(doc, path):
+     pages = [o for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawPage")]
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index f27e790c6..0f6c1815e 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -688,6 +688,8 @@ def repeated_labels(doc):
+     labels = {o.Label for o in holders}
+     out = {}
+     for o in holders:
++        if getattr(o, "NameInFile", None) == o.Label:
++            continue  # the name the file gives it (a layer Line001 of a DXF next to Line)
+         m = re.fullmatch(r"(.*\D)\d{3}", o.Label)  # FreeCAD adds 001, 002 ...; 棚2024 is the user's
+         if m and m.group(1) in labels:
+             out[o.Label] = m.group(1)
+@@ -774,6 +776,17 @@ class DxfOut:
+         self._extent(allp[:, 0], allp[:, 1])
+         return len(loops)
+ 
++    def add_solids(self, layer, color, corners):
++        """SOLID entities: filled triangles and quadrilaterals, corners [(x, y)] * 4 in the DXF
++        order (1, 2, 4, 3: the fourth is the third again for a triangle)"""
++        if not corners:
++            return 0
++        self.use_layer(layer, color)
++        self.chunks.append(("SOLID", layer, color, corners))
++        self.counts[layer] += len(corners)
++        self._extent([p[0] for c in corners for p in c], [p[1] for c in corners for p in c])
++        return len(corners)
++
+     def add_points(self, layer, color, xyz, colors=None):
+         if len(xyz) == 0:
+             return 0
+@@ -1044,6 +1057,11 @@ def _write_entities(out, put, entity_head):
+                 entity_head("LWPOLYLINE", layer, col)
+                 put("100\nAcDbPolyline\n 90\n%d\n 70\n1\n" % len(lp))
+                 put("".join(" 10\n%s\n 20\n%s\n" % (_fmt(x), _fmt(y)) for x, y in lp.tolist()))
++        elif kind == "SOLID":
++            for c in data:
++                entity_head("SOLID", layer, col)
++                put("100\nAcDbTrace\n" + "".join(" 1%d\n%s\n 2%d\n%s\n 3%d\n0\n" % (k, _fmt(x), k, _fmt(y), k)
++                                                 for k, (x, y) in enumerate(c)))  # fmt: skip
+         elif kind == "POINT":
+             xyz, colors = data
+             for k, (x, y, z) in enumerate(xyz.tolist()):
+@@ -1255,9 +1273,17 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+                         report["notes"].append("%s: only its frame is written (%s)" % (o.Label, why))
+             elif (o.isDerivedFrom("Part::Feature") or o.isDerivedFrom("App::Link") or hasattr(o, "Text")
+                   or o.isDerivedFrom("App::Annotation")
+-                  or all(hasattr(o, p) for p in ("Start", "End", "Dimline"))):  # fmt: skip
++                  or all(hasattr(o, p) for p in ("Start", "End", "Dimline"))
++                  or all(hasattr(o, p) for p in ("Center", "FirstAngle", "LastAngle", "Dimline"))):  # fmt: skip
+                 # App::Annotation: the texts of the SVG importer (the DXF writer writes them);
+                 # a Draft linear dimension: a DIMENSION (it was left out: survey 2026-12)
++                corners = filled_pieces(getattr(o, "Shape", None)) if o.isDerivedFrom("Part::Feature") else None
++                if corners:
++                    # flat filled triangles and quadrilaterals (the ソリッド of a Jw_cad drawing):
++                    # SOLID entities; their outlines were written and the fill lost (survey 2026-12)
++                    out.add_solids(layer, colors.aci(o), corners)
++                    written("filled regions")
++                    continue
+                 rest.append(o)
+                 shape = getattr(o, "Shape", None)
+                 faces = bool(shape is not None and not shape.isNull() and shape.Faces)
+@@ -1288,6 +1314,14 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+             solids = importDXF.acis_solids(rest)
+         except ImportError:
+             solids = None
++    else:
++        shapes = [o.Shape for o in rest if o.isDerivedFrom("Part::Feature") and not o.Shape.isNull()]
++        n = sum(len(sh.Solids) for sh in shapes)
++        if n:
++            edges = sum(len(so.Edges) for sh in shapes for so in sh.Solids)
++            App.Console.PrintMessage(
++                "%s: %d 3D solid%s drawn by %s %d edges (a Jw_cad drawing has no 3D solids)\n"
++                % (os.path.basename(str(dwg_path)), n, "" if n == 1 else "s", "its" if n == 1 else "their", edges))  # fmt: skip
+     Import.writeDXFObject(rest, dxf_path, 14, False, "User parameter:BaseApp/Preferences/Mod/Draft", None, solids)
+     layers, by_obj = merge_dxf(dxf_path, out, remap)
+     report["layers"] = layers
+@@ -1300,10 +1334,39 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+     return report
+ 
+ 
++def filled_pieces(shape):
++    """The corners (DXF order) of a shape made only of flat triangles and quadrilaterals with
++    straight sides in a plane parallel to XY, or None"""
++    if shape is None or shape.isNull() or not shape.Faces or shape.Solids:
++        return None
++    face_edges = set()
++    out = []
++    for f in shape.Faces:
++        if len(f.Wires) != 1 or len(f.Edges) not in (3, 4):
++            return None
++        if any(e.Curve.TypeId != "Part::GeomLine" for e in f.Edges):
++            return None
++        pts = [v.Point for v in f.OuterWire.OrderedVertexes]
++        if len(pts) not in (3, 4) or any(abs(p.z - pts[0].z) > 1e-9 for p in pts):
++            return None
++        for e in f.Edges:
++            face_edges.add(e.hashCode())
++        if len(pts) == 3:
++            pts = pts + [pts[2]]
++        else:
++            pts = [pts[0], pts[1], pts[3], pts[2]]
++        out.append([(p.x, p.y) for p in pts])
++    if any(e.hashCode() not in face_edges for e in shape.Edges):
++        return None  # lines besides the regions
++    return out
++
++
+ def _kind(o):
+     if o.isDerivedFrom("App::Link"):
+         return "links"
+-    if all(hasattr(o, p) for p in ("Start", "End", "Dimline")) and not o.isDerivedFrom("Part::Feature"):
++    if (all(hasattr(o, p) for p in ("Start", "End", "Dimline"))
++            or all(hasattr(o, p) for p in ("Center", "FirstAngle", "LastAngle", "Dimline"))) \
++            and not o.isDerivedFrom("Part::Feature"):  # fmt: skip
+         return "dimensions"
+     if (hasattr(o, "Text") and not o.isDerivedFrom("Part::Feature")) or o.isDerivedFrom("App::Annotation"):
+         return "texts"
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index f1ecf414c..8634a16f8 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1516,3 +1516,92 @@ class CLocaleTest(unittest.TestCase):
+             self.assertTrue(os.path.isfile(path))
+         finally:
+             shutil.rmtree(folder, ignore_errors=True)
++
++
++class DxfDimensionsAndFillsTest(unittest.TestCase):
++    """Dimensions other than linear ones (angular, radius, ordinate) were not read from DXF, a
++    flat filled triangle or quadrilateral (SOLID) came out as its outline, a circle read from SVG
++    went out as an ELLIPSE, and the lines of a text were joined by ";" in IFC (survey 2026-12)"""
++
++    ENTITIES = (
++        # an angular dimension of two lines: (0,0)-(10,0) and (0,0)-(10,10), its arc at (8,3)
++        "0\nDIMENSION\n8\n0\n70\n2\n10\n10\n20\n10\n30\n0\n13\n0\n23\n0\n33\n0\n14\n10\n24\n0\n34\n0\n"
++        "15\n0\n25\n0\n35\n0\n16\n8\n26\n3\n36\n0\n42\n0.785398163\n"
++        # a radius dimension: centre (0,0), a point of the curve (3,4)
++        "0\nDIMENSION\n8\n0\n70\n4\n10\n0\n20\n0\n30\n0\n15\n3\n25\n4\n35\n0\n42\n5\n"
++        # an ordinate dimension of X: the point (5,7), its leader to (5,20)
++        "0\nDIMENSION\n8\n0\n70\n70\n10\n0\n20\n0\n30\n0\n13\n5\n23\n7\n33\n0\n14\n5\n24\n20\n34\n0\n42\n5\n"
++        # a filled triangle
++        "0\nSOLID\n8\n0\n10\n30\n20\n0\n30\n0\n11\n40\n21\n0\n31\n0\n12\n30\n22\n10\n32\n0\n13\n30\n23\n10\n33\n0\n"
++    )
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.src = os.path.join(self.tmp, "in.dxf")
++        with open(self.src, "w", encoding="utf-8") as f:
++            f.write("0\nSECTION\n2\nENTITIES\n%s0\nENDSEC\n0\nEOF\n" % self.ENTITIES)
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp)
++
++    def test_dimensions_read(self):
++        out = os.path.join(self.tmp, "o.FCStd")
++        code, log = convert(self.src, out)
++        self.assertEqual(code, 0, log)
++        doc = App.openDocument(out)
++        try:
++            angular = [o for o in doc.Objects if hasattr(o, "FirstAngle")]
++            self.assertEqual(len(angular), 1, log)
++            self.assertAlmostEqual(float(angular[0].Angle), 45.0, places=3)  # also without the GUI
++            self.assertAlmostEqual((V(angular[0].Center) - V(0, 0, 0)).Length, 0.0, places=6)
++            lengths = sorted(round(float(o.Distance), 6) for o in doc.Objects if hasattr(o, "Start"))
++            self.assertEqual(lengths, [5.0, 5.0], log)  # the radius and the ordinate
++        finally:
++            App.closeDocument(doc.Name)
++
++    def test_through_dxf_and_svg(self):
++        out = os.path.join(self.tmp, "o.dxf")
++        code, log = convert(self.src, out)
++        self.assertEqual(code, 0, log)
++        pairs = dxf_entities(out)
++        kinds = [v for c, v in pairs if c == "0"]
++        self.assertIn("SOLID", kinds, log)
++        self.assertEqual(kinds.count("DIMENSION"), 3, log)
++        types = [int(v) & 7 for c, v in pairs if c == "70" and int(v) & 7 == 2]
++        self.assertEqual(len(types), 1, log)  # the angular one, as two lines
++        svg = os.path.join(self.tmp, "o.svg")
++        code, log = convert(self.src, svg)
++        self.assertEqual(code, 0, log)
++        with open(svg, encoding="utf-8") as f:
++            self.assertIn("45°", f.read())
++
++    def test_circle_of_svg_as_circle(self):
++        src = os.path.join(self.tmp, "c.svg")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">'
++                    '<circle cx="50" cy="50" r="20" fill="none" stroke="black"/></svg>')  # fmt: skip
++        out = os.path.join(self.tmp, "c.dxf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        kinds = [v for c, v in dxf_entities(out) if c == "0"]
++        self.assertNotIn("ELLIPSE", kinds, log)
++        self.assertTrue("CIRCLE" in kinds or "ARC" in kinds, kinds)
++
++    def test_text_lines_in_ifc(self):
++        import Draft
++
++        doc = App.newDocument("CliExportIfcLines")
++        try:
++            Draft.make_text(["first line", "second line"], V(0, 0, 0))
++            doc.recompute()
++            src = os.path.join(self.tmp, "t.FCStd")
++            doc.saveAs(src)
++        finally:
++            App.closeDocument(doc.Name)
++        out = os.path.join(self.tmp, "t.ifc")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, encoding="utf-8") as f:
++            literals = [x for x in f.read().splitlines() if "IFCTEXTLITERAL" in x]
++        self.assertTrue(any("'first line'" in x for x in literals), literals)
++        self.assertTrue(any("'second line'" in x for x in literals), literals)
+-- 
+2.43.0
+
