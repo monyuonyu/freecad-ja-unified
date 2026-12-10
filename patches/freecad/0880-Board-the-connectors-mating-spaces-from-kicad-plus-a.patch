@@ -1,0 +1,110 @@
+From c3f78634814a94f9b59a026c99eccda1546322d8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 08:32:12 +0900
+Subject: [PATCH 880/881] Board: the connectors' mating spaces from kicad-plus
+ as spaces to keep free
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/BoardMech.py     | 31 +++++++++++++++++++++++++++++++
+ src/Mod/Unified/TestBoardMech.py | 24 ++++++++++++++++++++++++
+ src/Mod/Unified/board.md         |  6 ++++++
+ 3 files changed, 61 insertions(+)
+
+diff --git a/src/Mod/Unified/BoardMech.py b/src/Mod/Unified/BoardMech.py
+index b0de60651..d666edad7 100644
+--- a/src/Mod/Unified/BoardMech.py
++++ b/src/Mod/Unified/BoardMech.py
+@@ -293,6 +293,37 @@ def add_board(doc, source, placement=None, base_dir=None, step=True, label=None)
+             _prop(o, "App::PropertyString", "HeightSource", comp.get("height_source") or "",
+                   "Where the height came from (the Height field or the 3D model)")
+             group.addObject(o)
++    # the room to plug each connector and bend its cable (kicad-plus mech export, approximate): spaces
++    # to keep free, checked against the enclosure, not parts (trial report 2026-12)
++    spaces = None
++    for comp in data.get("connectors") or []:
++        m = comp.get("mating_space")
++        if not m:
++            continue
++        shape = component_box({"bbox": m.get("bbox"), "z": m.get("z")}, t)
++        if shape is None:
++            continue
++        if spaces is None:
++            spaces = doc.addObject("App::DocumentObjectGroup", "BoardMating")
++            spaces.Label = "確保する空間（差し込み）"
++            board.addObject(spaces)
++            DesignCheck.mark_reserved_space(spaces)
++        o = doc.addObject("Part::Feature", "BoardMatingSpace")
++        o.Label = "%s 差し込み空間" % (comp.get("ref") or "?")
++        o.Shape = shape
++        _prop(o, "App::PropertyString", "Reference", comp.get("ref") or "", "Reference of the connector")
++        _prop(o, "App::PropertyString", "MatingFamily", m.get("family") or "", "The connector family of the table")
++        _prop(o, "App::PropertyString", "MatingDirection", m.get("direction") or "", "The way the plug comes out")
++        _prop(o, "App::PropertyString", "MatingSource", m.get("source") or "",
++              "Where the plug's length and the cable's bend came from (approximate)")
++        try:
++            vo = o.ViewObject
++            if vo is not None:
++                vo.ShapeColor = (0.55, 0.75, 1.0)
++                vo.Transparency = 70
++        except Exception:
++            pass
++        spaces.addObject(o)
+     unknown = [r for r in data.get("unknown_height") or [] if r not in skipped]
+     _prop(board, "App::PropertyStringList", "BoardMechSkipped", skipped + unknown,
+           "Parts of the board without a box: their height is not known")
+diff --git a/src/Mod/Unified/TestBoardMech.py b/src/Mod/Unified/TestBoardMech.py
+index 02f026e31..967e5be99 100644
+--- a/src/Mod/Unified/TestBoardMech.py
++++ b/src/Mod/Unified/TestBoardMech.py
+@@ -112,6 +112,30 @@ class ReadTest(unittest.TestCase):
+         # the pieces of the board are one item: no overlaps among them (J1 over the edge, C1 on it)
+         self.assertEqual(DesignCheck.interference_report(self.doc)["count"], 0)
+ 
++    def test_mating_space_is_a_space_to_keep_free(self):
++        # J1's plug and its cable (kicad-plus mech export, mating_space): a space to keep free, in
++        # front of the connector; a wall in it is an interference, it is no part (not floating)
++        data = board_data()
++        data["connectors"][0]["mating_space"] = {
++            "family": "USB-C", "direction": "-x", "length": 20.0, "bend": 10.0,
++            "bbox": [-31.2, 20.5, -1.2, 29.5], "z": [1.6, 4.9], "source": "table", "reference": None,
++            "confirmed": False, "approximate": True}  # fmt: skip
++        board = BoardMech.add_board(self.doc, write(self.tmp, data))
++        spaces = [o for o in board.OutListRecursive if o.Name.startswith("BoardMatingSpace")]
++        self.assertEqual([o.Label for o in spaces], ["J1 差し込み空間"])
++        self.assertTrue(DesignCheck.is_reserved_space(spaces[0]))
++        bb = spaces[0].Shape.BoundBox
++        self.assertEqual(tuple(round(v, 6) for v in (bb.XMin, bb.XMax, bb.ZMin, bb.ZMax)), (-31.2, -1.2, 1.6, 4.9))
++        wall = self.doc.addObject("Part::Feature", "Wall")
++        wall.Shape = Part.makeBox(3, 60, 30, V(-15, 0, -10))
++        wall.Label = "Wall"
++        self.doc.recompute()
++        found = DesignCheck.run(self.doc)
++        hits = [i for i in found if i.rule == "interference"]
++        self.assertEqual(len(hits), 1, [i.message for i in found])
++        self.assertIn("J1 差し込み空間", hits[0].message)
++        self.assertNotIn("BoardMatingSpace", [n for i in found if i.rule == "contact_floating" for n in i.objects])
++
+     def test_rect_form_and_placement(self):
+         data = {"units": "mm", "outline": {"rect": {"x": 0, "y": 0, "width": 80, "height": 50, "corner_radius": 3}},
+                 "holes": [{"x": 4, "y": 4, "diameter": 3.2}]}  # fmt: skip
+diff --git a/src/Mod/Unified/board.md b/src/Mod/Unified/board.md
+index 1d74e46fe..e4a14b72b 100644
+--- a/src/Mod/Unified/board.md
++++ b/src/Mod/Unified/board.md
+@@ -10,6 +10,12 @@ kicad-plus の `mech export` が書く基板の機構データ（`board.mech.jso
+ - 板: 外形を厚さ（既定 1.6 mm）で押し出し、取付穴・長穴・切り欠きを抜いた形。部品のピンの穴は抜きません
+ - 部品の箱: 背の高い部品（`背の高い部品`）とコネクタ（`コネクタ`）を外形の箱で。ラベルは部品番号（C1、J1）なので、
+   重なりは「C1 ⟷ Lid」のように出ます。高さの分からない部品は箱を作らず、名前を出します
++- コネクタの**差し込み空間**（JSON の `connectors[].mating_space`。kicad-plus が系列の表か欄 `MatingSpace` から出す、
++  プラグと電線の曲げ代の目安）: グループ `確保する空間（差し込み）` に半透明の青い箱で。**確保する空間**
++  （[設計の検査](design-check.md)の `ReservedSpace`）なので、箱の壁や蓋が入れば「X が確保する空間 J1 差し込み空間 に入っている」と出て、
++  部品表・重さ・書き出しには入りません
++- 高さは kicad-plus 側で、欄 Height が無ければ 3D モデル（STEP、.wrl なら同じ名前の STEP か VRML の座標）から読みます。
++  部品の `HeightSource` に出どころが入ります
+ - 同じ原点で書いた STEP（JSON の `step.file`、JSON と同じフォルダ）があれば、見るためだけに隠して入れます（画面だけ）
+ 
+ 座標は JSON のまま（mm、y が上、基板の裏面が z = 0、表面が厚さ）。基板は設計の検査では「ひとつの物」なので、
+-- 
+2.43.0
+
