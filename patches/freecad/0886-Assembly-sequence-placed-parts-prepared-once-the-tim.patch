@@ -1,0 +1,268 @@
+From b408387e197740fb707a3290c4f989d4c7d0a7b6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 13:28:36 +0900
+Subject: [PATCH 886/886] Assembly sequence: placed parts prepared once, the
+ time left said
+
+A board's STEP of thousands of solids had its boxes made again at each
+test and was measured whole (10 steps in 21 minutes). The placed parts'
+solids and boxes are now made once a run and only the solids near the
+path measured; flat faces looking back sweep no prism. A test model of
+a board and plates: 43-84 s -> 9-13 s, the same report. The progress
+line says the time so far and a guess of what is left.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AssemblySequence.py     | 96 ++++++++++++++++++++-----
+ src/Mod/Unified/DesignCheck.py          | 13 ++--
+ src/Mod/Unified/TestAssemblySequence.py |  6 ++
+ src/Mod/Unified/assembly-sequence.md    |  6 ++
+ 4 files changed, 99 insertions(+), 22 deletions(-)
+
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 68da6d3f1..22b05ad76 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -449,7 +449,7 @@ def motion_path(shape, segments, obstacles, opt=None, alternates=None):
+         for i, f, t in poses:
+             pl = motion_pose(segments, i, f, start)
+             box = App.BoundBox(moving.BoundBox).transformed(pl.toMatrix())
+-            if not box.intersect(ob.BoundBox):
++            if not box.intersect(_box(ob)):
+                 prev = (i, f, t)
+                 continue
+             vol = _overlap(_moved(moving, pl), ob)
+@@ -603,10 +603,39 @@ def build_steps(doc, spec):
+ 
+ 
+ # ------------------------------------------------------------------ geometry
++# the placed parts prepared once for a run (their solids and the boxes of these): a board's STEP of
++# thousands of solids had its boxes made again at each test, steps of 21 minutes (trial report 2026-12)
++_PREP = {}
++
++
++def _prep(shape):
++    """The shape's solids and their boxes, once per run (kept with the shape: its id stays its own)"""
++    got = _PREP.get(id(shape))
++    if got is None or got.shape is not shape:
++        got = _PREP[id(shape)] = _design_check()._Prepared(shape)
++    return got
++
++
++def _box(shape):
++    got = _PREP.get(id(shape))
++    return got.BoundBox if got is not None and got.shape is shape else shape.BoundBox
++
++
+ def _overlap(a, b):
+-    """Volume of the overlap of two shapes (mm³), None when it cannot be computed"""
+-    if not a.BoundBox.intersect(b.BoundBox):
++    """Volume of the overlap of two shapes (mm³), None when it cannot be computed. b is a placed
++    part: only its solids whose boxes meet a's are measured"""
++    ab = a.BoundBox
++    pb = _prep(b)
++    if not ab.intersect(pb.BoundBox):
+         return 0.0
++    if len(pb.solids) > 1:
++        near = [x for x, bx in zip(pb.solids, pb.boxes) if ab.intersect(bx)]
++        if not near:
++            return 0.0
++        if len(near) < len(pb.solids):
++            import Part
++
++            b = near[0] if len(near) == 1 else Part.makeCompound(near)
+     v, _center = _design_check()._common_volume(a, b)
+     return v
+ 
+@@ -623,6 +652,14 @@ def _prisms(shape, v, length):
+     out = []
+     vec = v * length
+     for f in shape.Faces:
++        # a flat face looking back or along the path sweeps only where the shape or the faces in
++        # front have been (half the faces of a part need no prism)
++        if f.Surface.TypeId == "Part::GeomPlane":
++            try:
++                if f.normalAt(*_mid_uv(f)).dot(v) <= 1e-9:
++                    continue
++            except Exception:
++                pass
+         try:
+             p = f.extrude(vec)
+             if p.isNull() or abs(p.Volume) < 1e-6:
+@@ -633,6 +670,11 @@ def _prisms(shape, v, length):
+     return out
+ 
+ 
++def _mid_uv(face):
++    u0, u1, v0, v1 = face.ParameterRange
++    return 0.5 * (u0 + u1), 0.5 * (v0 + v1)
++
++
+ def _first_contact(shape, v, length, obstacle, opt, fine=False):
+     """The travel (mm from the start) at which shape, moving along v, first overlaps obstacle, or
+     None when stepping along the path does not find it (thinner than the step, also when tried
+@@ -641,7 +683,7 @@ def _first_contact(shape, v, length, obstacle, opt, fine=False):
+     n = max(1, int(math.ceil(length / step)))
+     n = min(n, MAX_SAMPLES * (8 if fine else 1))
+     h = length / n
+-    ob = obstacle.BoundBox
++    ob = _box(obstacle)
+     sb = shape.BoundBox
+     prev = None
+     thr = opt["overlap_mm3"]
+@@ -689,7 +731,7 @@ def sweep_path(shape, v, length, obstacles, opt=None, alternates=None):
+         moving = (alternates or {}).get(name, shape)
+         if moving is None or moving.isNull():
+             continue
+-        if not _boxes_meet(swept, ob.BoundBox, opt["resolution"]):
++        if not _boxes_meet(swept, _box(ob), opt["resolution"]):
+             continue
+         key = id(moving)
+         if key not in prisms:
+@@ -705,7 +747,7 @@ def sweep_path(shape, v, length, obstacles, opt=None, alternates=None):
+                 if p is None:
+                     failed = True
+                     continue
+-                if not pb.intersect(ob.BoundBox):
++                if not pb.intersect(_box(ob)):
+                     continue
+                 vp = _overlap(p, ob)
+                 if vp is None:
+@@ -733,7 +775,7 @@ def nearest(shape, others, tol=TOLERANCE):
+     within the tolerance, a part inside another touching it)"""
+     import DesignCheck
+ 
+-    return DesignCheck.nearest_contact(shape, others, tol)
++    return DesignCheck.nearest_contact(shape, others, tol, prepared=_prep)
+ 
+ 
+ def _head_only(screw_shape, start, axis, length, d):
+@@ -1007,6 +1049,22 @@ def service_check(doc, text, shapes=None, opt=None):
+     return out
+ 
+ 
++def _clock(seconds):
++    m, s = divmod(int(round(seconds)), 60)
++    return "%d:%02d" % (m, s)
++
++
++def _step_line(st, total, elapsed):
++    """'手順 12/290 Name（経過 1:20、あと約 30:00）': the time left from the steps done so far (a
++    rough guess: later steps meet more placed parts)"""
++    done = st.index - 1
++    text = "手順 %d/%d %s" % (st.index, total, st.name)
++    if done >= 1 and elapsed >= 5:
++        left = elapsed / done * (total - done)
++        return text + "（経過 %s、あと約 %s）" % (_clock(elapsed), _clock(left))
++    return text + ("（経過 %s）" % _clock(elapsed) if elapsed >= 5 else "")
++
++
+ def check(doc=None, spec=None, service=(), progress=None, **opt):
+     """Check a sequence (load_sequence / tree_sequence; None: the tree's order) on doc.
+     service: specs "Part:+X:140". Returns a Result (.report the dict of the JSON)."""
+@@ -1022,16 +1080,20 @@ def check(doc=None, spec=None, service=(), progress=None, **opt):
+     steps, shapes, rest = build_steps(doc, spec)
+     placed = []
+     results = []
+-    for st in steps:
+-        if progress:
+-            progress("手順 %d/%d %s" % (st.index, len(steps), st.name))
+-        results.append(check_step(st, placed, opt, doc))
+-        placed += [(o.Name, s) for o, s in zip(st.objs, st.shapes)]
+-    services = []
+-    for text in list(spec.get("service") or []) + list(service or []):
+-        if progress:
+-            progress("取り出し %s" % text)
+-        services.append(service_check(doc, text, shapes, opt))
++    _PREP.clear()
++    try:
++        for st in steps:
++            if progress:
++                progress(_step_line(st, len(steps), time.monotonic() - t0))
++            results.append(check_step(st, placed, opt, doc))
++            placed += [(o.Name, s) for o, s in zip(st.objs, st.shapes)]
++        services = []
++        for text in list(spec.get("service") or []) + list(service or []):
++            if progress:
++                progress("取り出し %s" % text)
++            services.append(service_check(doc, text, shapes, opt))
++    finally:
++        _PREP.clear()
+     counts = {ERROR: 0, WARNING: 0, INFO: 0}
+     for r in results:
+         for i in r["issues"]:
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index b6d569411..22d16daad 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1674,18 +1674,21 @@ def _gap(a, b, best=float("inf")):
+     return found
+ 
+ 
+-def nearest_contact(shape, others, tol=CONTACT_TOLERANCE):
++def nearest_contact(shape, others, tol=CONTACT_TOLERANCE, prepared=None):
+     """(name, gap) of the part nearest to `shape` among others [(name, shape)], as the contact
+     check measures it: the boxes first (those farther than the best gap found not measured),
+     touching when faces come within tol or one is inside the other (gap 0), else the shortest
+-    distance. (None, inf) when there are none. Shared with AssemblySequence's support check"""
++    distance. (None, inf) when there are none. Shared with AssemblySequence's support check.
++    prepared: a function giving the _Prepared of a shape of others (made once for many calls)"""
+     me = _Prepared(shape)
++    prepared = prepared or _Prepared
+     best = (None, float("inf"))
+-    for name, s in sorted(others, key=lambda item: _box_gap(shape.BoundBox, item[1].BoundBox)):
+-        low = _box_gap(shape.BoundBox, s.BoundBox)
++    near = sorted(((_box_gap(me.BoundBox, prepared(s).BoundBox), name, s) for name, s in others),
++                  key=lambda item: item[0])  # fmt: skip
++    for low, name, s in near:
+         if low >= best[1]:
+             break
+-        other = _Prepared(s)
++        other = prepared(s)
+         if low <= tol and _in_contact(me, other, tol):
+             d = min(_gap(me, other, tol)[0], tol) if not _inside(me, other, tol) else 0.0
+         else:
+diff --git a/src/Mod/Unified/TestAssemblySequence.py b/src/Mod/Unified/TestAssemblySequence.py
+index ae30a8ac9..236da485e 100644
+--- a/src/Mod/Unified/TestAssemblySequence.py
++++ b/src/Mod/Unified/TestAssemblySequence.py
+@@ -70,6 +70,12 @@ class TestAssemblySequence(unittest.TestCase):
+     def codes(self, step):
+         return [i["code"] for i in step["issues"]]
+ 
++    def test_progress_line_says_the_time_left(self):
++        st = AS.Step.__new__(AS.Step)
++        st.index, st.name = 11, "Lid"
++        self.assertEqual(AS._step_line(st, 290, 2.0), "手順 11/290 Lid")
++        self.assertEqual(AS._step_line(st, 290, 80.0), "手順 11/290 Lid（経過 1:20、あと約 37:20）")
++
+     def test_clear_path(self):
+         model(self.doc)
+         spec = {"steps": ["BasePlate", {"part": "Bracket", "direction": "-Z"},
+diff --git a/src/Mod/Unified/assembly-sequence.md b/src/Mod/Unified/assembly-sequence.md
+index 5f3304bec..28a608ee2 100644
+--- a/src/Mod/Unified/assembly-sequence.md
++++ b/src/Mod/Unified/assembly-sequence.md
+@@ -112,6 +112,8 @@ freecadcmd-plus model.FCStd --service "Battery:+X:140"        手順は調べず
+ ## 出力
+ 
+ - 標準出力: 手順ごとの要約（`--json` で JSON）。エラーがあれば終了コード 1（浮きは警告）
++- 標準エラー: 進み具合「進行: 手順 12/290 名前（経過 1:20、あと約 30:00）」（`--quiet` で出さない）。
++  残りは済んだ手順の平均からの目安で、後の手順ほど置いた部品が多いので、実際は少し長くなります
+ - `-o report.json`: `steps`（`path.hits`・`path.first_hit`・`tool`・`support`・`final_overlaps`・`issues`）、
+   `service`、`not_in_sequence`（順序に無い部品）、`summary`、`outputs`
+ - `--stills dir`: `step_01.png`…。置いた部品はそのままの色、新しい部品は橙、向きは青い矢印、当たる部品は赤、
+@@ -133,6 +135,10 @@ info, frames = AS.render_video(res, "assembly.mp4", frames_dir=None, frames_per_
+ 
+ ## 限り
+ 
++- 速さ: 置いた部品は 1 回の実行で 1 度だけ下ごしらえ（立体と外形の箱）し、道筋の近くの立体だけを測ります。
++  何千もの立体がまとまった基板の STEP でも、全部と比べ直すことはしません（試作で使ったときの報告で、
++  手順 10 個に 21 分かかっていました。同じ形の試験で 5〜6 倍速く、結果は同じ）
++
+ - 回す動きは刻んで調べる（形を掃く厳密な検査はまっすぐの動きだけ）
+ - 工具は円柱の概略。L 形の六角レンチの曲がりや、回すための空間は見ない
+ - 置かれていない部品（順序に無い部品）は相手にしない（要約に名前を出す）
+-- 
+2.43.0
+

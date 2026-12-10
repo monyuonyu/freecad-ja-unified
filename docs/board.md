@@ -49,6 +49,11 @@ FreeCADCmd enclosure.FCStd --board board.mech.json --board-placement 0,0,10,0,0,
 - `--board` はこの実行の間だけ基板を文書に入れて調べます。**ファイルは変えません**（STEP も入れません）
 - `--board-placement x,y,z,rx,ry,rz`: 基板を置く位置（mm）と回転（度。文書の x 軸、y 軸、z 軸のまわりにこの順）。
   数が少なければ残りは 0（`0,0,5` は 5 mm 持ち上げるだけ）。既定は 0,0,0,0,0,0。`--board` が無いとエラー
+- `--board-shapes step`: 箱の代わりに、JSON と一緒に書いた STEP（`kicad-plus mech export --step`）の立体で調べます。
+  基板の板、背の高い部品・コネクタ（JSON の箱の中にある立体を部品番号でまとめる）、残りの小さい部品は
+  「ほかの部品（STEP）」1 つ。箱は部品より大きいので、LED に当てた光の棒や押しボタンのピン、モジュールの箱が
+  本物の外へ出た分が重なりになっていました（試作で使ったときの報告）。STEP が無ければエラー。
+  JSON の `board.shapes` が `step` か `box`、`board.step` に使った STEP。大きな STEP は読むのに時間がかかります
 - `--board` だけで `--design-check all` が動きます。項目を絞るなら `--design-check interference` など
 - 終了コード: 重なりなどのエラーで 1。取付穴のずれ（`off`）は `--strict` のときだけ 1。「軸の上に何も無い」（`none`）は
   `--strict` でも 1 になりません。数を見てください

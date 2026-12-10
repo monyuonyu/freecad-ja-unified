@@ -1,0 +1,408 @@
+From ebab1ff83455a8f3aa393ff8df40d15b49635a73 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 13:13:39 +0900
+Subject: [PATCH 884/886] Board: --board-shapes step checks the solids of the
+ board's STEP
+
+Boxes are bigger than the parts: a light pipe on its LED, a push
+button's pin on its switch, a module's box past its real shape were
+overlaps. With step the STEP written with the JSON (mech export --step)
+is read, its solids found by place: the plate, the tall parts and
+connectors by reference, the rest as one part. Its bytes are in the
+outputs-cache key.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Application.cpp          |   4 +-
+ src/App/ProgramHelp.cpp          |   9 ++-
+ src/Mod/Unified/BoardMech.py     | 117 ++++++++++++++++++++++++++++---
+ src/Mod/Unified/DesignCheck.py   |  17 +++--
+ src/Mod/Unified/TestBoardMech.py |  62 ++++++++++++++++
+ src/Mod/Unified/board.md         |   5 ++
+ 6 files changed, 197 insertions(+), 17 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index a448442ab..1c4adac55 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2624,6 +2624,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment); A, B | cylinder px py pz dx dy dz diameter length (or | box x0 y0 z0 x1 y1 z1) allows only the overlap inside that region")
+     ("board", boost::program_options::value<std::string>(), "With --design-check (implied): a board's mechanical data (the JSON of kicad-plus mech export) put into the document for this run: its outline, holes, tall parts and connectors checked against the enclosure, and the offset of each mounting hole to the enclosure's hole or boss (\"board\" in the JSON)")
+     ("board-placement", boost::program_options::value<std::string>(), "With --board: x,y,z,rx,ry,rz, where the board goes (mm) and its rotation (degrees about x, then y, then z of the document)")
++    ("board-shapes", boost::program_options::value<std::string>(), "With --board: box (the default: boxes of the tall parts and connectors) or step (the solids of the STEP written with the JSON, kicad-plus mech export --step: what touches on purpose is no overlap)")
+     ("ground", boost::program_options::value<std::vector<std::string>>()->composing(), "With --design-check contact (or all): the parts that hold the rest (a glob on the label or name of a part or of its group, e.g. \"F1_*\"; give it more than once for several). The parts and clusters not joined to them by touching are reported. Without it: the largest cluster and the parts on the floor (the lowest point of the model); the result says so")
+     ("contact-tolerance", boost::program_options::value<std::string>(), "With --design-check contact (or all): parts closer than this (mm, default 0.1) touch")
+     ("assembly-sequence", boost::program_options::value<std::string>(), "Check an assembly order: the parts placed one at a time (a JSON or YAML file of steps, or tree for the document tree's order from above), each step's insertion path, the tool room of its screws and its support checked against the parts placed before; a summary on stdout, -o report.json for the JSON; exit code 1 when blocked")
+@@ -2966,6 +2967,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"report", "CableReport"},
+         {"board", "BoardMech"},
+         {"board-placement", "BoardPlacement"},
++        {"board-shapes", "BoardShapes"},
+         {"contact-tolerance", "DesignCheckContactTolerance"},
+     };
+     for (const auto& [option, key] : viewOptions) {
+@@ -3007,7 +3009,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     }
+     if ((vm.contains("strict") || vm.contains("design-check-out") || vm.contains("no-ignore")
+          || vm.contains("compare") || vm.contains("board")
+-         || vm.contains("board-placement"))
++         || vm.contains("board-placement") || vm.contains("board-shapes"))
+         && !mConfig.contains("DesignCheck")) {
+         mConfig["DesignCheck"] = "all";  // options of the check: they ask for it
+     }
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 569f4f26a..053ec3438 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -397,6 +397,9 @@ const OptionText optionTexts[] = {
+     {"board-placement", "board",
+      "--board で、x,y,z,rx,ry,rz: 基板を置く位置（mm）と回転（度。文書の x、y、z のまわりに"
+      "この順）"},
++    {"board-shapes", "board",
++     "--board で、box（既定。背の高い部品・コネクタの箱）か step（JSON と一緒に書いた STEP の"
++     "立体。kicad-plus mech export --step。わざと触れさせた所は重なりにならない）"},
+     // the assembly sequence, the cables
+     {"assembly-sequence", "assembly",
+      "組立順を調べる: 部品を 1 つずつ置き（手順の JSON か YAML のファイル、または tree で文書の"
+@@ -901,7 +904,7 @@ const Topic topicList[] = {
+   In a script:
+     Fastener.place("CB", "M5", None, (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block])
+     Fastener.suggest("CB", "M5", (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block])
+-  The design check sees the screws: a shank in a tapped hole is thread engagement, not an overlap; a screw in no thread is reported by contact (--help contact); --loosening looks for a spring washer or threadlocker on vibrating parts (--help estimates). Screws from the parts shelf: parts-shelf.md. More in fasteners.md (Help > How to use freecad-plus).
++  The design check sees the screws: a shank in a tapped hole is thread engagement, not an overlap; a screw in no thread is reported by contact (--help contact); --loosening looks for a spring washer or threadlocker on vibrating parts (--help estimates). Screws from the parts shelf: parts-shelf.md. The fastener data of a screw made another way can be added by hand: FastenerShankStart (the centre of the seat of the head) and FastenerShankAxis (towards the tip) in the part's own coordinates, not the document's, FastenerShankLength, FastenerShankDiameter (mm). More in fasteners.md (Help > How to use freecad-plus).
+ )~",
+      R"~(  道具のコマンドライン（道具の --help に詳しく）:
+     @P@ -c "import Fastener; Fastener.main()" -- --help
+@@ -911,7 +914,7 @@ const Topic topicList[] = {
+   スクリプトでは:
+     Fastener.place("CB", "M5", None, (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block])
+     Fastener.suggest("CB", "M5", (20, 20, 10), (0, 0, -1), through=[plate], tapped=[block])
+-  設計の検査はねじを見分けます: タップ穴の中の軸は重なりでなく「ねじのかかり」、ねじがかかっていないねじは contact（--help contact）が出し、--loosening は振動する部品のばね座金・ねじロック剤を調べます（--help estimates）。部品の棚のねじは parts-shelf.md。詳しくは fasteners.md（ヘルプ › freecad-plus の使い方）。
++  設計の検査はねじを見分けます: タップ穴の中の軸は重なりでなく「ねじのかかり」、ねじがかかっていないねじは contact（--help contact）が出し、--loosening は振動する部品のばね座金・ねじロック剤を調べます（--help estimates）。部品の棚のねじは parts-shelf.md。ほかの方法で作ったねじには、ねじの情報を自分で足せます: FastenerShankStart（頭の座面の中心）と FastenerShankAxis（先への向き）は文書でなく部品自身の座標で、FastenerShankLength・FastenerShankDiameter（mm）。詳しくは fasteners.md（ヘルプ › freecad-plus の使い方）。
+ )~"},
+ 
+     {"board",
+@@ -920,8 +923,10 @@ const Topic topicList[] = {
+      "a kicad-plus board checked in its enclosure: overlaps, mounting holes off",
+      "基板と箱: kicad-plus の基板を入れて重なりと取付穴のずれを調べる",
+      R"~(  The board (the JSON of kicad-plus mech export) put into the document for this run only (the file is not changed): the outline extruded to its thickness with its holes, and boxes of the tall parts and connectors named by reference, so an overlap reads "C1, Case". For each mounting hole, the offset (x, y of the board, mm) to the hole or boss of the enclosure and the gap along its axis ("board" in the JSON). Parts of unknown height get no box and are named. Without --board-placement the board's origin is at the document's and its bottom face at z = 0.
++  --board-shapes step uses the solids of the STEP written with the JSON (kicad-plus mech export --step) instead of the boxes: the board, the tall parts and connectors by reference (found by place), the rest as one part. A box is bigger than the part: a light pipe on its LED, a module's box past its real shape were overlaps.
+ )~",
+      R"~(  基板（kicad-plus mech export の JSON）を、この実行だけ文書に入れて調べます（ファイルは変えない）。外形を厚さで押し出した板と穴、背の高い部品・コネクタの箱（名前は部品番号）。重なりは「C1 ⟷ ケース」のように出ます。取付穴ごとに、箱の穴・ボスとの中心のずれ（基板の x, y、mm）と、板とのすき間（軸の向き）を出します（JSON の "board"）。高さの分からない部品は箱を作らず名前を出します。--board-placement が無ければ、基板の原点が文書の原点、基板の裏面が z = 0。
++  --board-shapes step なら、箱の代わりに JSON と一緒に書いた STEP（kicad-plus mech export --step）の立体を使います: 基板、背の高い部品・コネクタ（場所で見つけて部品番号の名前）、残りは 1 つの部品。箱は部品より大きいので、LED に当てた光の棒や、モジュールの箱が本物の外へ出た分が重なりになっていました。
+ )~",
+      R"~(    @P@ enclosure.FCStd --board board.mech.json --board-placement 0,0,5,0,0,0 --design-check
+   In the window: 基板を読み込む (Import Board) puts the board into the document to move it into place, and 基板の取付穴 (Board Mounting Holes) says how far each hole is off. More in board.md (Help > How to use freecad-plus).
+diff --git a/src/Mod/Unified/BoardMech.py b/src/Mod/Unified/BoardMech.py
+index d666edad7..603b14b73 100644
+--- a/src/Mod/Unified/BoardMech.py
++++ b/src/Mod/Unified/BoardMech.py
+@@ -234,9 +234,77 @@ def _prop(obj, kind, name, value, doc_text):
+     setattr(obj, name, value)
+ 
+ 
+-def add_board(doc, source, placement=None, base_dir=None, step=True, label=None):
++def step_file_of(data, base_dir):
++    """The STEP written with the JSON (mech export --step), or None"""
++    f = (data.get("step") or {}).get("file")
++    return os.path.join(base_dir, f) if f and base_dir else None
++
++
++def _owner(solid, comps, t):
++    """The component (tall_components, connectors) a solid of the STEP belongs to: its centre within
++    the component's box in x and y (0.5 mm more around) and on its side of the board"""
++    c = solid.BoundBox.Center
++    side = "bottom" if c.z < t / 2 else "top"
++    best = None
++    for comp in comps:
++        bb = comp.get("bbox")
++        if not bb or len(bb) != 4 or (comp.get("side") or "top") != side:
++            continue
++        x0, y0, x1, y1 = (float(v) for v in bb)
++        if x0 - 0.5 <= c.x <= x1 + 0.5 and y0 - 0.5 <= c.y <= y1 + 0.5:
++            area = (x1 - x0) * (y1 - y0)
++            if best is None or area < best[0]:
++                best = (area, comp)
++    return best[1] if best else None
++
++
++def step_parts(data, path):
++    """The STEP's solids by part: [(label, ref, shape)], the board's plate first ("PCB"), then the
++    tall components and connectors by reference, then what is left in one shape. The STEP has the
++    JSON's origin (mech export --step), so its solids are found by place, not by their names"""
++    import Part
++
++    t = thickness_of(data)
++    shape = Part.read(path)
++    solids = shape.Solids
++    if not solids:
++        raise ValueError("%s has no solids" % path)
++    bb = (data.get("board") or {}).get("bbox")
++    plate = []
++    by_ref = {}
++    rest = []
++    comps = list(data.get("tall_components") or []) + list(data.get("connectors") or [])
++    for s in solids:
++        b = s.BoundBox
++        if (abs(b.ZMin) < 0.05 and abs(b.ZMax - t) < 0.05 and bb
++                and b.XLength >= 0.9 * (float(bb[2]) - float(bb[0]))
++                and b.YLength >= 0.9 * (float(bb[3]) - float(bb[1]))):  # fmt: skip
++            plate.append(s)
++            continue
++        comp = _owner(s, comps, t)
++        if comp is not None:
++            by_ref.setdefault(comp.get("ref") or "?", []).append(s)
++        else:
++            rest.append(s)
++    out = []
++    if plate:
++        out.append(("PCB", "", Part.makeCompound(plate) if len(plate) > 1 else plate[0]))
++    for ref in sorted(by_ref):
++        got = by_ref[ref]
++        out.append((ref, ref, Part.makeCompound(got) if len(got) > 1 else got[0]))
++    if rest:
++        out.append(("", "", Part.makeCompound(rest)))
++    return out
++
++
++def add_board(doc, source, placement=None, base_dir=None, step=True, label=None, shapes="box"):
+     """The board into doc: source is the path of the JSON or its data (dict). Returns the
+-    App::Part; its BoardMechSkipped property names the parts without a box (height unknown)"""
++    App::Part; its BoardMechSkipped property names the parts without a box (height unknown).
++
++    shapes="step": the parts are the solids of the STEP written with the JSON (mech export --step)
++    instead of boxes: the board's plate, the tall components and connectors by reference, the
++    rest in one shape. Boxes are approximate (a light pipe touching its LED, a board module's
++    box past its real shape were overlaps); the STEP is what is there. ValueError without one"""
+     import Part
+ 
+     import DesignCheck
+@@ -265,15 +333,43 @@ def add_board(doc, source, placement=None, base_dir=None, step=True, label=None)
+     _prop(board, "App::PropertyString", HOLES_PROP, json.dumps(holes, ensure_ascii=False),
+           "The mounting holes of the board (board coordinates, mm) for the alignment with the enclosure")
+ 
+-    plate = doc.addObject("Part::Feature", "BoardPlate")
+-    plate.Label = "%s PCB" % stem if stem else "PCB"
+-    plate.Shape = board_shape(data)
+-    board.addObject(plate)
++    if shapes not in ("box", "step"):
++        raise ValueError("--board-shapes: box or step (not %s)" % shapes)
++    from_step = None
++    if shapes == "step":
++        sp = step_file_of(data, base_dir)
++        if not sp:
++            raise ValueError("--board-shapes step: the JSON names no STEP (write it with kicad-plus mech export --step)")
++        if not os.path.isfile(sp):
++            raise ValueError("--board-shapes step: %s is not there (kicad-plus mech export --step writes it)" % sp)
++        from_step = step_parts(data, sp)
++        _prop(board, "App::PropertyString", "BoardMechStep", sp, "The STEP the parts of the board are from")
++    plate = None
++    if from_step is None or not from_step[0][0] == "PCB":
++        plate = doc.addObject("Part::Feature", "BoardPlate")
++        plate.Label = "%s PCB" % stem if stem else "PCB"
++        plate.Shape = board_shape(data)
++        board.addObject(plate)
+ 
+     skipped = []
++    if from_step is not None:
++        group = doc.addObject("App::DocumentObjectGroup", "BoardStepParts")
++        group.Label = "部品（STEP）"
++        board.addObject(group)
++        for lab, ref, shape in from_step:
++            o = doc.addObject("Part::Feature", "BoardPlate" if lab == "PCB" else "BoardPart")
++            if lab == "PCB":
++                o.Label = "%s PCB" % stem if stem else "PCB"
++                plate = o
++            else:
++                o.Label = lab or "ほかの部品（STEP）"
++            o.Shape = shape
++            if ref:
++                _prop(o, "App::PropertyString", "Reference", ref, "Reference of the part on the board")
++            (board if lab == "PCB" else group).addObject(o)
+     for key, name, title in (("tall_components", "BoardTall", "背の高い部品"), ("connectors", "BoardConnectors", "コネクタ")):
+         comps = data.get(key) or []
+-        if not comps:
++        if not comps or from_step is not None:
+             continue
+         group = doc.addObject("App::DocumentObjectGroup", name)
+         group.Label = title
+@@ -324,12 +420,12 @@ def add_board(doc, source, placement=None, base_dir=None, step=True, label=None)
+         except Exception:
+             pass
+         spaces.addObject(o)
+-    unknown = [r for r in data.get("unknown_height") or [] if r not in skipped]
++    unknown = [] if from_step is not None else [r for r in data.get("unknown_height") or [] if r not in skipped]
+     _prop(board, "App::PropertyStringList", "BoardMechSkipped", skipped + unknown,
+           "Parts of the board without a box: their height is not known")
+ 
+     step_file = (data.get("step") or {}).get("file")
+-    if step and step_file and base_dir:
++    if step and step_file and base_dir and from_step is None:
+         step_path = os.path.join(base_dir, step_file)
+         if os.path.isfile(step_path):
+             try:
+@@ -351,7 +447,8 @@ def _colors(plate, board):
+         return
+     try:
+         plate.ViewObject.ShapeColor = (0.1, 0.45, 0.2)
+-        for group, color in (("BoardTall", (0.35, 0.35, 0.4)), ("BoardConnectors", (0.75, 0.75, 0.8))):
++        for group, color in (("BoardTall", (0.35, 0.35, 0.4)), ("BoardConnectors", (0.75, 0.75, 0.8)),
++                             ("BoardStepParts", (0.35, 0.35, 0.4))):
+             for g in board.Group:
+                 if g.Name.startswith(group):
+                     for o in g.Group:
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 7a0f0bec8..b6d569411 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -4913,6 +4913,8 @@ def cli_main():
+         raise RuntimeError("--ground and --contact-tolerance are for --design-check contact (or all)")
+     board, board_file = None, App.ConfigGet("BoardMech")
+     board_at = App.ConfigGet("BoardPlacement")
++    if App.ConfigGet("BoardShapes") and not board_file:
++        raise RuntimeError("--board-shapes: give the board with --board board.mech.json")
+     if board_at and not board_file:
+         raise RuntimeError("--board-placement: give the board with --board board.mech.json")
+     if board_file:
+@@ -4921,7 +4923,8 @@ def cli_main():
+ 
+         try:
+             at = BoardMech.placement_values(board_at)
+-            board = BoardMech.add_board(doc, board_file, placement=BoardMech.parse_placement(board_at), step=False)
++            board = BoardMech.add_board(doc, board_file, placement=BoardMech.parse_placement(board_at), step=False,
++                                        shapes=App.ConfigGet("BoardShapes") or "box")
+         except ValueError as e:
+             raise RuntimeError(str(e) if str(e).startswith("--") else "--board: %s" % e) from None
+     spec = None
+@@ -4956,7 +4959,10 @@ def cli_main():
+             OutputsCache = None
+         if OutputsCache is not None:
+             cache = OutputsCache.run(doc)
+-            cache_key = cache.key("--design-check", OutputsCache.config_options(*_CACHE_OPTIONS), kind="all")
++            values = OutputsCache.config_options(*_CACHE_OPTIONS)
++            if board is not None and getattr(board, "BoardMechStep", ""):
++                values["BoardMechStep"] = board.BoardMechStep  # its bytes are in the key too
++            cache_key = cache.key("--design-check", values, kind="all")
+             if cache.skip(out_file, cache_key):
+                 if cache.status(out_file):
+                     print("design-check: the report says errors (exit code %d, as when it was written)"
+@@ -5070,7 +5076,10 @@ def cli_main():
+         data["board"] = {"file": board_file, "label": board.Label, "placement": at,
+                          "thickness": float(board.BoardThickness),
+                          "boxes": sorted(o.Label for o in board.OutListRecursive if hasattr(o, "Reference")),
+-                         "no_box": list(board.BoardMechSkipped), "holes": rows, "hole_counts": hc}  # fmt: skip
++                         "no_box": list(board.BoardMechSkipped), "holes": rows, "hole_counts": hc,
++                         "shapes": "step" if getattr(board, "BoardMechStep", "") else "box"}  # fmt: skip
++        if getattr(board, "BoardMechStep", ""):
++            data["board"]["step"] = board.BoardMechStep
+         lines.append(translate("DesignCheck", "board holes: {0} aligned, {1} off, {2} with nothing on the axis")
+                      .format(hc["ok"], hc["off"], hc["none"]))  # fmt: skip
+         board_said = ["design-check: " + translate("DesignCheck", "board: ") + l
+@@ -5154,7 +5163,7 @@ def cli_main():
+ # The options of the check, in the key of --outputs-cache (a file named: its contents too)
+ _CACHE_OPTIONS = ("DesignCheck", "DesignCheckStrict", "DesignCheckNoIgnore", "DesignCheckIgnorePairs",
+                   "DesignCheckCompare", "DesignCheckGround", "DesignCheckContactTolerance", "BoardMech",
+-                  "BoardPlacement", "DesignCheckSweep", "DesignCheckSweepLinear")  # fmt: skip
++                  "BoardPlacement", "BoardShapes", "DesignCheckSweep", "DesignCheckSweepLinear")  # fmt: skip
+ 
+ 
+ def _merge_floating_dicts(entries, contact):
+diff --git a/src/Mod/Unified/TestBoardMech.py b/src/Mod/Unified/TestBoardMech.py
+index 967e5be99..f10bca2cd 100644
+--- a/src/Mod/Unified/TestBoardMech.py
++++ b/src/Mod/Unified/TestBoardMech.py
+@@ -112,6 +112,47 @@ class ReadTest(unittest.TestCase):
+         # the pieces of the board are one item: no overlaps among them (J1 over the edge, C1 on it)
+         self.assertEqual(DesignCheck.interference_report(self.doc)["count"], 0)
+ 
++    def test_parts_from_the_step(self):
++        # --board-shapes step: the solids of the STEP written with the JSON (mech export --step), found
++        # by place: a light pipe at the corner of C1's box, clear of the round capacitor, is no overlap
++        data = board_data()
++        plate = BoardMech.board_shape(data)
++        cap = Part.makeCylinder(5, 16.5, V(55, 25, 1.6))
++        leads = [Part.makeCylinder(0.4, 3, V(55 + dx, 25, -3)) for dx in (-2.5, 2.5)]
++        usb = Part.makeBox(7, 9, 3.2, V(-1, 20.5, 1.6))
++        r5 = Part.makeBox(2, 1, 0.5, V(70, 10, 1.6))  # small, in no list of the JSON
++        Part.makeCompound([plate, cap, usb, r5] + leads).exportStep(os.path.join(self.tmp, "board.step"))
++        data["step"] = {"file": "board.step", "origin": "same", "z0": "board bottom"}
++        path = write(self.tmp, data)
++        pipe = self.doc.addObject("Part::Feature", "Pipe")
++        pipe.Shape = Part.makeBox(1, 1, 10, V(50, 20, 8))
++        pipe.Label = "光の棒"
++        board = BoardMech.add_board(self.doc, path, shapes="step")
++        parts = sorted(o.Label for o in board.OutListRecursive if o.isDerivedFrom("Part::Feature"))
++        self.assertEqual(parts, ["C1", "J1", "test PCB", "ほかの部品（STEP）"])
++        self.assertEqual(board.BoardMechStep, os.path.join(self.tmp, "board.step"))
++        c1 = [o for o in board.OutListRecursive if o.Label == "C1"][0]
++        self.assertAlmostEqual(c1.Shape.Volume, cap.Volume, places=3)
++        rest = [o for o in board.OutListRecursive if o.Label == "ほかの部品（STEP）"][0]
++        self.assertEqual(len(rest.Shape.Solids), 3)  # R5 and the two leads under the board
++        self.assertEqual(list(board.BoardMechSkipped), [])
++        self.assertEqual(DesignCheck.interference_report(self.doc)["count"], 0)
++        # with the boxes the same pipe is in C1
++        App.closeDocument(self.doc.Name)
++        self.doc = App.newDocument("boardread")
++        pipe = self.doc.addObject("Part::Feature", "Pipe")
++        pipe.Shape = Part.makeBox(1, 1, 10, V(50, 20, 8))
++        BoardMech.add_board(self.doc, path)
++        DesignCheck._PAIR_CACHE.clear()
++        self.assertEqual(DesignCheck.interference_report(self.doc)["count"], 1)
++        # no STEP named, or not there
++        del data["step"]
++        with self.assertRaisesRegex(ValueError, "names no STEP"):
++            BoardMech.add_board(self.doc, write(self.tmp, data, "nostep.mech.json"), shapes="step")
++        data["step"] = {"file": "gone.step"}
++        with self.assertRaisesRegex(ValueError, "is not there"):
++            BoardMech.add_board(self.doc, write(self.tmp, data, "gone.mech.json"), shapes="step")
++
+     def test_mating_space_is_a_space_to_keep_free(self):
+         # J1's plug and its cable (kicad-plus mech export, mating_space): a space to keep free, in
+         # front of the connector; a wall in it is an interference, it is no part (not floating)
+@@ -289,6 +330,27 @@ class CommandLineTest(unittest.TestCase):
+     def tearDownClass(cls):
+         shutil.rmtree(cls.tmp)
+ 
++    def test_board_shapes_step(self):
++        # the round C1 of the STEP is below the lid where its box was not (box: 16.5 mm tall, the
++        # cylinder only 10)
++        data = board_data()
++        plate = BoardMech.board_shape(data)
++        cap = Part.makeCylinder(5, 10, V(55, 25, 1.6))
++        Part.makeCompound([plate, cap]).exportStep(os.path.join(self.tmp, "board.step"))
++        data["step"] = {"file": "board.step"}
++        path = write(self.tmp, data, "step.mech.json")
++        code, data, log = design_check(self.path, "--board", path, "--board-placement", "0,0,10",
++                                       "--board-shapes", "step", "--design-check", "interference")  # fmt: skip
++        self.assertEqual(code, 0, log)
++        self.assertEqual(data["interferences"], [], log)
++        self.assertEqual(data["board"]["shapes"], "step")
++        code, data, log = design_check(self.path, "--board", self.board, "--board-shapes", "step")
++        self.assertEqual(code, 1, log)
++        self.assertIn("names no STEP", log)
++        self.assertNotIn("Traceback", log)
++        code, data, log = design_check(self.path, "--board-shapes", "step")
++        self.assertIn("--board-shapes: give the board with --board", log)
++
+     def test_board_in_the_enclosure(self):
+         code, data, log = design_check(self.path, "--board", self.board, "--board-placement", "0,0,10",
+                                        "--design-check", "interference")  # fmt: skip
+diff --git a/src/Mod/Unified/board.md b/src/Mod/Unified/board.md
+index e4a14b72b..9e5d8fede 100644
+--- a/src/Mod/Unified/board.md
++++ b/src/Mod/Unified/board.md
+@@ -49,6 +49,11 @@ FreeCADCmd enclosure.FCStd --board board.mech.json --board-placement 0,0,10,0,0,
+ - `--board` はこの実行の間だけ基板を文書に入れて調べます。**ファイルは変えません**（STEP も入れません）
+ - `--board-placement x,y,z,rx,ry,rz`: 基板を置く位置（mm）と回転（度。文書の x 軸、y 軸、z 軸のまわりにこの順）。
+   数が少なければ残りは 0（`0,0,5` は 5 mm 持ち上げるだけ）。既定は 0,0,0,0,0,0。`--board` が無いとエラー
++- `--board-shapes step`: 箱の代わりに、JSON と一緒に書いた STEP（`kicad-plus mech export --step`）の立体で調べます。
++  基板の板、背の高い部品・コネクタ（JSON の箱の中にある立体を部品番号でまとめる）、残りの小さい部品は
++  「ほかの部品（STEP）」1 つ。箱は部品より大きいので、LED に当てた光の棒や押しボタンのピン、モジュールの箱が
++  本物の外へ出た分が重なりになっていました（試作で使ったときの報告）。STEP が無ければエラー。
++  JSON の `board.shapes` が `step` か `box`、`board.step` に使った STEP。大きな STEP は読むのに時間がかかります
+ - `--board` だけで `--design-check all` が動きます。項目を絞るなら `--design-check interference` など
+ - 終了コード: 重なりなどのエラーで 1。取付穴のずれ（`off`）は `--strict` のときだけ 1。「軸の上に何も無い」（`none`）は
+   `--strict` でも 1 になりません。数を見てください
+-- 
+2.43.0
+

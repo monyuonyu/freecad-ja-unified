@@ -94,6 +94,22 @@ doc.saveAs("screws.FCStd")
 
 六角ボルトとナットで 2 枚を留める例: `Fastener.place("六角ボルト", "M6", None, (15, 15, 12), (0, 0, -1), through=[a, b], nut="hex", washer="spring+plain")`。
 `Fastener.plan(...)` は同じ引数で、何も変えずに計画（長さ・警告・穴）だけ返します。
+
+### ねじの情報（自分で書くとき）
+
+`Fastener.place` は、置いたねじの元の形に次の情報を書きます。設計の検査（ねじのかかり・`thread_missing`）と
+組立順（工具の確認・`axis`）はこれを使います。ほかの道具で作ったねじに自分で足すこともできます。
+
+| 情報 | 中身 |
+|---|---|
+| `FastenerShankStart` | 軸の始まり（頭の座面の中心）。**その部品自身の座標**（mm） |
+| `FastenerShankAxis` | 軸の向き（先へ）。**その部品自身の座標** |
+| `FastenerShankLength` | 軸の長さ（mm） |
+| `FastenerShankDiameter` | 呼び径（mm） |
+
+**文書全体の座標ではありません。** 部品の置き場所（Placement）と、入っているグループ・Part・リンクの置き場所を
+かけて全体の位置にします。全体の座標で書くと、置き場所の分だけずれ、全部「ねじがかかっていない」になります
+（試作で使ったときの報告）。置き場所が原点なら、どちらで書いても同じです。
 穴の表・部品表は `Fastener.hole_table_csv([plate, block], "穴の表.csv")`・`Fastener.bom_csv(doc, "部品表.csv")`。
 
 ## 結果の読み方

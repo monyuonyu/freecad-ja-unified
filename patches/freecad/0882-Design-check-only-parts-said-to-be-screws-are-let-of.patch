@@ -1,0 +1,177 @@
+From 64b449912f18487498c5c2b5da980c7646a35a3e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 10 Dec 2026 13:08:36 +0900
+Subject: [PATCH 882/886] Design check: only parts said to be screws are let
+ off a thread's overlap
+
+A part shaped like a screw that nothing names as one (a push button's
+body in a wall's hole) was passed as a thread in a nut and its real
+overlap hidden. The overlap is now an interference unless a label,
+kind or fastener data says screw; screws_by_shape=True keeps the old way.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 20 +++++++++----
+ src/Mod/Unified/TestDesignCheck.py | 46 ++++++++++++++++++++++++++++++
+ src/Mod/Unified/design-check.md    |  5 ++++
+ 3 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 17d7c81b9..866a78a80 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -701,16 +701,19 @@ def _round_faces_cached(solid, faces):
+     return faces[id(solid)]
+ 
+ 
+-def _thread_fit(x, y, volume, faces):
++def _thread_fit(x, y, volume, faces, may=(True, True)):
+     """Solids x and y overlap as a drawn screw in a threaded hole: a round shank of x in a round
+     hole of y on the same axis, smaller by at most a thread's depth (a fifth of the radius: M6 drawn
+     at 6 mm in a 5 mm tap drill), and no more overlap than that ring along the length they share.
+     Told by the shapes, not by names or a list. faces: a cache {id(solid): _round_faces}.
+     Returns None, or {"d": the screw's diameter, "engaged": the length in the hole, "hole": the
+-    hole's length}"""
++    hole's length}. may: whether x, y may be the screw (a part nothing says is a screw is not one:
++    a push button's bezel in a wall looked like an M20 through a nut, trial report 2026-12)"""
+     import math
+ 
+-    for screw, nut in ((x, y), (y, x)):
++    for screw, nut, ok in ((x, y, may[0]), (y, x, may[1])):
++        if not ok:
++            continue
+         shanks = [(f, s) for f, s, shaft in _round_faces_cached(screw, faces) if shaft]
+         holes = [(f, s) for f, s, shaft in _round_faces_cached(nut, faces) if not shaft]
+         ring = 0.0
+@@ -1016,7 +1019,9 @@ def _measure_overlaps(items, wanted, opt):
+         if volume < 0:
+             out[pair][2] = True  # this pair of solids could not be measured
+             continue
+-        fit = _thread_fit(solids[i], solids[j], volume, faces)
++        said = opt.get("said_screws")
++        may = (True, True) if said is None or opt.get("screws_by_shape") else (owner[i] in said, owner[j] in said)
++        fit = _thread_fit(solids[i], solids[j], volume, faces, may)
+         if fit:
+             fits[pair] = fits.get(pair, 0) + 1  # a screw in its threaded hole: not an overlap
+             opt.setdefault("thread_lengths", {}).setdefault(pair, []).append(fit["engaged"])
+@@ -1142,6 +1147,8 @@ def iter_interference(doc, issues, opt, shapes):
+     in_regions = _region_rule(doc, opt.get("ignore_regions"), opt.get("no_ignore"))
+     hints = {n: screw_hint(doc.getObject(n)) for n in shapes}
+     shanks = {n: fastener_shank(doc.getObject(n)) for n in shapes if hints[n] is not None}
++    # only a part said to be a screw (fastener data, shelf, label, type) is let off its thread's overlap
++    opt["said_screws"] = {n for n in shapes if _said_screw(doc.getObject(n))}
+     # the parts of one item are not measured at all (a modelling choice: one chair). The pairs said
+     # to overlap on purpose are measured: an overlap there is listed as excluded, not dropped
+     # unseen (excluded overlaps stayed to the end behind a green "Check: OK", 2026-12-09)
+@@ -3500,11 +3507,14 @@ def _overlap_detail(a, b, regions, hints):
+                 return None
+             if v <= 1e-9:
+                 continue
+-            if _thread_fit(x, y, v, faces):
++            said = tuple((h[0] if isinstance(h, tuple) else h) is not None for h in hints)
++            if _thread_fit(x, y, v, faces, said):
+                 continue
+             try:
+                 for screw, other, hint in ((x, y, hints[0]), (y, x, hints[1])):
+                     engaged = None
++                    if (hint[0] if isinstance(hint, tuple) else hint) is None:
++                        continue  # nothing says it is a screw: its overlap is an overlap
+                     for t in _thread_regions(screw, other, hint, faces):
+                         rs = region_shape(t["region"])
+                         inside = c.common(rs)
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index cc00d84ac..90b258f30 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -4,6 +4,7 @@
+ #   FreeCADCmd -t TestDesignCheck
+ 
+ import json
++import math
+ import os
+ import shutil
+ import subprocess
+@@ -72,12 +73,29 @@ class DesignCheckOverlapTest(unittest.TestCase):
+                 for x in (0, 30)]  # fmt: skip
+         for name, shape in (("Long", through), ("Short", short), ("NutA", nuts[0]), ("NutB", nuts[1])):
+             self.doc.addObject("Part::Feature", name).Shape = shape
++        # said to be screws by their labels: a part only shaped as one is not let off its overlap
++        # (trial report 2026-12, A: a push button in a wall passed as an M20 in a nut)
++        self.doc.getObject("Long").Label = "M6×30"
++        self.doc.getObject("Short").Label = "M6×12"
+         self.doc.recompute()
+         issues = DesignCheck.run(self.doc)
+         shorts = [sorted(i.objects) for i in issues if i.rule == "thread_short"]
+         self.assertEqual(shorts, [["NutB", "Short"]])
+         self.assertEqual(sorted(sorted(i.objects) for i in issues if i.rule == "thread_fit"),
+                          [["Long", "NutA"], ["NutB", "Short"]])  # fmt: skip
++        # unlabelled, the same shapes are overlaps (screws_by_shape=True: the old way)
++        for n in ("Long", "Short"):
++            self.doc.getObject(n).Label = n
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._FIT_CACHE.clear()
++        DesignCheck._DETAIL_CACHE.clear()
++        issues = DesignCheck.run(self.doc)
++        self.assertEqual(sorted(sorted(i.objects) for i in issues if i.rule == "interference"),
++                         [["Long", "NutA"], ["NutB", "Short"]])  # fmt: skip
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._FIT_CACHE.clear()
++        issues = DesignCheck.run(self.doc, screws_by_shape=True)
++        self.assertEqual([i for i in issues if i.rule == "interference"], [])
+ 
+     def test_tiny_edges_of_imported_shapes_are_not_counted(self):
+         s = Part.makeBox(10, 10, 10).fuse(Part.makeBox(5, 5, 5, App.Vector(10, 0.005, 0)))
+@@ -1921,6 +1939,34 @@ class DesignCheckTrialFalseAlarmsTest(unittest.TestCase):
+         found = DesignCheck.run(self.doc)
+         shorts = [i for i in found if i.rule == "thread_short"]
+         self.assertTrue(all(i.severity == DesignCheck.INFO for i in shorts), [(i.severity, i.message) for i in shorts])
++        # and the overlap (no groove drawn) is an overlap: nothing says it is a screw (trial report 2026-12, A)
++        hits = [i for i in found if i.rule == "interference" and sorted(i.objects) == ["Ring", "Shaft"]]
++        self.assertEqual(len(hits), 1, [(i.rule, i.message) for i in found])
++        self.assertEqual(hits[0].severity, DesignCheck.ERROR)
++
++    def test_a_button_in_the_wall_is_an_overlap_not_a_thread(self):
++        # a round push button (bezel φ20, body φ16) put inside the wall's thickness, the wall's hole
++        # φ15: shaped like an M16 in a nut, but nothing says it is a screw: an interference
++        V = App.Vector
++        wall = Part.makeBox(60, 3, 60).cut(Part.makeCylinder(7.5, 3, V(30, 0, 30), V(0, 1, 0)))
++        _feat(self.doc, "Wall", wall, "K1")
++        button = Part.makeCylinder(8, 20, V(30, -10, 30), V(0, 1, 0)).fuse(
++            Part.makeCylinder(10, 3, V(30, -13, 30), V(0, 1, 0))).removeSplitter()
++        _feat(self.doc, "Button", button, "XA1")
++        self.doc.recompute()
++        found = DesignCheck.run(self.doc)
++        hits = [i for i in found if i.rule == "interference"]
++        self.assertEqual(len(hits), 1, [(i.rule, i.message) for i in found])
++        self.assertEqual(hits[0].severity, DesignCheck.ERROR)
++        self.assertAlmostEqual(hits[0].volume, math.pi * (64 - 56.25) * 3, delta=1.0)
++        self.assertEqual([i for i in found if i.rule in ("thread_fit", "thread_engagement")], [])
++        # labelled as a screw it is a thread again
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._FIT_CACHE.clear()
++        DesignCheck._DETAIL_CACHE.clear()
++        self.doc.getObject("Button").Label = "M16 ボルト"
++        found = DesignCheck.run(self.doc)
++        self.assertEqual([i for i in found if i.rule == "interference"], [], [(i.rule, i.message) for i in found])
+ 
+     def test_reserved_space(self):
+         V = App.Vector
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 2754c6a38..1a8bbffd5 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -84,6 +84,11 @@ Belt, Pulley  | box 0 0 0 40 20 10                   # 最小の角 x y z、最
+   「ねじを置く」で置いたねじは、軸の位置・向き・長さ・呼び径をその情報から取ります。ナット・座金は「ねじ」とみなしません。
+ - 許すのは「軸の円柱（呼び径）× 穴と軸が重なる長さ」の中だけです。**頭や座面が相手に食い込んだ分は干渉**です。
+ - 穴が無い（開け忘れた）、穴が細すぎる、ねじと判断できない — どれも干渉として出します。
++- **重なりを許すのは「ねじ」と言っている部品だけ**です（締結部品の情報、ラベル、部品の種類）。
++  何も言っていない部品は、形が軸＋頭でも重なりは**干渉**のままです。壁の穴（φ15）に押しボタンの胴（φ16）が
++  食い込んでいたのが「ねじのかかり」に見えて隠れた、という報告がありました（試作で使ったときの報告）。
++  ねじなのに干渉と出たら、ラベルに `M3×10` や「ボルト」と書くか、「ねじを置く」で置き直してください。
++  前の動き（形だけでも許す）に戻すには `run(doc, screws_by_shape=True)`
+ 
+ ### かかりの長さとナット・T ナット
+ 
+-- 
+2.43.0
+
