@@ -1,0 +1,126 @@
+From 48a02fdd5b101373fa5bdd155aca872e274a4e56 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 11:25:01 +0900
+Subject: [PATCH 900/900] renderImage: the meshed copy of a shape kept for the
+ next picture; sweeps move parts without copying them
+
+The frames of a sweep video drew the same parts again and again, and copying
+and meshing every part took most of each frame (182 parts, about 8 s a
+frame). The meshed copy is kept by the shape's TShape (a mesh made for a
+deflection within 25 % is used again); the moving parts are placed anew
+(translated / Placement) instead of copied, so they find theirs too.
+180 filleted blocks at 960x720: 5.4 s for the first frame, 2.0 s after.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/ViewTools.cpp | 44 +++++++++++++++++++++++++++++++---
+ src/Mod/Unified/DesignCheck.py | 10 ++++----
+ 2 files changed, 46 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index a8b0a71e5..6f9f01e13 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -40,6 +40,7 @@
+ #include <TopTools_IndexedMapOfShape.hxx>
+ #include <TopTools_ListOfShape.hxx>
+ #include <TopoDS.hxx>
++#include <TopLoc_Location.hxx>
+ 
+ #include <clipper2/clipper.h>
+ 
+@@ -287,6 +288,45 @@ bool meshOfTriangleShape(const SceneItem& item, SceneItem& mesh)
+     return true;
+ }
+ 
++// The meshed copies of the shapes drawn, by the shape they were made from (its TShape, so a
++// shape moved without a copy finds its mesh too): the frames of a video drew the same parts
++// again and again, and copying and meshing every part took most of each frame (a model of 182
++// parts, 8 s a frame; trial 2026-12). A mesh made for a deflection within 25 % is used.
++struct MeshedCopy
++{
++    TopoDS_Shape source;  // holds the TShape the key points to
++    TopoDS_Shape meshed;  // at no location
++    double deflection = 0;
++};
++std::mutex meshedCopiesMutex;
++std::map<const void*, MeshedCopy> meshedCopies;
++constexpr std::size_t maxMeshedCopies = 20000;
++
++TopoDS_Shape meshedCopy(const TopoDS_Shape& source, double deflection)
++{
++    const TopoDS_Shape bare = source.Located(TopLoc_Location());
++    const void* key = source.TShape().get();
++    {
++        std::lock_guard<std::mutex> lock(meshedCopiesMutex);
++        auto found = meshedCopies.find(key);
++        if (found != meshedCopies.end() && found->second.source.Orientation() == source.Orientation()
++            && found->second.deflection <= deflection * 1.25
++            && found->second.deflection >= deflection * 0.8) {
++            return found->second.meshed.Located(source.Location());
++        }
++    }
++    TopoDS_Shape copy = BRepBuilderAPI_Copy(bare, Standard_False, Standard_False).Shape();
++    BRepMesh_IncrementalMesh(copy, deflection, Standard_False, 0.35, Standard_True);
++    {
++        std::lock_guard<std::mutex> lock(meshedCopiesMutex);
++        if (meshedCopies.size() >= maxMeshedCopies) {
++            meshedCopies.clear();
++        }
++        meshedCopies[key] = MeshedCopy {bare, copy, deflection};
++    }
++    return copy.Located(source.Location());
++}
++
+ void addShape(Scene& scene, int itemIndex, const SceneItem& item)
+ {
+     {
+@@ -299,9 +339,7 @@ void addShape(Scene& scene, int itemIndex, const SceneItem& item)
+     // Mesh a copy without the caller's triangulation: BRepMesh keeps a finer mesh that is
+     // already there (exportStl's default 0.01 mm, a viewer), which made the hidden-surface
+     // pass take many minutes, and the caller's shape would get our mesh attached.
+-    const TopoDS_Shape shape =
+-        BRepBuilderAPI_Copy(item.shape, Standard_False, Standard_False).Shape();
+-    BRepMesh_IncrementalMesh(shape, scene.deflection, Standard_False, 0.35, Standard_True);
++    const TopoDS_Shape shape = meshedCopy(item.shape, scene.deflection);
+ 
+     // faces inside closed solids
+     TopTools_IndexedMapOfShape solidFaces;
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index d9daa5f9c..70e6bdd4a 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -3751,7 +3751,7 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+         for angle in angles:
+             turn = App.Placement(App.Vector(), App.Rotation(direction, angle), point)
+             for m in movers:
+-                moved = shapes[m].copy()
++                moved = shapes[m].translated(App.Vector())  # the same shape, placed anew (not copied)
+                 moved.Placement = turn.multiply(shapes[m].Placement)
+                 boxes.append(moved.BoundBox)
+         frames = RenderFrames.Frames(video, fps=max(2, min(12, len(angles) // 2 or 2)), size=video_size, view=view,
+@@ -3764,7 +3764,7 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+             turn = App.Placement(App.Vector(), App.Rotation(direction, angle), point)
+             now = dict(shapes)
+             for m in movers:
+-                moved = shapes[m].copy()
++                moved = shapes[m].translated(App.Vector())  # the same shape, placed anew (not copied)
+                 moved.Placement = turn.multiply(shapes[m].Placement)
+                 now[m] = moved
+             near = {(m, f) for m, f in wanted if now[m].BoundBox.intersect(now[f].BoundBox)}
+@@ -4014,9 +4014,9 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+         delta = d * t
+         moved = {}
+         for m in movers:
+-            s = shapes[m].copy()
+-            s.translate(delta)
+-            moved[m] = s
++            # moved, not copied: the same shape at another place (the picture of each frame
++            # meshes a shape once, by the shape it was made from)
++            moved[m] = shapes[m].translated(delta)
+         overlaps, clash = [], []
+         if not check:
+             out = {"position": round(t, 4) + 0.0, "overlaps": [], "floating": [], "clean": True}
+-- 
+2.43.0
+
