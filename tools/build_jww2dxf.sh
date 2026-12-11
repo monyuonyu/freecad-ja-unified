@@ -8,7 +8,7 @@ OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 TARGET=${2:-linux}
 # the branch jww-write: the Jw_cad writer (dxf2jww) before its release (0.2.0)
 VERSION=jww-write
-COMMIT=cdb77b55fc18b3af8ee40f2b58be0e87be99ee29
+COMMIT=55199e392ba134dc97da6fb8fa7e81a649253def
 URL=https://github.com/monyuonyu/jww-tools.git
 
 WORK=$(mktemp -d)
