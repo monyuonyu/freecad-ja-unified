@@ -1,0 +1,142 @@
+From 7a6b5b2e655c7809da352e1cf5da7e954dcac67c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 10:30:08 +0900
+Subject: [PATCH 899/899] Sweep video only without the contact preparation, the
+ slow parts of a cable's grid said by name, lines of a .FCStd drawing in their
+ colour to STEP/IGES, IFC buildings not a DWG layer
+
+- --sweep-video-only: the fixed parts near the movers are not prepared nor
+  checked for contact (most of the time of a video of a model of 182 parts).
+- --cables: a part taking over 5 s to place on the grid is said by name, and
+  a timeout names the slowest parts.
+- STEP/IGES: an object of lines keeps its line colour, not the grey shape
+  colour kept with it.
+- DWG: the IfcSite/IfcBuilding/IfcBuildingStorey holding an IFC's parts is
+  not their layer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CableRoute.py  | 19 +++++++++++++++++--
+ src/Mod/Unified/CliExport.py   | 18 +++++++++++++++---
+ src/Mod/Unified/DesignCheck.py |  5 ++++-
+ src/Mod/Unified/DwgPlan.py     |  8 ++++++++
+ 4 files changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Unified/CableRoute.py b/src/Mod/Unified/CableRoute.py
+index cb847d1df..fd03dc4f1 100644
+--- a/src/Mod/Unified/CableRoute.py
++++ b/src/Mod/Unified/CableRoute.py
+@@ -1124,19 +1124,34 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+         total = len(obstacles)
+         if progress:
+             progress("配線 %s: 格子 %d×%d×%d（%.1f mm 角）に部品 %d 個を置く …" % ((name,) + grid.n + (h, total)))
++        slow = []  # (seconds, label) of the parts that took long to place
+         for k, (n, sh) in enumerate(obstacles.items()):
+             now = time.monotonic()
+             if progress and now - said > 5.0:
+                 said = now
+                 progress("配線 %s: 格子に部品を置いています %d/%d（%.0f 秒）" % (name, k, total, now - t0))
+             if now > limit:
+-                issues.append(_issue(ERROR, "timeout", "時間切れ（%.0f 秒）: 格子に部品を置く途中（%d/%d 個）。region で範囲を絞るか、"
+-                                     "time_limit を延ばすか、resolution を粗く" % (co["time_limit"], k, total)))  # fmt: skip
++                worst = "、".join("%s %.0f 秒" % (lb, sec) for sec, lb in sorted(slow, reverse=True)[:3])
++                issues.append(_issue(ERROR, "timeout", "時間切れ（%.0f 秒）: 格子に部品を置く途中（%d/%d 個）%s。region で範囲を絞るか、"
++                                     "time_limit を延ばすか、resolution を粗く" % (
++                                         co["time_limit"], k, total,
++                                         "。時間のかかった部品: " + worst if worst else "")))  # fmt: skip
+                 rep["seconds"] = _r(time.monotonic() - t0)
+                 return rep, None
++            began = time.monotonic()
+             pts = surface_points(sh, s)
+             if len(pts) > MAX_SAMPLES:
+                 pts = surface_points(sh, s * math.sqrt(len(pts) / float(MAX_SAMPLES)))
++            took = time.monotonic() - began
++            if took > 5.0:
++                # one part can take minutes (a big part with many curved faces): said by name, so
++                # the progress does not just stop (trial 2026-12)
++                o = doc.getObject(n.split("#")[0]) if doc is not None else None
++                lb = o.Label if o is not None else n
++                slow.append((took, lb))
++                if progress:
++                    progress("配線 %s: %s を置くのに %.0f 秒（%d/%d）" % (name, lb, took, k + 1, total))
++                    said = time.monotonic()
+             grid.mark(pts, Rg + s * 0.5, grid.blocked)
+             samples[n] = pts
+         grid.reach = Rg
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 14adfbfae..1f458f24e 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -857,12 +857,24 @@ def colors_with_lines(doc):
+     if doc is None:
+         return None
+     out = colors(doc)
+-    have = {o.Name for o, _ in out}
+-    for name, col in line_colors(doc).items():
++    lines = {}
++    try:
++        import KeepGuiData  # the colours of the .FCStd's view data (a drawing saved by the GUI)
++
++        for name, kept in KeepGuiData.view_colors(doc).items():
++            if kept.get("LineColor"):
++                lines[name] = tuple(kept["LineColor"][:3])
++    except Exception:  # noqa: BLE001
++        pass
++    lines.update(line_colors(doc))
++    for name, col in lines.items():
+         o = doc.getObject(name)
+-        if name in have or o is None or not o.isDerivedFrom("Part::Feature") or o.Shape.isNull():
++        if o is None or not o.isDerivedFrom("Part::Feature") or o.Shape.isNull():
+             continue
+         if o.Shape.Edges and not o.Shape.Faces:
++            # an object of lines: its line colour (the shape colour kept with it is the grey
++            # default of its faces, which it has none of)
++            out = [(ob, cs) for ob, cs in out if ob.Name != name]
+             out.append((o, [tuple(col[:3])]))
+     return out
+ 
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 9b5c52ad7..d9daa5f9c 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -3988,7 +3988,10 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+             bb = App.BoundBox(shapes[m].BoundBox)
+             bb.move(d * t)
+             swept.add(bb)
+-    near = [f for f in fixed if _grown(swept, ctol).intersect(shapes[f].BoundBox)]
++    # the video only (--sweep-video-only): nothing measured, nor prepared (the contacts of the
++    # fixed parts near the movers took most of the time of a video of a model of 182 parts; trial
++    # 2026-12)
++    near = [f for f in fixed if _grown(swept, ctol).intersect(shapes[f].BoundBox)] if check else []
+     prep = {n: _Prepared(shapes[n]) for n in near}
+     # the fixed parts near the movers held by no other fixed part: they may come to touch nothing
+     # as the movers go (a belt on its idler)
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index 90f5355ab..e24b4c891 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -713,6 +713,9 @@ def repeated_labels(doc):
+     return out
+ 
+ 
++_IFC_SPATIAL = ("IfcProject", "IfcSite", "IfcBuilding", "IfcBuildingStorey")
++
++
+ def group_path(obj, layers=None, repeated=None, used=None):
+     """The layer of an object: its Draft layer, or the labels of the groups it is in ("A-B"), or
+     "0". layers: draft_layers() of its document, repeated: repeated_labels() of it (looked up
+@@ -740,6 +743,11 @@ def group_path(obj, layers=None, repeated=None, used=None):
+         if g is None or g.Name in seen:
+             break
+         seen.add(g.Name)
++        if getattr(g, "IfcType", "") in _IFC_SPATIAL or getattr(g, "IfcClass", "") in _IFC_SPATIAL \
++                or getattr(g, "Class", "") in _IFC_SPATIAL:
++            # the site, building and storeys of an IFC hold every element: not a layer (the part
++            # of an IFC went on the layer "Default Building", not its own; conversion survey 2026-12)
++            continue
+         names.append(given(g.Label))
+     if not names:
+         return "0"
+-- 
+2.43.0
+
