@@ -1,0 +1,268 @@
+# 画面ありの FreeCAD の中で一連の操作を流し、窓が止まった時間を測る。
+#   FH_MODEL=<file> FH_KIND=<kind> FH_OUT=<dir> freecad hunt.py
+# 測るもの:
+#   - 各操作そのものにかかった時間（その間、窓は応答していない）
+#   - 操作が終わったあとの待ち時間の間に起きた止まり（後から走る処理・描画）
+# 20 ms ごとの時計が止まっていたら、Python の呼び出し場所を faulthandler で書き出す。
+# C++ の呼び出し場所は外の見張り（sampler.py）が gdb で拾う（心拍ファイルを見る）。
+import faulthandler
+import json
+import os
+import random
+import time
+import traceback
+
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtCore, QtWidgets
+
+MODEL = os.environ["FH_MODEL"]
+KIND = os.environ.get("FH_KIND", "boxes")
+OUT = os.environ.get("FH_OUT", "/tmp/fh")
+os.makedirs(OUT, exist_ok=True)
+RES = open(os.path.join(OUT, "steps.jsonl"), "a")
+STK = open(os.path.join(OUT, "pystacks.txt"), "a")
+BEAT = os.path.join(OUT, "beat")
+STEP = os.path.join(OUT, "step")
+with open(os.path.join(OUT, "pid"), "w") as f:
+    f.write(str(os.getpid()))
+
+AFTER_MS = 1500
+rnd = random.Random(7)
+state = {"last": time.perf_counter(), "phase": "start", "gaps": [], "ticks": 0, "modals": []}
+
+
+def set_phase(name):
+    state["phase"] = name
+    with open(STEP + ".tmp", "w") as f:
+        f.write(name)
+    os.replace(STEP + ".tmp", STEP)
+    STK.write("=== %s\n" % name)
+    STK.flush()
+
+
+def tick():
+    now = time.perf_counter()
+    gap = now - state["last"]
+    state["last"] = now
+    if gap > 0.1:
+        state["gaps"].append(round(gap * 1000))
+    faulthandler.dump_traceback_later(0.5, repeat=True, file=STK)
+    state["ticks"] += 1
+    if state["ticks"] % 5 == 0:
+        with open(BEAT, "w") as f:
+            f.write("%.3f" % time.time())
+    if state["ticks"] % 25 == 0:
+        w = QtWidgets.QApplication.activeModalWidget()
+        if w is not None:
+            state["modals"].append("%s: %s" % (type(w).__name__, w.windowTitle()))
+            w.close()
+
+
+timer = QtCore.QTimer()
+timer.setInterval(20)
+timer.timeout.connect(tick)
+timer.start()
+
+
+def doc():
+    return App.ActiveDocument
+
+
+def view():
+    return Gui.ActiveDocument.ActiveView if Gui.ActiveDocument else None
+
+
+def objs():
+    return doc().Objects if doc() else []
+
+
+def open_model():
+    if MODEL.lower().endswith((".step", ".stp")):
+        import Import
+        d = App.newDocument("imported")
+        Import.insert(MODEL, d.Name)
+    else:
+        App.openDocument(MODEL)
+
+
+def rotate():
+    v = view()
+    for k in range(12):
+        a = k * 30
+        v.setCameraOrientation(App.Rotation(App.Vector(1, 1, 0.3), a).Q)
+        QtWidgets.QApplication.processEvents()
+
+
+def select_some():
+    os_ = [o for o in objs() if hasattr(o, "Shape") or o.TypeId == "App::Link"]
+    for o in rnd.sample(os_, min(25, len(os_))):
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(o)
+        QtWidgets.QApplication.processEvents()
+    Gui.Selection.clearSelection()
+
+
+def preselect_some():
+    os_ = [o for o in objs() if hasattr(o, "Shape")]
+    for o in rnd.sample(os_, min(25, len(os_))):
+        sub = "Face1" if o.TypeId != "App::Link" and getattr(o.Shape, "Faces", None) else ""
+        Gui.Selection.setPreselection(o, sub)
+        QtWidgets.QApplication.processEvents()
+    Gui.Selection.clearPreselection()
+
+
+def toggle_all():
+    for o in objs():
+        if o.ViewObject:
+            o.ViewObject.Visibility = not o.ViewObject.Visibility
+
+
+def move_one():
+    cand = [o for o in objs() if hasattr(o, "Placement") and o.TypeId != "PartDesign::Body"]
+    if not cand:
+        return
+    o = cand[len(cand) // 2]
+    d = doc()
+    d.openTransaction("move")
+    o.Placement.Base = o.Placement.Base + App.Vector(5, 0, 0)
+    d.commitTransaction()
+    d.recompute()
+
+
+def touch_all():
+    for o in objs():
+        o.touch()
+    doc().recompute()
+
+
+def edit_sketch():
+    sk = [o for o in objs() if o.TypeId == "Sketcher::SketchObject"]
+    if not sk:
+        return
+    Gui.ActiveDocument.setEdit(sk[0].Name)
+    for _ in range(10):
+        QtWidgets.QApplication.processEvents()
+    Gui.ActiveDocument.resetEdit()
+
+
+def save_as():
+    doc().saveAs(os.path.join(OUT, "saved.FCStd"))
+
+
+def export_step():
+    import Import
+    Import.export([o for o in objs() if hasattr(o, "Shape")][:300], os.path.join(OUT, "out.step"))
+
+
+def export_stl():
+    import Mesh
+    Mesh.export([o for o in objs() if hasattr(o, "Shape")][:300], os.path.join(OUT, "out.stl"))
+
+
+def close_all():
+    for n in list(App.listDocuments()):
+        App.closeDocument(n)
+
+
+def reopen():
+    App.openDocument(os.path.join(OUT, "saved.FCStd"))
+
+
+def workbench_steps():
+    names = sorted(n for n in Gui.listWorkbenches() if n not in ("NoneWorkbench",))
+    return [("workbench " + n, (lambda n=n: Gui.activateWorkbench(n))) for n in names]
+
+
+STEPS = [
+    ("open", open_model),
+    ("fit all", lambda: Gui.runCommand("Std_ViewFitAll")),
+    ("view isometric", lambda: Gui.runCommand("Std_ViewIsometric")),
+    ("view top", lambda: Gui.runCommand("Std_ViewTop")),
+    ("rotate x12", rotate),
+    ("preselect x25", preselect_some),
+    ("select x25", select_some),
+    ("select all", lambda: Gui.runCommand("Std_SelectAll")),
+    ("clear selection", Gui.Selection.clearSelection),
+    ("wireframe", lambda: Gui.runCommand("Std_DrawStyle", 2)),
+    ("as is", lambda: Gui.runCommand("Std_DrawStyle", 0)),
+    ("hide all", toggle_all),
+    ("show all", toggle_all),
+    ("move one", move_one),
+    ("undo", lambda: Gui.runCommand("Std_Undo")),
+    ("redo", lambda: Gui.runCommand("Std_Redo")),
+    ("touch+recompute all", touch_all),
+    ("edit sketch", edit_sketch),
+    ("save as", save_as),
+    ("export STEP", export_step),
+    ("export STL", export_stl),
+] + workbench_steps() + [
+    ("close", close_all),
+    ("reopen saved", reopen),
+    ("fit all again", lambda: Gui.runCommand("Std_ViewFitAll")),
+    ("close again", close_all),
+]
+
+
+def gdb_paused(w0, w1):
+    """外の見張りが gdb で止めていた時間のうち、[w0, w1] に重なる分（ms）。"""
+    total = 0.0
+    try:
+        with open(os.path.join(OUT, "gdbpause")) as f:
+            for ln in f:
+                a, d = map(float, ln.split())
+                total += max(0.0, min(w1, a + d) - max(w0, a))
+    except (OSError, ValueError):
+        pass
+    return round(total * 1000)
+
+
+def run(i=0):
+    if i >= len(STEPS):
+        timer.stop()
+        faulthandler.cancel_dump_traceback_later()
+        RES.write(json.dumps({"kind": KIND, "step": "_done", "ms": 0}) + "\n")
+        RES.close()
+        STK.close()
+        os._exit(0)
+    name, fn = STEPS[i]
+    state["gaps"] = []
+    set_phase("step: " + name)
+    t = time.perf_counter()
+    w0 = time.time()
+    err = ""
+    try:
+        fn()
+        QtWidgets.QApplication.processEvents()
+    except BaseException as e:  # Base.FreeCADAbort is not an Exception
+        err = "%s: %s" % (type(e).__name__, e)
+        traceback.print_exc()
+    ms = round((time.perf_counter() - t) * 1000)
+    w1 = time.time()
+    state["last"] = time.perf_counter()
+    set_phase("after: " + name)
+    inside = list(state["gaps"])
+    state["gaps"] = []
+
+    def finish():
+        paused = gdb_paused(w0, w1)
+        rec = {"kind": KIND, "step": name, "ms": max(ms - paused, 0), "gdb_ms": paused, "inside": inside,
+               "after": list(state["gaps"]), "modals": list(state["modals"])}
+        if err:
+            rec["error"] = err
+        state["modals"] = []
+        RES.write(json.dumps(rec) + "\n")
+        RES.flush()
+        run(i + 1)
+
+    QtCore.QTimer.singleShot(AFTER_MS, finish)
+
+
+def begin():
+    mw = Gui.getMainWindow()
+    mw.resize(1500, 950)
+    mw.show()
+    run()
+
+
+QtCore.QTimer.singleShot(4000, begin)

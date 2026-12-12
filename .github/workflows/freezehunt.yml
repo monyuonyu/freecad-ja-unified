@@ -1,0 +1,122 @@
+name: Freeze hunt (GUI)
+
+# リリースの AppImage を画面あり（xvfb）で動かし、合成モデルに一連の操作をして
+# 窓が止まる時間を測る。止まっている間の呼び出し場所は gdb で拾う。
+# 実在の図面は使わない（tools/freezehunt/models.py がその場で作る）。
+# 結果: Actions の Summary と成果物 freezehunt-report。
+# 使い方: Actions の「Freeze hunt (GUI)」から、タグを入れて実行する（リリースとは無関係）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag whose Linux AppImage is tested"
+        default: "v0.10.9"
+      kinds:
+        description: "Model kinds (space separated)"
+        default: "boxes overlap param body links nested mesh bigface sketch step"
+      sizes:
+        description: "Sizes (S M L)"
+        default: "S M L"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          ks = "${{ inputs.kinds }}".split(); ss = "${{ inputs.sizes }}".split()
+          print("matrix=" + json.dumps({"include": [{"kind": k, "size": s} for k in ks for s in ss]}))
+          EOF
+
+  hunt:
+    needs: plan
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/freezehunt
+      - name: System packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb gdb libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-cursor0 libxcb-shape0 \
+            libegl1 libgl1 libglu1-mesa libfuse2 > /dev/null
+      - name: Download the AppImage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p "*Linux*.AppImage"
+          chmod +x ./*.AppImage
+          ./*.AppImage --appimage-extract > /dev/null
+          ls squashfs-root/usr/bin | grep -i freecad
+      - name: Make the model
+        run: |
+          set -euo pipefail
+          ext=FCStd; [ "${{ matrix.kind }}" = step ] && ext=step
+          echo "MODEL=$PWD/model.$ext" >> "$GITHUB_ENV"
+          /usr/bin/time -f "model made in %e s, %M KB" \
+            ./squashfs-root/usr/bin/freecadcmd tools/freezehunt/models.py -- \
+            "${{ matrix.kind }}" "${{ matrix.size }}" "$PWD/model.$ext" 2>&1 | tail -5
+      - name: Hunt
+        env:
+          FH_KIND: ${{ matrix.kind }}-${{ matrix.size }}
+          LANG: C.UTF-8
+        run: |
+          set -uo pipefail
+          export FH_MODEL="$MODEL" FH_OUT="$PWD/out/${{ matrix.kind }}-${{ matrix.size }}"
+          mkdir -p "$FH_OUT"
+          export HOME=$(mktemp -d)
+          python3 tools/freezehunt/sampler.py "$FH_OUT" 300 &
+          SAMPLER=$!
+          timeout 75m xvfb-run -a -s "-screen 0 1600x1000x24" \
+            ./squashfs-root/usr/bin/freecad tools/freezehunt/hunt.py > "$FH_OUT/freecad.log" 2>&1
+          echo "freecad exit $?"
+          sleep 2; kill $SAMPLER 2>/dev/null || true
+          tail -20 "$FH_OUT/freecad.log"
+          cat "$FH_OUT/steps.jsonl" | cut -c1-200
+          rm -f "$FH_OUT"/saved.FCStd "$FH_OUT"/out.step "$FH_OUT"/out.stl "$FH_OUT"/saved.FCStd1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fh-${{ matrix.kind }}-${{ matrix.size }}
+          path: out/
+          retention-days: 14
+
+  report:
+    needs: hunt
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/freezehunt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fh-*
+          path: all
+          merge-multiple: true
+      - name: Summarize
+        run: |
+          python3 tools/freezehunt/summarize.py all report.md findings.json > /dev/null
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freezehunt-report
+          path: |
+            report.md
+            findings.json
+            all/
+          retention-days: 30
