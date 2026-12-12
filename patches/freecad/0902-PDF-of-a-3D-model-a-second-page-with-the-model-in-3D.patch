@@ -1,0 +1,1219 @@
+From 57d23025ed9f93b7e7485ca85ad7a7a660acd7f8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 11 Dec 2026 22:27:40 +0900
+Subject: [PATCH 902/902] PDF of a 3D model: a second page with the model in 3D
+ (U3D), turned in Adobe Acrobat Reader
+
+U3dWriter: U3D (ECMA-363 4th edition) in pure Python: file header, a node chain per part (model
+node and shading modifier, a shader list per colour) and group nodes for the assemblies, the CLOD
+mesh declaration and its base mesh (the whole mesh, no resolution updates), lit texture shaders
+and materials, the bit encoding of clause 10 (the arithmetic coder of Annex A; the bytes of the
+reference encoder's base meshes are made again identically). embed_in_pdf adds a page by an
+incremental update: the 3D annotation with the U3D stream, isometric, front, top and right
+views (C2W, CO), activation on opening the page and an appearance drawn from the triangles.
+
+_model_pdf (-o x.pdf of a 3D model, --export-drawings of a model) adds it after the three views
+(CliMeshWriters.parts: the parts with the colours of their faces); when it cannot, the drawing
+alone is written and one line says why. Drawings (DXF, SVG, pages) get none.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt   |   1 +
+ src/Mod/Unified/CliWriters.py    |  44 +-
+ src/Mod/Unified/TestCliExport.py | 256 ++++++++++
+ src/Mod/Unified/U3dWriter.py     | 828 +++++++++++++++++++++++++++++++
+ 4 files changed, 1128 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/Unified/U3dWriter.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 9e1293b7b..1fab862ad 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -42,6 +42,7 @@ set(Unified_Scripts
+     DwgPlan.py
+     importMeshFormats.py
+     CliMeshWriters.py
++    U3dWriter.py
+     CliDrawingMesh.py
+     DwgPlanSample.py
+     TestDwgPlan.py
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index fbc914295..853e2047b 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -8,7 +8,8 @@
+ - .pdf: a document with drawing pages writes its first page (--export-drawings writes them all);
+   a 3D model gets a drawing made for it: the front, top and right views at a standard scale that
+   fits the sheet, the front at the largest flat face, with the center lines, the outer sizes, the
+-  holes and the title block of DrawingAuto (as Make Drawing in the GUI). A 2D drawing (DXF, DWG,
++  holes and the title block of DrawingAuto (as Make Drawing in the GUI), and a second page with the
++  model in 3D (U3D, which Adobe Acrobat Reader turns; other readers show its picture). A 2D drawing (DXF, DWG,
+   Jw_cad, SVG, Draft) is written as it is, 1:1 on a page of its size.
+ - .svg: a 3D model as the hidden-line view of --export-svg (isometric, the faces in their colours);
+   a 2D drawing by importSVG, as the GUI writes it, also without the GUI.
+@@ -528,6 +529,7 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     import DrawingPdf
+ 
+     objs = CliExport.objects(doc, "model.step")
++    chosen = list(objs)
+     objs = CliExport._meshes_as_shapes(doc, objs, path, notice=False)  # TechDraw draws shapes
+     shapes = [CliExport._shape(o) for o in objs]
+     shapes = [s for s in shapes if s is not None and (s.Faces or s.Edges)]
+@@ -577,9 +579,49 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     if not added.get("fits", True):
+         App.Console.PrintWarning("%s: the views and their sizes do not fit the sheet at the smallest scale\n"
+                                  % os.path.basename(path))
++    for pdf in [w for w in (written if isinstance(written, list) else [written]) if _ext(w) == "pdf"]:
++        try:
++            page, triangles, count = add_3d_page(doc, chosen, pdf)
++            App.Console.PrintMessage("%s: page %d: the model in 3D (U3D, %d triangles in %d part%s), turned in Adobe "
++                                     "Acrobat Reader\n" % (os.path.basename(pdf), page, triangles, count,
++                                                            "" if count == 1 else "s"))  # fmt: skip
++        except Exception as e:  # noqa: BLE001  (the drawing is written: said, not raised)
++            App.Console.PrintWarning("%s: the model in 3D was not added (%s); the drawing alone is written\n"
++                                     % (os.path.basename(pdf), e))
+     return written
+ 
+ 
++U3D_TRIANGLES = 1000000  # more is long to write in Python (about a minute) and heavy for a PDF viewer
++
++
++def add_3d_page(doc, objs, pdf):
++    """Add a page to the PDF pdf with the objects objs in 3D (a PDF 3D annotation of U3D): each
++    part (a leaf of objs, CliMeshWriters.parts: tessellated at the export tolerance in the
++    document's coordinates, with the colours of its faces) a node of its own, the App::Parts it is
++    in group nodes. Returns (the number of the page, triangles, parts)"""
++    import CliMeshWriters
++    import U3dWriter
++
++    parts = CliMeshWriters.parts(doc, objs)
++    if not parts:
++        raise RuntimeError("no faces to tessellate")
++    triangles = sum(len(p.triangles) for p in parts)
++    if triangles > U3D_TRIANGLES:
++        raise RuntimeError("%d triangles, more than %d" % (triangles, U3D_TRIANGLES))
++    prefixes = []
++    for p in parts:
++        for k in range(1, len(p.path) + 1):
++            if p.path[:k] not in prefixes:
++                prefixes.append(p.path[:k])
++    names = U3dWriter.unique_names([q[-1] for q in prefixes] + [p.name for p in parts])
++    group_of = dict(zip(prefixes, names))
++    groups = [(group_of[q], group_of.get(q[:-1], "")) for q in prefixes]
++    meshes = [U3dWriter.mesh_from_triangles(n, p.points, p.triangles, p.colours, parent=group_of.get(p.path, ""))
++              for n, p in zip(names[len(prefixes):], parts)]  # fmt: skip
++    page = U3dWriter.embed_in_pdf(pdf, meshes, U3dWriter.write(meshes, groups))
++    return page, triangles, len(meshes)
++
++
+ def _drawing_pdf(doc, path):
+     """The 2D drawing 1:1 on a page of its size: the SVG of importSVG, drawn into a PDF by Qt in a
+     FreeCADCmd started for it (Qt draws only with a GUI application, which FreeCADCmd has not)"""
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 019dd7019..be3a02953 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -75,6 +75,189 @@ def make_assembly(doc):
+     return asm
+ 
+ 
++# ------------------------------------------------- a U3D read back (ECMA-363), for the 3D of a PDF
++U3D_STATIC = 0x400  # a static context of range R is U3D_STATIC + R (Annex A.3.5)
++_SWAP8 = bytes(int("{:08b}".format(i)[::-1], 2) for i in range(256))
++
++
++class U3dBits:
++    """The bit decoding of ECMA-363 Annex A.3.2 (BitStreamRead) over the Data of a block"""
++
++    def __init__(self, data):
++        self.data, self.pos, self.low, self.high, self.underflow = data, 0, 0, 0xFFFF, 0
++        self.hist = {}  # dynamic context -> {symbol: count}
++
++    def _dynamic(self, c):
++        return c < U3D_STATIC and c != 0
++
++    def _total(self, c):
++        if self._dynamic(c):
++            return sum(self.hist[c].values()) if c in self.hist else 1
++        return 256 if c == 0 else c - U3D_STATIC
++
++    def _cum(self, c, s):
++        if self._dynamic(c):
++            return sum(v for k, v in self.hist.get(c, {}).items() if k < s)
++        return s - 1
++
++    def _freq(self, c, s):
++        if self._dynamic(c):
++            return self.hist[c].get(s, 0) if c in self.hist else int(s == 0)
++        return 1
++
++    def _add(self, c, s):
++        if not self._dynamic(c) or s >= 0xFFFF:
++            return
++        h = self.hist.setdefault(c, {0: 1})
++        if sum(h.values()) >= 0x1FFF:
++            for k in h:
++                h[k] >>= 1
++            h[0] += 1
++        h[s] = h.get(s, 0) + 1
++
++    def _bit(self, i):
++        return (self.data[i >> 3] >> (i & 7)) & 1 if (i >> 3) < len(self.data) else 0
++
++    def _symbol(self, c):
++        code = self._bit(self.pos)
++        for k in range(15):
++            code = (code << 1) | self._bit(self.pos + 1 + self.underflow + k)
++        total, rng = self._total(c), self.high + 1 - self.low
++        f = (total * (1 + code - self.low) - 1) // rng
++        if self._dynamic(c):
++            sym, acc = 0, 0
++            for k in sorted(self.hist.get(c, {0: 1})):
++                n = self.hist.get(c, {0: 1})[k]
++                if acc <= f < acc + n:
++                    sym = k
++                    break
++                acc += n
++        else:
++            sym = f + 1
++        cum, freq = self._cum(c, sym), self._freq(c, sym)
++        high = self.low - 1 + rng * (cum + freq) // total
++        low = self.low + rng * cum // total
++        self._add(c, sym)
++        n = (4, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0)[((low >> 12) ^ (high >> 12)) & 0xF]
++        low = (low & (0xFFFF >> n)) << n
++        high = ((high & (0xFFFF >> n)) << n) | ((1 << n) - 1)
++        while (low & 0x8000) == (high & 0x8000):
++            low, high = (low & 0x7FFF) << 1, ((high & 0x7FFF) << 1) | 1
++            n += 1
++        saved_low, saved_high = low & 0x8000, high & 0x8000
++        if n:
++            n += self.underflow
++            self.underflow = 0
++        while low & 0x4000 and not high & 0x4000:
++            low, high = (low & 0x3FFF) << 1, ((high & 0x3FFF) << 1) | 1
++            self.underflow += 1
++        self.low, self.high = low | saved_low, high | saved_high
++        self.pos += n
++        return sym
++
++    def u8(self):
++        return _SWAP8[self._symbol(0) - 1]
++
++    def u32(self):
++        return sum(self.u8() << (8 * k) for k in range(4))
++
++    def f32(self):
++        import struct
++
++        return struct.unpack("<f", struct.pack("<I", self.u32()))[0]
++
++    def string(self):
++        n = self.u8() | (self.u8() << 8)
++        return bytes(self.u8() for _ in range(n)).decode("utf-8")
++
++    def cu32(self, c):
++        if c != 0 and c < U3D_STATIC + 0x3FFF:
++            s = self._symbol(c)
++            if s:
++                return s - 1
++            v = self.u32()
++            self._add(c, v + 1)
++            return v
++        return self.u32()
++
++
++def u3d_blocks(data, at=0):
++    """[(block type, data)] from at to the end; raises when the sizes do not end at the end"""
++    import struct
++
++    out = []
++    while at < len(data):
++        t, n, meta = struct.unpack_from("<III", data, at)
++        out.append((t, data[at + 12:at + 12 + n]))
++        at += 12 + n + (-n) % 4 + meta + (-meta) % 4
++    if at != len(data):
++        raise ValueError("the blocks do not end at the end of the file")
++    return out
++
++
++def read_u3d(data):
++    """{"header": (type, declaration size, file size), "order": [block types], "nodes": [(chain
++    name, [types])], "meshes": {name: {"faces", "positions", "decoded faces", "flush"}},
++    "materials": {name: diffuse}} of a U3D"""
++    import struct
++
++    top = u3d_blocks(data)
++    out = {"order": [t for t, _ in top], "nodes": [], "meshes": {}, "materials": {}}
++    head = top[0][1]
++    out["header"] = (top[0][0],) + struct.unpack_from("<IQ", head, 8)
++    declared = {}
++    for t, d in top[1:]:
++        r = U3dBits(d)
++        if t == 0xFFFFFF14:  # a modifier chain
++            name, kind, attributes = r.string(), r.u32(), r.u32()
++            at = r.pos // 8
++            at += (-at) % 4 + 4
++            inner = u3d_blocks(d, at)
++            if kind == 0:
++                out["nodes"].append((name, [it for it, _ in inner]))
++            for it, idata in inner:
++                if it == 0xFFFFFF31:  # CLOD mesh declaration
++                    q = U3dBits(idata)
++                    q.string()
++                    q.u32()
++                    attrs, faces, positions, normals = q.u32(), q.u32(), q.u32(), q.u32()
++                    declared[name] = {"faces": faces, "positions": positions, "normals": normals,
++                                      "exclude normals": attrs & 1, "colours": [q.u32() for _ in range(3)]}
++        elif t == 0xFFFFFF54:
++            name = r.string()
++            r.u32()
++            [r.f32() for _ in range(3)]
++            out["materials"][name] = tuple(round(r.f32(), 3) for _ in range(3))
++        elif t == 0xFFFFFF3B:  # the base mesh (no colours nor texture coordinates here)
++            name = r.string()
++            r.u32()
++            nf, npos, nn = r.u32(), r.u32(), r.u32()
++            assert [r.u32() for _ in range(3)] == [0, 0, 0]
++            [r.f32() for _ in range(3 * (npos + nn))]
++            faces = []
++            for _ in range(nf):
++                r.cu32(1)  # cShading
++                faces.append(tuple((r.cu32(U3D_STATIC + npos), r.cu32(U3D_STATIC + nn)) for _ in range(3)))
++            m = dict(declared[name])
++            m.update({"base faces": nf, "base positions": npos, "decoded faces": faces, "flush": r.u32()})
++            out["meshes"][name] = m
++    return out
++
++
++def u3d_of_pdf(path):
++    """(the PDF, the U3D of its 3D annotation, decoded)"""
++    import zlib
++
++    with open(path, "rb") as f:
++        pdf = f.read()
++    m = re.search(rb"<<[^>]*/Subtype /U3D[^>]*>>\nstream\n", pdf)
++    if not m:
++        return pdf, None
++    n = int(re.search(rb"/Length (\d+)", m.group(0)).group(1))
++    data = pdf[m.end():m.end() + n]
++    return pdf, zlib.decompress(data) if b"FlateDecode" in m.group(0) else data
++
++
+ class SelectionTest(unittest.TestCase):
+     def setUp(self):
+         self.doc = App.newDocument("CliExportSel")
+@@ -1795,3 +1978,76 @@ class ConversionDetailsTest(unittest.TestCase):
+         with open(out, encoding="utf-8") as f:
+             faces = f.read().upper().count("IFCFACE(")
+         self.assertGreater(faces, 16, log)
++
++
++    def _u3d_expected(self, src):
++        """{label: (triangles, points)} of the parts of src as -o tessellates them"""
++        import CliMeshWriters
++        import Import
++
++        doc = App.newDocument("CliExportU3dRef")
++        try:
++            Import.insert(src, doc.Name)
++            parts = CliMeshWriters.parts(doc, CliExport.objects(doc, "model.step"))
++            return {p.name: (len(p.triangles), len(p.points)) for p in parts}
++        finally:
++            App.closeDocument(doc.Name)
++
++    def test_pdf_of_a_model_has_its_3d(self):
++        # the drawing first, then a page with a 3D annotation of U3D (Adobe Acrobat Reader turns
++        # it); each part a node with its colour, the mesh as it was tessellated
++        import Import
++
++        doc = App.newDocument("CliExportU3d")
++        try:
++            red = doc.addObject("Part::Feature", "Plate")
++            red.Shape = Part.makeBox(60, 40, 5)
++            blue = doc.addObject("Part::Feature", "Pin")
++            blue.Shape = Part.makeCylinder(4, 30, V(30, 20, 5))
++            src = os.path.join(self.tmp, "two.step")
++            Import.export([red, blue], src, colors=[(red, [(1.0, 0.0, 0.0)]), (blue, [(0.0, 0.0, 1.0)])])
++        finally:
++            App.closeDocument(doc.Name)
++        out = os.path.join(self.tmp, "two.pdf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        self.assertIn("page 2: the model in 3D", log)
++        pdf, u3d = u3d_of_pdf(out)
++        self.assertTrue(pdf.startswith(b"%PDF-1.7"))
++        self.assertEqual(len(re.findall(rb"/Type /Page\b", pdf)), 2)  # the drawing and the 3D
++        self.assertRegex(pdf, rb"/Type /Annot /Subtype /3D /Rect")
++        for key in (rb"/3DD \d+ 0 R", rb"/3DV \d+ 0 R", rb"/3DA << /A /PO", rb"/AP << /N \d+ 0 R", rb"/C2W \[",
++                    rb"/CO [0-9.]+"):  # fmt: skip
++            self.assertRegex(pdf, key)
++        self.assertIsNotNone(u3d)
++        got = read_u3d(u3d)
++        self.assertEqual(got["header"][0], 0x00443355)
++        self.assertEqual(got["header"][2], len(u3d))  # the file size
++        self.assertEqual(u3d[:4], b"U3D\0")
++        expected = self._u3d_expected(src)
++        self.assertEqual(sorted(got["meshes"]), sorted(expected))
++        for name, (triangles, points) in expected.items():
++            m = got["meshes"][name]
++            self.assertEqual((m["faces"], m["positions"]), (triangles, points), name)
++            self.assertEqual((m["base faces"], m["base positions"]), (triangles, points), name)
++            self.assertEqual(len(m["decoded faces"]), triangles)
++            self.assertTrue(all(p < points and n < m["normals"] for f in m["decoded faces"] for p, n in f))
++            self.assertEqual(m["flush"], 0)  # the coder ends where it should
++        # a model node with its shading per part, a group node for the assembly the STEP has
++        models = sorted(n for n, types in got["nodes"] if types == [0xFFFFFF22, 0xFFFFFF45])
++        self.assertEqual(models, sorted(expected))
++        self.assertTrue(all(types in ([0xFFFFFF22, 0xFFFFFF45], [0xFFFFFF21]) for _, types in got["nodes"]))
++        self.assertIn((1.0, 0.0, 0.0), got["materials"].values())
++        self.assertIn((0.0, 0.0, 1.0), got["materials"].values())
++
++    def test_pdf_of_a_drawing_has_no_3d(self):
++        src = os.path.join(self.tmp, "flat.svg")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="50mm" viewBox="0 0 50 50">'
++                    '<path d="M 0 0 L 50 50" stroke="#000000" fill="none"/></svg>')  # fmt: skip
++        out = os.path.join(self.tmp, "flat.pdf")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        pdf, u3d = u3d_of_pdf(out)
++        self.assertIsNone(u3d)
++        self.assertNotIn(b"/Subtype /3D", pdf)
+diff --git a/src/Mod/Unified/U3dWriter.py b/src/Mod/Unified/U3dWriter.py
+new file mode 100644
+index 000000000..c065c221b
+--- /dev/null
++++ b/src/Mod/Unified/U3dWriter.py
+@@ -0,0 +1,828 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""U3D (ECMA-363, 4th edition) of triangle meshes, and a PDF page holding it as a 3D annotation.
++
++Pure Python (no FreeCAD), so that it is tried without a build. What is written is the least a
++viewer needs to show coloured parts (Adobe Acrobat Reader shows a PDF 3D annotation of it):
++
++  File Header (9.4.1), base profile, UTF-8 names
++  a Modifier Chain (9.4.3) per node: a Group Node (9.5.1) per group of parts (an App::Part), a
++      Model Node (9.5.2) per part with its Shading Modifier (9.7.5), a shader list per colour
++  a Modifier Chain per model resource: the CLOD Mesh Declaration (9.6.1.1) of the part
++  a Lit Texture Shader (9.8.3) and a Material Resource (9.8.4) per colour of a part
++  a Priority Update (9.4.4), then the CLOD Base Mesh Continuation (9.6.1.2) of each part: the
++      whole mesh as the base mesh (Minimum Resolution = Final Maximum Resolution, no resolution
++      updates)
++
++Every block's data goes through the bit encoder of clause 10 (the arithmetic coder of Annex A):
++uncompressed values as U8 symbols of the static context of 256, the shading ids of the faces in
++a dynamic context and their corners' indices in static contexts of the counts of the mesh. There
++are no lights and no views in the file: the PDF's 3D view gives the camera and the lighting.
++
++embed_in_pdf adds a page to a PDF (an incremental update: the pages written are not touched)
++holding the 3D annotation (/Subtype /3D, the U3D stream, its views, the activation on opening the
++page and an appearance drawn from the triangles for readers without 3D).
++"""
++
++import math
++import re
++import struct
++import zlib
++
++FILE_HEADER = 0x00443355
++MODIFIER_CHAIN = 0xFFFFFF14
++GROUP_NODE = 0xFFFFFF21
++MODEL_NODE = 0xFFFFFF22
++CLOD_DECLARATION = 0xFFFFFF31
++CLOD_BASE_MESH = 0xFFFFFF3B
++SHADING_MODIFIER = 0xFFFFFF45
++LIT_TEXTURE_SHADER = 0xFFFFFF53
++MATERIAL = 0xFFFFFF54
++PRIORITY_UPDATE = 0xFFFFFF15
++
++# compression contexts (Annex A.3.5): 0 is the static context of 256 (uncompressed U8), a static
++# context of range R is STATIC_FULL + R, below STATIC_FULL the dynamic (adaptive) ones
++CONTEXT8 = 0
++STATIC_FULL = 0x400
++MAX_RANGE = STATIC_FULL + 0x3FFF
++C_SHADING = 1  # cShading (9.6.1.2.4.6.1)
++
++_HALF = 0x8000
++_QUARTER = 0x4000
++_ELEPHANT = 0x1FFF
++_MAX_SYMBOL = 0xFFFF
++_SWAP8 = bytes(int("{:08b}".format(i)[::-1], 2) for i in range(256))
++
++
++def static_context(r):
++    """The static context of the values 0 .. r - 1 (rBasePositionCount and such)"""
++    return STATIC_FULL + r
++
++
++class _Histograms:
++    """The frequencies of the dynamic contexts (Annex A.3.3); the static ones are uniform"""
++
++    def __init__(self):
++        self.counts = {}  # context -> {symbol: count}, symbol 0 the escape
++
++    @staticmethod
++    def _dynamic(context):
++        return context < STATIC_FULL and context != CONTEXT8
++
++    def total(self, context):
++        if self._dynamic(context):
++            h = self.counts.get(context)
++            return sum(h.values()) if h else 1
++        return 256 if context == CONTEXT8 else context - STATIC_FULL
++
++    def frequency(self, context, symbol):
++        if self._dynamic(context):
++            h = self.counts.get(context)
++            if h is None:
++                return 1 if symbol == 0 else 0
++            return h.get(symbol, 0)
++        return 1
++
++    def cumulative(self, context, symbol):
++        """The frequency of the symbols below symbol"""
++        if self._dynamic(context):
++            h = self.counts.get(context)
++            return sum(c for s, c in h.items() if s < symbol) if h else 0
++        return symbol - 1
++
++    def add(self, context, symbol):
++        if not self._dynamic(context) or symbol >= _MAX_SYMBOL:
++            return
++        h = self.counts.get(context)
++        if h is None:
++            h = self.counts[context] = {0: 1}
++        if sum(h.values()) >= _ELEPHANT:
++            for s in h:
++                h[s] >>= 1
++            h[0] += 1
++        h[symbol] = h.get(symbol, 0) + 1
++
++
++class BitWriter:
++    """The bit encoding of clause 10 (the BitStreamWrite of Annex A.3.1) for the data of a block"""
++
++    def __init__(self):
++        self.out = bytearray()
++        self.byte = 0  # the bits of the byte being written, the first bit the least significant
++        self.bits = 0
++        self.low = 0
++        self.high = 0xFFFF
++        self.underflow = 0
++        self.compressed = False
++        self.hist = _Histograms()
++
++    # ---- bits
++
++    def _symbol(self, context, symbol):
++        """Write symbol (the value + 1) in context; True when the escape symbol was written"""
++        if context == CONTEXT8 or context >= STATIC_FULL:  # static: uniform over the range
++            total = 256 if context == CONTEXT8 else context - STATIC_FULL
++            self._encode(symbol - 1, 1, total)
++            return False
++        hist = self.hist
++        total = hist.total(context)
++        cum = hist.cumulative(context, symbol)
++        freq = hist.frequency(context, symbol)
++        if freq == 0:  # not seen yet in this context: the escape symbol
++            symbol = 0
++            cum = hist.cumulative(context, 0)
++            freq = hist.frequency(context, 0)
++        self._encode(cum, freq, total)
++        hist.add(context, symbol)
++        return symbol == 0
++
++    def _encode(self, cum, freq, total):
++        """Narrow the range to [cum, cum + freq) of total and write the bits it settles (10.4.4)"""
++        low, high = self.low, self.high
++        rng = high + 1 - low
++        high = low - 1 + rng * (cum + freq) // total
++        low = low + rng * cum // total
++        k = 16 - ((high ^ low) & 0xFFFF).bit_length()  # the leading bits high and low agree in
++        if k:
++            # the loop of 10.4.4.4 k times at once: the first bit, the underflow bits (its
++            # opposite), the k - 1 bits after it; written in that order, least significant first
++            top = low >> (16 - k)
++            first = top >> (k - 1)
++            u = self.underflow
++            rest = top & ((1 << (k - 1)) - 1)
++            rest = ((_SWAP8[rest & 0xFF] << 8) | _SWAP8[rest >> 8]) >> (17 - k) if k > 1 else 0
++            value = first | ((0 if first else (1 << u) - 1) << 1) | (rest << (1 + u))
++            self._bits(value, k + u)
++            self.underflow = 0
++            high = ((high << k) & 0xFFFF) | ((1 << k) - 1)
++            low = (low << k) & 0xFFFF
++        while (high & 0x4000) == 0 and (low & 0x4000):  # underflow: the range around the half
++            high = ((high & 0x7FFF) << 1) | 0x8001
++            low = (low << 1) & 0x7FFF
++            self.underflow += 1
++        self.low, self.high = low, high
++
++    def _bits(self, value, n):
++        """Write the n bits of value, the least significant first"""
++        acc = self.byte | (value << self.bits)
++        n += self.bits
++        out = self.out
++        while n >= 8:
++            out.append(acc & 0xFF)
++            acc >>= 8
++            n -= 8
++        self.byte, self.bits = acc, n
++
++    # ---- uncompressed values (10.4.2)
++    def u8(self, v):
++        v &= 0xFF
++        if self.low == 0 and self.high == 0xFFFF and self.underflow == 0:
++            # the coder at its start: the static symbol of 256 writes its 8 bits as they are
++            # (the value's least significant bit first), the coder left as it was
++            if self.bits == 0:
++                self.out.append(v)
++            else:
++                self._bits(v, 8)
++            return
++        self._symbol(CONTEXT8, _SWAP8[v] + 1)
++
++    def u16(self, v):
++        self.u8(v & 0xFF)
++        self.u8((v >> 8) & 0xFF)
++
++    def u32(self, v):
++        v &= 0xFFFFFFFF
++        self.u16(v & 0xFFFF)
++        self.u16(v >> 16)
++
++    def u64(self, v):
++        self.u32(v & 0xFFFFFFFF)
++        self.u32((v >> 32) & 0xFFFFFFFF)
++
++    def i16(self, v):
++        self.u16(v & 0xFFFF)
++
++    def i32(self, v):
++        self.u32(v & 0xFFFFFFFF)
++
++    def f32(self, v):
++        self.u32(struct.unpack("<I", struct.pack("<f", float(v)))[0])
++
++    def f64(self, v):
++        self.u64(struct.unpack("<Q", struct.pack("<d", float(v)))[0])
++
++    def string(self, s):
++        data = s.encode("utf-8")
++        if len(data) > 0xFFFF:
++            raise ValueError("a U3D name is at most 65535 bytes")
++        self.u16(len(data))
++        for b in data:
++            self.u8(b)
++
++    def raw(self, data):
++        """Bytes written as U8 (the blocks inside a modifier chain)"""
++        for b in data:
++            self.u8(b)
++
++    def pad4(self):
++        """Zero bytes up to the next multiple of 4 (Modifier Chain Padding)"""
++        while (len(self.out) + (1 if self.bits else 0)) % 4:
++            self.u8(0)
++
++    # ---- compressed values (10.4.5 - 10.4.7)
++    def _compressed(self, context, v, write):
++        self.compressed = True
++        if context != CONTEXT8 and context < MAX_RANGE:
++            if self._symbol(context, v + 1):
++                write(v)
++                self.hist.add(context, v + 1)
++        else:
++            write(v)
++
++    def cu32(self, context, v):
++        if STATIC_FULL < context < MAX_RANGE and v < context - STATIC_FULL:
++            self.compressed = True  # a static context (the common case of a mesh): no escape
++            self._encode(v, 1, context - STATIC_FULL)
++            return
++        self._compressed(context, v, self.u32)
++
++    def cu16(self, context, v):
++        self._compressed(context, v, self.u16)
++
++    def cu8(self, context, v):
++        self._compressed(context, v, self.u8)
++
++    def data(self):
++        """The Data of the block (A.3.1 GetDataBlock): the coder flushed by an uncompressed U32 of
++        0 when a compressed value was written (10.4.10), then to the byte"""
++        if self.compressed:
++            self.u32(0)
++            # and 4 zero bytes more: a decoder reads 16 bits ahead of the value it decodes (A.3.2
++            # ReadSymbol), and the blocks of the reference encoder end with such zeros too
++            self.u32(0)
++            self.compressed = False
++        out = bytes(self.out)
++        if self.bits:
++            out += bytes([self.byte])
++        return out
++
++
++def block(block_type, data, meta=b""):
++    """A block (9.2): type, sizes, the data and the meta data each padded to 4 bytes with zeros"""
++    pad = (-len(data)) % 4
++    mpad = (-len(meta)) % 4
++    return struct.pack("<III", block_type, len(data), len(meta)) + data + b"\0" * pad + meta + b"\0" * mpad
++
++
++def _identity(w):
++    for i in range(4):
++        for j in range(4):
++            w.f32(1.0 if i == j else 0.0)
++
++
++def _parents(w, parents):
++    """Parent Node Data (9.5.1.2): each parent with the identity transform"""
++    w.u32(len(parents))
++    for p in parents:
++        w.string(p)
++        _identity(w)
++
++
++def _chain(name, chain_type, blocks):
++    """A Modifier Chain block (9.4.3) holding the declaration blocks of its modifiers"""
++    w = BitWriter()
++    w.string(name)
++    w.u32(chain_type)
++    w.u32(0)  # no bounding sphere nor box
++    w.pad4()
++    w.u32(len(blocks))
++    for b in blocks:
++        w.raw(b)
++    return block(MODIFIER_CHAIN, w.data())
++
++
++class Mesh:
++    """A part: name, positions [(x, y, z)], normals [(x, y, z)], faces [(shading, (p, p, p), (n, n, n))],
++    shading colours [(r, g, b, a)] (one shader list each), parent node name ("" the world)"""
++
++    def __init__(self, name, positions, normals, faces, colours, parent=""):
++        self.name = name
++        self.positions = positions
++        self.normals = normals
++        self.faces = faces
++        self.colours = colours
++        self.parent = parent
++
++
++def mesh_from_triangles(name, points, triangles, colours, parent="", crease_degrees=40.0):
++    """A Mesh from points, triangles (i, j, k) and a colour (r, g, b[, a]) per triangle: a normal
++    at each corner, the mean of the triangles around the point that turn less than crease_degrees
++    from this one (an edge sharper than that stays sharp), equal normals written once"""
++    limit = math.cos(math.radians(crease_degrees))
++    tri_normals = []
++    for a, b, c in triangles:
++        pa, pb, pc = points[a], points[b], points[c]
++        u = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
++        v = (pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2])
++        tri_normals.append((u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]))
++
++    def unit(n):
++        length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
++        return (n[0] / length, n[1] / length, n[2] / length) if length > 0 else (0.0, 0.0, 1.0)
++
++    units = [unit(n) for n in tri_normals]
++    around = [[] for _ in points]
++    for t, tri in enumerate(triangles):
++        for p in tri:
++            around[p].append(t)
++    normals, index = [], {}
++    palette, faces = [], []
++    pal_index = {}
++    for t, tri in enumerate(triangles):
++        col = tuple(float(x) for x in colours[t])
++        col = (col + (1.0,))[:4]
++        if col not in pal_index:
++            pal_index[col] = len(palette)
++            palette.append(col)
++        ut = units[t]
++        corner = []
++        for p in tri:
++            s = [0.0, 0.0, 0.0]
++            for o in around[p]:
++                uo = units[o]
++                if o == t or ut[0] * uo[0] + ut[1] * uo[1] + ut[2] * uo[2] >= limit:
++                    n = tri_normals[o]  # weighted by the area
++                    s[0] += n[0]
++                    s[1] += n[1]
++                    s[2] += n[2]
++            n = unit(s)
++            key = (round(n[0], 5), round(n[1], 5), round(n[2], 5))
++            if key not in index:
++                index[key] = len(normals)
++                normals.append(n)
++            corner.append(index[key])
++        faces.append((pal_index[col], tuple(tri), tuple(corner)))
++    return Mesh(name, [tuple(float(x) for x in p) for p in points], normals, faces, palette, parent)
++
++
++def _clod_declaration(m, extent):
++    w = BitWriter()
++    w.string(m.name)
++    w.u32(0)  # chain index
++    # Max Mesh Description
++    w.u32(0)  # mesh attributes: normals at the corners
++    w.u32(len(m.faces))
++    w.u32(len(m.positions))
++    w.u32(len(m.normals))
++    w.u32(0)  # diffuse colours
++    w.u32(0)  # specular colours
++    w.u32(0)  # texture coordinates
++    w.u32(len(m.colours))  # shading count
++    for i in range(len(m.colours)):
++        w.u32(0)  # shading attributes: no colours at the vertices
++        w.u32(0)  # texture layer count (no Texture Coord Dimensions follow)
++        w.u32(i)  # original shading id
++    # CLOD Description: the base mesh is the whole mesh
++    w.u32(len(m.positions))
++    w.u32(len(m.positions))
++    # Resource Description: quality factors (informative), inverse quantization (for resolution
++    # updates, none here), resource parameters
++    for _ in range(3):
++        w.u32(1000)
++    w.f32(max(extent, 1e-6) / 65536.0)  # position
++    w.f32(1.0 / 4096.0)  # normal
++    w.f32(1.0 / 4096.0)  # texture coordinate
++    w.f32(1.0 / 255.0)  # diffuse colour
++    w.f32(1.0 / 255.0)  # specular colour
++    w.f32(0.9)  # normal crease: normals at a position merged when closer than this (the dot)
++    w.f32(0.5)  # normal update (informative)
++    w.f32(0.985)  # normal tolerance
++    w.u32(0)  # Skeleton Description: no bones
++    return block(CLOD_DECLARATION, w.data())
++
++
++def _clod_base_mesh(m):
++    w = BitWriter()
++    w.string(m.name)
++    w.u32(0)  # chain index
++    w.u32(len(m.faces))
++    w.u32(len(m.positions))
++    w.u32(len(m.normals))
++    w.u32(0)
++    w.u32(0)
++    w.u32(0)
++    for p in m.positions:
++        w.f32(p[0])
++        w.f32(p[1])
++        w.f32(p[2])
++    for n in m.normals:
++        w.f32(n[0])
++        w.f32(n[1])
++        w.f32(n[2])
++    rp = static_context(len(m.positions))
++    rn = static_context(len(m.normals))
++    for shading, ps, ns in m.faces:
++        w.cu32(C_SHADING, shading)
++        for k in range(3):
++            w.cu32(rp, ps[k])
++            w.cu32(rn, ns[k])  # no colours nor texture coordinates (Shading Description)
++    return block(CLOD_BASE_MESH, w.data())
++
++
++def _model_node(m, resource):
++    w = BitWriter()
++    w.string(m.name)
++    _parents(w, [m.parent])
++    w.string(resource)
++    w.u32(3)  # front and back visible (a face turned the wrong way is not a hole)
++    return block(MODEL_NODE, w.data())
++
++
++def _shading_modifier(m, shaders):
++    w = BitWriter()
++    w.string(m.name)
++    w.u32(1)  # chain index: after the model node
++    w.u32(1)  # shading attributes: the renderable mesh group
++    w.u32(len(shaders))  # a shader list per shading description of the mesh
++    for s in shaders:
++        w.u32(1)
++        w.string(s)
++    return block(SHADING_MODIFIER, w.data())
++
++
++def _group_node(name, parent):
++    w = BitWriter()
++    w.string(name)
++    _parents(w, [parent])
++    return block(GROUP_NODE, w.data())
++
++
++def _shader(name, material):
++    w = BitWriter()
++    w.string(name)
++    w.u32(1)  # lighting enabled
++    w.f32(0.0)  # alpha test reference
++    w.u32(0x617)  # alpha test function: always
++    w.u32(0x606)  # colour blend: alpha blend
++    w.u32(1)  # render pass flags: pass 0
++    w.u32(0)  # shader channels: no textures (no Texture Information follows)
++    w.u32(0)  # alpha texture channels
++    w.string(material)
++    return block(LIT_TEXTURE_SHADER, w.data())
++
++
++def _material(name, rgba):
++    r, g, b, a = rgba
++    w = BitWriter()
++    w.string(name)
++    w.u32(0x3F)  # ambient, diffuse, specular, emissive, reflectivity, opacity
++    for c in (r * 0.25, g * 0.25, b * 0.25):  # ambient
++        w.f32(c)
++    for c in (r, g, b):  # diffuse
++        w.f32(c)
++    for c in (0.3, 0.3, 0.3):  # specular
++        w.f32(c)
++    for c in (0.0, 0.0, 0.0):  # emissive
++        w.f32(c)
++    w.f32(0.2)  # reflectivity
++    w.f32(a)  # opacity
++    return block(MATERIAL, w.data())
++
++
++def _header(declaration_size, file_size):
++    w = BitWriter()
++    w.i16(0)  # major version
++    w.i16(0)  # minor version
++    w.u32(0)  # profile: base, compressed, no units
++    w.u32(declaration_size)
++    w.u64(file_size)
++    w.u32(106)  # UTF-8
++    return block(FILE_HEADER, w.data())
++
++
++def unique_names(names):
++    """The names made unique (a palette holds one entry per name) and not empty"""
++    out, seen = [], set()
++    for n in names:
++        n = (n or "").strip() or "Part"
++        base, k = n, 1
++        while n in seen:
++            k += 1
++            n = "%s (%d)" % (base, k)
++        seen.add(n)
++        out.append(n)
++    return out
++
++
++def write(meshes, groups=()):
++    """The bytes of a U3D file of meshes [Mesh] (unique names); groups: [(name, parent name)] of
++    the group nodes they are in, each after its parent"""
++    extent = 0.0
++    for m in meshes:
++        for i in range(3):
++            vals = [p[i] for p in m.positions]
++            if vals:
++                extent = max(extent, max(vals) - min(vals))
++    decl = []
++    for name, parent in groups:
++        decl.append(_chain(name, 0, [_group_node(name, parent)]))
++    shading = []
++    for m in meshes:
++        shaders = [m.name if len(m.colours) == 1 else "%s #%d" % (m.name, i + 1) for i in range(len(m.colours))]
++        shading.append(shaders)
++        decl.append(_chain(m.name, 0, [_model_node(m, m.name), _shading_modifier(m, shaders)]))
++    for m in meshes:
++        decl.append(_chain(m.name, 1, [_clod_declaration(m, extent)]))
++    for m, shaders in zip(meshes, shading):
++        for s, rgba in zip(shaders, m.colours):
++            decl.append(_shader(s, s))
++            decl.append(_material(s, rgba))
++    cont = [_clod_base_mesh(m) for m in meshes if m.faces]
++    if cont:  # the continuation blocks after a priority above the declarations' 0 (9.4.4, 8.10.1)
++        w = BitWriter()
++        w.u32(256)
++        cont.insert(0, block(PRIORITY_UPDATE, w.data()))
++    head_size = len(_header(0, 0))
++    declaration_size = head_size + sum(len(b) for b in decl)
++    file_size = declaration_size + sum(len(b) for b in cont)
++    return _header(declaration_size, file_size) + b"".join(decl) + b"".join(cont)
++
++
++# ------------------------------------------------------------------------------------- PDF
++def _unit(v):
++    length = math.sqrt(sum(x * x for x in v))
++    return tuple(x / length for x in v)
++
++
++def _cross(a, b):
++    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
++
++
++def _dot(a, b):
++    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
++
++
++def camera(center, radius, toward, up=(0.0, 0.0, 1.0), fov=30.0):
++    """(C2W, distance) of a camera looking at center from the direction toward (from the center to
++    the camera) with the whole sphere of radius in its field of view. C2W (PDF 13.6.4): the
++    camera's x, y and z axes and its position in world coordinates; z the view direction, y up on
++    the screen, x = y cross z (to the left on the screen), as media9 (LaTeX) writes it"""
++    z = _unit(tuple(-t for t in toward))  # the view direction
++    upv = tuple(u - _dot(up, z) * zz for u, zz in zip(up, z))
++    if math.sqrt(_dot(upv, upv)) < 1e-9:  # looking along up: the y of the world is up
++        upv = tuple(u - z[1] * zz for u, zz in zip((0.0, 1.0, 0.0), z))
++    y = _unit(upv)
++    x = _cross(y, z)
++    dist = max(radius, 1e-6) / math.sin(math.radians(fov / 2.0)) * 1.08
++    pos = tuple(c - dist * zz for c, zz in zip(center, z))
++    return x + y + z + pos, dist
++
++
++VIEWS = (  # name, the direction from the model to the camera, up
++    ("等角", (1.0, -1.0, 1.0), (0.0, 0.0, 1.0)),  # isometric (the default view)
++    ("正面", (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),  # front
++    ("上面", (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),  # top
++    ("右側面", (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),  # right
++)
++
++
++def _pdf_text(s):
++    """A PDF text string: UTF-16BE with its byte order mark, as hex"""
++    return b"<FEFF" + s.encode("utf-16-be").hex().upper().encode("ascii") + b">"
++
++
++def _num(x):
++    s = ("%.6f" % x).rstrip("0").rstrip(".")
++    return "0" if s in ("", "-0") else s
++
++
++def _bounds(meshes):
++    lo = [math.inf] * 3
++    hi = [-math.inf] * 3
++    for m in meshes:
++        for p in m.positions:
++            for i in range(3):
++                lo[i] = min(lo[i], p[i])
++                hi[i] = max(hi[i], p[i])
++    if lo[0] > hi[0]:
++        return (0.0, 0.0, 0.0), 1.0
++    center = tuple((a + b) / 2 for a, b in zip(lo, hi))
++    radius = math.sqrt(sum((b - a) ** 2 for a, b in zip(lo, hi))) / 2
++    return center, max(radius, 1e-3)
++
++
++APPEARANCE_TRIANGLES = 60000
++
++
++def appearance(meshes, width, height, c2w):
++    """The content of the annotation's appearance: the triangles seen from the camera c2w, filled
++    in their colours lit from the camera, the farthest first (empty beyond APPEARANCE_TRIANGLES:
++    a white box then)"""
++    x, y, z = c2w[0:3], c2w[3:6], c2w[6:9]
++    # the light from behind the camera, above and to the left of it (so that the faces of an
++    # isometric view differ)
++    lamp = _unit(tuple(-0.8 * a + 0.5 * b + 0.35 * c for a, b, c in zip(z, y, x)))
++    tris = []
++    count = sum(len(m.faces) for m in meshes)
++    out = ["1 1 1 rg 0 0 %s %s re f" % (_num(width), _num(height))]
++    if count == 0 or count > APPEARANCE_TRIANGLES:
++        return "\n".join(out + ["0.6 G 0.5 w 0.25 0.25 %s %s re S" % (_num(width - 0.5), _num(height - 0.5))]) + "\n"
++    us, vs = [], []
++    for m in meshes:
++        cull = _closed_outward(m)
++        proj = [(-_dot(p, x), _dot(p, y), _dot(p, z)) for p in m.positions]  # x is to the left
++        for u, v, _ in proj:
++            us.append(u)
++            vs.append(v)
++        for shading, ps, _ in m.faces:
++            a, b, c = (proj[i] for i in ps)
++            pa, pb, pc = (m.positions[i] for i in ps)
++            n = _cross(tuple(q - p for p, q in zip(pa, pb)), tuple(q - p for p, q in zip(pa, pc)))
++            if cull and _dot(n, z) >= 0:
++                continue  # turned away: hidden behind the front of a closed part
++            length = math.sqrt(_dot(n, n))
++            light = abs(_dot(n, lamp)) / length if length > 0 else 0.0
++            tris.append((a[2] + b[2] + c[2], a, b, c, m.colours[shading], light))
++    u0, u1, v0, v1 = min(us), max(us), min(vs), max(vs)
++    margin = 0.06 * min(width, height)
++    scale = min((width - 2 * margin) / max(u1 - u0, 1e-9), (height - 2 * margin) / max(v1 - v0, 1e-9))
++    ou = width / 2 - scale * (u0 + u1) / 2
++    ov = height / 2 - scale * (v0 + v1) / 2
++    tris.sort(key=lambda t: -t[0])  # the farthest first (z: away from the camera)
++    last = None
++    for _, a, b, c, col, light in tris:
++        k = 0.35 + 0.65 * light
++        rgb = "%.3f %.3f %.3f" % tuple(min(1.0, ch * k) for ch in col[:3])
++        if rgb != last:
++            out.append("%s rg %s RG" % (rgb, rgb))
++            last = rgb
++        pts = ["%.2f %.2f" % (ou + scale * p[0], ov + scale * p[1]) for p in (a, b, c)]
++        out.append("%s m %s l %s l b" % tuple(pts))  # filled and stroked: no seams between triangles
++    return "\n".join(["0.3 w 1 j"] + out) + "\n"
++
++
++def _closed_outward(m):
++    """Whether the triangles of m close it, each edge in two triangles the opposite ways, turned
++    out of it (the faces turned away from a camera are then hidden)"""
++    edges = {}
++    for _, (a, b, c), _ in m.faces:
++        for e in ((a, b), (b, c), (c, a)):
++            edges[e] = edges.get(e, 0) + 1
++    if any(n != 1 or edges.get((e[1], e[0])) != 1 for e, n in edges.items()):
++        return False
++    volume = 0.0
++    for _, (a, b, c), _ in m.faces:
++        volume += _dot(m.positions[a], _cross(m.positions[b], m.positions[c]))
++    return volume > 0
++
++
++def _objects(data):
++    """{number: (start, end)} of the objects of the PDF in use, from its cross-reference tables
++    (the last update first, then those it follows by /Prev)"""
++    found = {}
++    at = int(re.findall(rb"startxref\s+(\d+)", data)[-1])
++    seen = set()
++    while at not in seen:
++        seen.add(at)
++        m = re.compile(rb"\s*xref\s+").match(data, at)
++        if not m:
++            raise ValueError("no cross-reference table at %d" % at)
++        pos = m.end()
++        while True:
++            sub = re.compile(rb"(\d+)\s+(\d+)\s*\r?\n").match(data, pos)
++            if not sub:
++                break
++            first, count = int(sub.group(1)), int(sub.group(2))
++            pos = sub.end()
++            for k in range(count):
++                entry = data[pos:pos + 20]
++                pos += 20
++                fields = entry.split()
++                if len(fields) >= 3 and fields[2] == b"n" and first + k not in found:
++                    found[first + k] = int(fields[0])
++        tm = re.compile(rb"\s*trailer\s*<<(.*?)>>\s*startxref", re.S).match(data, pos)
++        prev = re.search(rb"/Prev\s+(\d+)", tm.group(1)) if tm else None
++        if not prev:
++            break
++        at = int(prev.group(1))
++    spans = {}
++    for num, off in found.items():
++        m = re.compile(rb"\s*%d\s+\d+\s+obj\b" % num).match(data, off)
++        if not m:
++            continue
++        end = data.find(b"endobj", m.end())
++        if end > 0:
++            spans[num] = (m.end(), end)
++    return spans
++
++
++def _dict_of(data, span):
++    body = data[span[0]:span[1]].strip()
++    if not body.startswith(b"<<"):
++        raise ValueError("not a dictionary")
++    head = body.split(b"stream", 1)[0].strip()
++    return head
++
++
++def embed_in_pdf(path, meshes, u3d, caption="3D model (U3D): Adobe Acrobat Reader turns it"):
++    """Add a page to the PDF path holding the 3D annotation of the U3D u3d (of meshes [Mesh]), as
++    large as the first page. An incremental update: the objects written are kept, the page tree
++    and the catalog (/Version /1.7) written again after them, the header made %PDF-1.7.
++    Returns the number of the page added (from 1)"""
++    with open(path, "rb") as f:
++        data = f.read()
++    if not data.startswith(b"%PDF-"):
++        raise ValueError("not a PDF")
++    if b"/XRefStm" in data or re.search(rb"/Type\s*/XRef\b", data):
++        raise ValueError("a PDF with cross-reference streams")
++    objs = _objects(data)
++    trailers = list(re.finditer(rb"trailer\s*<<(.*?)>>\s*startxref", data, re.S))
++    if not trailers:
++        raise ValueError("no trailer")
++    trailer = trailers[-1].group(1)
++    root = int(re.search(rb"/Root\s+(\d+)\s+0\s+R", trailer).group(1))
++    size = int(re.search(rb"/Size\s+(\d+)", trailer).group(1))
++    info = re.search(rb"/Info\s+(\d+\s+0\s+R)", trailer)
++    ident = re.search(rb"/ID\s*(\[[^\]]*\])", trailer)
++    prev = int(re.findall(rb"startxref\s+(\d+)", data)[-1])
++    catalog = _dict_of(data, objs[root])
++    pages_num = int(re.search(rb"/Pages\s+(\d+)\s+0\s+R", catalog).group(1))
++    pages = _dict_of(data, objs[pages_num])
++    kids = re.search(rb"/Kids\s*\[([^\]]*)\]", pages)
++    first = int(re.search(rb"(\d+)\s+0\s+R", kids.group(1)).group(1))
++    page1 = _dict_of(data, objs[first])
++    box = re.search(rb"/MediaBox\s*\[([^\]]*)\]", page1) or re.search(rb"/MediaBox\s*\[([^\]]*)\]", pages)
++    x0, y0, x1, y1 = (float(v) for v in box.group(1).split())
++    width, height = x1 - x0, y1 - y0
++    count = int(re.search(rb"/Count\s+(\d+)", pages).group(1))
++
++    margin = 28.0
++    rect = (x0 + margin, y0 + margin + 14, x1 - margin, y1 - margin)
++    rw, rh = rect[2] - rect[0], rect[3] - rect[1]
++    center, radius = _bounds(meshes)
++    n = size
++    num = {k: n + i for i, k in enumerate(("page", "contents", "font", "annot", "stream", "ap"))}
++    views = list(range(n + 6, n + 6 + len(VIEWS)))
++    new = {}
++
++    for (name, toward, up), vn in zip(VIEWS, views):
++        c2w, dist = camera(center, radius, toward, up)
++        new[vn] = (b"<< /Type /3DView /XN " + _pdf_text(name) + b" /IN " + _pdf_text(name)
++                   + b" /MS /M /C2W [" + " ".join(_num(v) for v in c2w).encode("ascii")
++                   + b"] /CO " + _num(dist).encode("ascii")
++                   + b" /P << /Subtype /P /FOV 30 /PS /Min >>"
++                   + b" /BG << /Type /3DBG /Subtype /SC /C [1 1 1] >>"
++                   + b" /LS << /Type /3DLightingScheme /Subtype /CAD >> >>")  # fmt: skip
++    iso, _ = camera(center, radius, VIEWS[0][1], VIEWS[0][2])
++    packed = zlib.compress(u3d, 9)
++    new[num["stream"]] = (b"<< /Type /3D /Subtype /U3D /Filter /FlateDecode /Length %d /VA [%s] /DV 0 >>\nstream\n"
++                          % (len(packed), b" ".join(b"%d 0 R" % v for v in views)) + packed + b"\nendstream")  # fmt: skip
++    ap = zlib.compress(appearance(meshes, rw, rh, iso).encode("ascii"), 9)
++    new[num["ap"]] = (b"<< /Type /XObject /Subtype /Form /BBox [0 0 %s %s] /Filter /FlateDecode /Length %d >>\nstream\n"
++                      % (_num(rw).encode(), _num(rh).encode(), len(ap)) + ap + b"\nendstream")  # fmt: skip
++    new[num["annot"]] = (b"<< /Type /Annot /Subtype /3D /Rect [%s] /F 4 /P %d 0 R /Contents %s"
++                         b" /3DD %d 0 R /3DV %d 0 R /3DA << /A /PO /D /PC >> /3DI true /AP << /N %d 0 R >> >>"
++                         % (" ".join(_num(v) for v in rect).encode(), num["page"], _pdf_text(caption),
++                            num["stream"], views[0], num["ap"]))  # fmt: skip
++    text = caption.encode("latin-1", "replace").replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
++    content = b"BT /F1 9 Tf %s %s Td (%s) Tj ET\n" % (_num(rect[0]).encode(), _num(y0 + margin).encode(), text)
++    new[num["contents"]] = b"<< /Length %d >>\nstream\n" % len(content) + content + b"endstream"
++    new[num["font"]] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
++    new[num["page"]] = (b"<< /Type /Page /Parent %d 0 R /MediaBox [%s] /Contents %d 0 R"
++                        b" /Resources << /Font << /F1 %d 0 R >> >> /Annots [%d 0 R] >>"
++                        % (pages_num, box.group(1).strip(), num["contents"], num["font"], num["annot"]))  # fmt: skip
++    # the page tree and the catalog again
++    pages = pages[:kids.start()] + b"/Kids [" + kids.group(1).strip() + b" %d 0 R]" % num["page"] + pages[kids.end():]
++    pages = re.sub(rb"/Count\s+\d+", b"/Count %d" % (count + 1), pages, count=1)
++    new[pages_num] = pages
++    catalog = re.sub(rb"/Version\s*/[0-9.]+", b"", catalog)
++    new[root] = b"<< /Version /1.7" + catalog[2:]
++
++    out = bytearray(data)
++    m = re.match(rb"%PDF-(\d)\.(\d)", data)
++    if m and (int(m.group(1)), int(m.group(2))) < (1, 7):
++        out[0:8] = b"%PDF-1.7"
++    if not out.endswith(b"\n"):
++        out += b"\n"
++    offsets = {}
++    for k in sorted(new):
++        offsets[k] = len(out)
++        out += b"%d 0 obj\n" % k + new[k] + b"\nendobj\n"
++    xref = len(out)
++    out += b"xref\n"
++    keys = sorted(offsets)
++    i = 0
++    while i < len(keys):
++        j = i
++        while j + 1 < len(keys) and keys[j + 1] == keys[j] + 1:
++            j += 1
++        out += b"%d %d\n" % (keys[i], j - i + 1)
++        for k in keys[i:j + 1]:
++            out += b"%010d 00000 n \n" % offsets[k]
++        i = j + 1
++    new_size = max(size, max(keys) + 1)
++    out += b"trailer\n<< /Size %d /Root %d 0 R%s%s /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (
++        new_size, root, (b" /Info " + info.group(1)) if info else b"", (b" /ID " + ident.group(1)) if ident else b"",
++        prev, xref)  # fmt: skip
++    with open(path, "wb") as f:
++        f.write(bytes(out))
++    return count + 1
+-- 
+2.43.0
+
