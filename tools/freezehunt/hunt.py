@@ -242,6 +242,26 @@ def command_names_of_ui():
     return names
 
 
+def command_names_of_workbench(wb):
+    """The workbench's own commands: those on the toolbars it defines (the unified window keeps
+    its own toolbars whatever workbench is active, so they are not on screen), then every other
+    command of the same modules (the ones only in its menus)."""
+    names = []
+    try:
+        items = Gui.getWorkbench(wb).getToolbarItems()
+    except Exception:  # noqa: BLE001
+        items = {}
+    for cmds in items.values():
+        for n in cmds:
+            if n and n != "Separator" and n not in names and Gui.Command.get(n) is not None:
+                names.append(n)
+    prefixes = {n.split("_")[0] for n in names} - {"Std", "Unified", "Start"}
+    for n in sorted(Gui.Command.listAll()):
+        if n.split("_")[0] in prefixes and n not in names:
+            names.append(n)
+    return names
+
+
 def selections():
     """Ways to select before a button, plainest first: nothing, a part, a face, two parts."""
     def pick(*names, sub=""):
@@ -299,7 +319,10 @@ def plan_workbench(wb):
         open_model()
         QtWidgets.QApplication.processEvents()
         steps = []
-        for n in command_names_of_ui():
+        names = command_names_of_workbench(wb)
+        if not GUI_WB or wb == "UnifiedWorkbench":
+            names += [n for n in command_names_of_ui() if n not in names]
+        for n in names:
             if n in pressed or any(w in n for w in SKIP):
                 continue
             pressed.add(n)
