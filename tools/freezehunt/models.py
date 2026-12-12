@@ -21,6 +21,7 @@ N = {
     "bigface": {"S": 100, "M": 400, "L": 1500},
     "sketch": {"S": 40, "M": 150, "L": 500},
     "step": {"S": 50, "M": 200, "L": 800},
+    "gui": {"S": 4, "M": 12, "L": 40},
 }[KIND][SIZE]
 rnd = random.Random(1234)
 V = App.Vector
@@ -135,6 +136,38 @@ elif KIND == "sketch":
     pad.Base = sk
     pad.Dir = V(0, 0, 10)
     pad.Solid = True
+
+elif KIND == "gui":
+    # a little of everything the buttons act on: solids, a sketch, a body with features,
+    # a mesh, a link, a group (the GUI sweep presses every button against this)
+    import Mesh
+    import Sketcher
+    grp = doc.addObject("App::DocumentObjectGroup", "Group")
+    for i in range(N):
+        b = doc.addObject("Part::Box", "Box%d" % i)
+        b.Placement.Base = V(i * 30, 0, 0)
+        grp.addObject(b)
+    c = doc.addObject("Part::Cylinder", "Cylinder")
+    c.Radius, c.Height = 5, 20
+    c.Placement.Base = V(0, 40, 0)
+    body = doc.addObject("PartDesign::Body", "Body")
+    sk = body.newObject("Sketcher::SketchObject", "Sketch")
+    sk.AttachmentSupport = [(body.Origin.OriginFeatures[3], "")]
+    sk.MapMode = "FlatFace"
+    sq = [V(0, 0, 0), V(20, 0, 0), V(20, 20, 0), V(0, 20, 0)]
+    for k in range(4):
+        sk.addGeometry(Part.LineSegment(sq[k], sq[(k + 1) % 4]), False)
+    sk.addConstraint([Sketcher.Constraint("Coincident", k, 2, (k + 1) % 4, 1) for k in range(4)])
+    pad = body.newObject("PartDesign::Pad", "Pad")
+    pad.Profile = sk
+    pad.Length = 10
+    body.Placement.Base = V(0, 80, 0)
+    m = doc.addObject("Mesh::Feature", "Mesh")
+    m.Mesh = Mesh.Mesh(Part.makeSphere(8).tessellate(0.2))
+    m.Placement.Base = V(60, 40, 0)
+    ln = doc.addObject("App::Link", "Link")
+    ln.LinkedObject = c
+    ln.Placement.Base = V(30, 40, 0)
 
 doc.recompute()
 if KIND == "step":

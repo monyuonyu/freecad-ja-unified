@@ -14,7 +14,7 @@ import traceback
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from PySide import QtCore, QtWidgets
+from PySide import QtCore, QtGui, QtWidgets
 
 MODEL = os.environ["FH_MODEL"]
 KIND = os.environ.get("FH_KIND", "boxes")
@@ -211,6 +211,126 @@ STEPS = [
 ]
 
 
+# ---- GUI sweep (FH_KIND=gui): every button of every workbench ----
+# Not pressed: what quits, restarts, prints, opens a web page, starts an outside solver or a
+# macro recording, talks to an AI service, switches to full screen or keeps running on a timer.
+SKIP = ("Quit", "Restart", "Close", "Print", "Website", "Forum", "OnlineHelp", "Help", "Donat",
+        "Bug", "Handbook", "UserHub", "Addon", "Fullscreen", "DemoMode", "Stereo", "WhatsThis",
+        "Solver", "SolverRun", "RunSolver", "Gmsh", "Netgen", "OpenSCAD", "AI", "Macro", "Recent",
+        "Std_Workbench", "Python", "Exit", "Elmer", "CalculiX", "Ccx", "Z88", "Mystran", "Debug",
+        "Std_TestConsoleOutput", "Std_SendToPythonConsole", "Std_DlgCustomize", "Std_ProjectUtil",
+        "Spaceball", "Std_ToggleFreeze", "Std_UserEditMode")
+GUI_WB = os.environ.get("FH_WB", "")  # one workbench, or all
+pressed = set()
+
+
+def command_names_of_ui():
+    """Commands on the toolbars and in the menus now shown, in their order."""
+    mw = Gui.getMainWindow()
+    names = []
+    for w in mw.findChildren(QtWidgets.QToolBar) + [mw.menuBar()]:
+        if not w.isVisible():
+            continue
+        acts = list(w.actions())
+        while acts:
+            a = acts.pop(0)
+            if a.menu():
+                acts.extend(a.menu().actions())
+            n = a.objectName()
+            if n and n not in names and Gui.Command.get(n) is not None:
+                names.append(n)
+    return names
+
+
+def selections():
+    """Ways to select before a button, plainest first: nothing, a part, a face, two parts."""
+    def pick(*names, sub=""):
+        def f():
+            Gui.Selection.clearSelection()
+            for n in names:
+                o = doc() and doc().getObject(n)
+                if o:
+                    Gui.Selection.addSelection(o, sub) if sub else Gui.Selection.addSelection(o)
+        return f
+    return [("none", Gui.Selection.clearSelection), ("part", pick("Box0")), ("face", pick("Box0", sub="Face6")),
+            ("two parts", pick("Box0", "Cylinder")), ("sketch", pick("Sketch")), ("mesh", pick("Mesh"))]
+
+
+def tidy():
+    """What a button left open is closed, as a user would by Esc or Cancel."""
+    for _ in range(3):
+        w = QtWidgets.QApplication.activeModalWidget()
+        if w is not None:
+            w.close()
+    try:
+        if Gui.Control.activeDialog():
+            Gui.Control.closeDialog()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if Gui.ActiveDocument and Gui.ActiveDocument.getInEdit():
+            Gui.ActiveDocument.resetEdit()
+    except Exception:  # noqa: BLE001
+        pass
+    mw = Gui.getMainWindow()
+    for w in QtWidgets.QApplication.topLevelWidgets():
+        if w is not mw and w.isVisible() and isinstance(w, QtWidgets.QDialog):
+            w.close()
+    v = mw.focusWidget() or mw
+    for t in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease):
+        QtWidgets.QApplication.postEvent(v, QtGui.QKeyEvent(t, QtCore.Qt.Key_Escape, QtCore.Qt.NoModifier))
+    QtWidgets.QApplication.processEvents()
+
+
+def press(name, select):
+    def fn():
+        select()
+        QtWidgets.QApplication.processEvents()
+        Gui.runCommand(name)
+    return fn
+
+
+def plan_workbench(wb):
+    """Open the model again in the workbench, then a step for each of its buttons."""
+    def fn():
+        tidy()
+        close_all()
+        Gui.activateWorkbench(wb)
+        open_model()
+        QtWidgets.QApplication.processEvents()
+        steps = []
+        for n in command_names_of_ui():
+            if n in pressed or any(w in n for w in SKIP):
+                continue
+            pressed.add(n)
+            for how, sel in selections():
+                sel()
+                QtWidgets.QApplication.processEvents()
+                try:
+                    active = Gui.isCommandActive(n)
+                except Exception:  # noqa: BLE001
+                    active = False
+                if active:
+                    steps.append(("%s %s [%s]" % (wb, n, how), press(n, sel)))
+                    break
+            Gui.Selection.clearSelection()
+        # the steps run right after this one
+        here = STEPS.index(current["step"]) + 1
+        STEPS[here:here] = steps
+    return fn
+
+
+def gui_steps():
+    wbs = [GUI_WB] if GUI_WB else sorted(n for n in Gui.listWorkbenches() if n not in ("NoneWorkbench",))
+    return [("plan " + wb, plan_workbench(wb)) for wb in wbs]
+
+
+current = {"step": None}
+if KIND.startswith("gui"):
+    AFTER_MS = 700
+    STEPS = [("open", open_model)] + gui_steps() + [("close", close_all)]
+
+
 def gdb_paused(w0, w1):
     """外の見張りが gdb で止めていた時間のうち、[w0, w1] に重なる分（ms）。"""
     total = 0.0
@@ -233,6 +353,7 @@ def run(i=0):
         STK.close()
         os._exit(0)
     name, fn = STEPS[i]
+    current["step"] = STEPS[i]
     state["gaps"] = []
     set_phase("step: " + name)
     t = time.perf_counter()
@@ -260,6 +381,11 @@ def run(i=0):
         state["modals"] = []
         RES.write(json.dumps(rec) + "\n")
         RES.flush()
+        if KIND.startswith("gui"):
+            try:
+                tidy()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
         run(i + 1)
 
     QtCore.QTimer.singleShot(AFTER_MS, finish)
