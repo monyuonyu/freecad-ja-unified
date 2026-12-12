@@ -2,6 +2,7 @@
 # gdb で主スレッドの C++ の呼び出し場所を書き出す。止まりが長いほど何度も取る。
 #   python3 sampler.py <FH_OUT> [hang_seconds]
 # GIL を持ったまま C++ に居ても取れるよう、FreeCAD の外のプロセスにしてある。
+# sudo は要らない（hunt.py が PR_SET_PTRACER で許可を出す）。
 import os
 import subprocess
 import sys
@@ -23,7 +24,7 @@ def read(name, default=""):
 
 
 def gdb(pid, all_threads=False):
-    cmd = ["sudo", "-n", "gdb", "-p", pid, "-batch", "-nx",
+    cmd = ["gdb", "-p", pid, "-batch", "-nx",
            "-ex", "set pagination off", "-ex", "set print frame-arguments none"]
     cmd += ["-ex", "thread apply all bt 25"] if all_threads else ["-ex", "thread 1", "-ex", "bt 40"]
     try:

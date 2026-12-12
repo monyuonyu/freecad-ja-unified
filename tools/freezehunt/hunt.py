@@ -24,6 +24,12 @@ RES = open(os.path.join(OUT, "steps.jsonl"), "a")
 STK = open(os.path.join(OUT, "pystacks.txt"), "a")
 BEAT = os.path.join(OUT, "beat")
 STEP = os.path.join(OUT, "step")
+# Yama の ptrace_scope=1 でも外の見張り（sampler.py）の gdb が覗けるようにする
+try:
+    import ctypes
+    ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1 & 0xFFFFFFFFFFFFFFFF), 0, 0, 0)  # PR_SET_PTRACER_ANY
+except Exception:  # noqa: BLE001
+    pass
 with open(os.path.join(OUT, "pid"), "w") as f:
     f.write(str(os.getpid()))
 
