@@ -273,7 +273,18 @@ def selections():
                     Gui.Selection.addSelection(o, sub) if sub else Gui.Selection.addSelection(o)
         return f
     return [("none", Gui.Selection.clearSelection), ("part", pick("Box0")), ("face", pick("Box0", sub="Face6")),
-            ("two parts", pick("Box0", "Cylinder")), ("sketch", pick("Sketch")), ("mesh", pick("Mesh"))]
+            ("two parts", pick("Box0", "Cylinder")), ("sketch", pick("Sketch")), ("mesh", pick("Mesh")),
+            ("drawing view", pick("View")), ("in sketch", edit_sketch)]
+
+
+def edit_sketch():
+    """The sketch open for editing, nothing selected (the Sketcher's tools act only there)."""
+    Gui.Selection.clearSelection()
+    gd = Gui.ActiveDocument
+    if gd is None or doc() is None or doc().getObject("Sketch") is None:
+        return
+    if gd.getInEdit() is None:
+        gd.setEdit("Sketch")
 
 
 def tidy():
@@ -327,6 +338,8 @@ def plan_workbench(wb):
                 continue
             pressed.add(n)
             for how, sel in selections():
+                if how == "in sketch" and not n.startswith("Sketcher_"):
+                    continue
                 sel()
                 QtWidgets.QApplication.processEvents()
                 try:
@@ -337,6 +350,8 @@ def plan_workbench(wb):
                     steps.append(("%s %s [%s]" % (wb, n, how), press(n, sel)))
                     break
             Gui.Selection.clearSelection()
+            if Gui.ActiveDocument and Gui.ActiveDocument.getInEdit():
+                Gui.ActiveDocument.resetEdit()
         # the steps run right after this one
         here = STEPS.index(current["step"]) + 1
         STEPS[here:here] = steps

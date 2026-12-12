@@ -168,6 +168,14 @@ elif KIND == "gui":
     ln = doc.addObject("App::Link", "Link")
     ln.LinkedObject = c
     ln.Placement.Base = V(30, 40, 0)
+    # a drawing page with a view, for the TechDraw buttons that act on a page
+    page = doc.addObject("TechDraw::DrawPage", "Page")
+    tpl = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
+    tpl.Template = App.getResourceDir() + "Mod/TechDraw/Templates/ISO/A4_Landscape_ISO5457_minimal.svg"
+    page.Template = tpl
+    view = doc.addObject("TechDraw::DrawViewPart", "View")
+    page.addView(view)
+    view.Source = [doc.getObject("Box0")]
 
 doc.recompute()
 if KIND == "step":
