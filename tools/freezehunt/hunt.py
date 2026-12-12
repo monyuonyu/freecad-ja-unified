@@ -85,9 +85,10 @@ def objs():
 
 def open_model():
     if MODEL.lower().endswith((".step", ".stp")):
-        import Import
+        # File > Open and File > Import go through ImportGui, not Import
+        import ImportGui
         d = App.newDocument("imported")
-        Import.insert(MODEL, d.Name)
+        ImportGui.insert(MODEL, d.Name)
     else:
         App.openDocument(MODEL)
 
@@ -157,8 +158,8 @@ def save_as():
 
 
 def export_step():
-    import Import
-    Import.export([o for o in objs() if hasattr(o, "Shape")][:300], os.path.join(OUT, "out.step"))
+    import ImportGui
+    ImportGui.export([o for o in objs() if hasattr(o, "Shape")][:300], os.path.join(OUT, "out.step"))
 
 
 def export_stl():
