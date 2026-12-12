@@ -8,6 +8,9 @@ set -u
 BIN=$1; ROOT=$2; shift 2
 HERE=$(cd "$(dirname "$0")" && pwd)
 JOBS=${FH_JOBS:-2}
+# Xvfb に描かせる。WSL では WSLg の Wayland が見えていて、Qt がそちらにつなごうとして止まる
+unset WAYLAND_DISPLAY
+export QT_QPA_PLATFORM=xcb
 MEM=${FH_MEM:-4G}
 if [ $# -eq 0 ]; then
     set --
